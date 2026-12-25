@@ -4,7 +4,9 @@ name: Randomized Storage
 on:
   push:
     branches: ["main"]
+    paths-ignore: ["blood/**"]
   pull_request:
+    paths-ignore: ["blood/**"]
   schedule:
     # Nightly: the same harness with a longer time bound.
     - cron: "17 3 * * *"

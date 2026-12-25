@@ -4,7 +4,9 @@ name: Docs
 on:
   push:
     branches: ["main"]
+    paths-ignore: ["blood/**"]
   pull_request:
+    paths-ignore: ["blood/**"]
   workflow_dispatch:
 
 permissions:

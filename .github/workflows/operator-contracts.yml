@@ -4,7 +4,9 @@ name: Operator Contracts
 on:
   push:
     branches: ["main"]
+    paths-ignore: ["blood/**"]
   pull_request:
+    paths-ignore: ["blood/**"]
 
 jobs:
   operator-contracts:
