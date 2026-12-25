@@ -25,9 +25,9 @@ priv fn open(from: Lsn, mut got: Got) -> Wal needs { lp.disk.Disk } fails { lp.t
 }
 
 /// What a run knows. `acked` holds frames from `base` on, `maybe` the group whose fate is open.
-priv struct Run { acked: Vec<Frame>, base: Lsn, next: Lsn, maybe: Vec<Frame>, rng: u64, id: u64, died: bool }
+priv struct Run { acked: Vec<Frame>, base: Lsn, next: Lsn, maybe: Vec<Frame>, rng: u64, id: u64 }
 
-/// Commits and trims until something fails or `steps` are done. A commit that fails `Io` promises its
+/// Commits and trims until the log closes or `steps` are done. A commit that fails `Io` promises its
 /// frames are gone; `Unknown` promises nothing.
 priv fn work(mut r: Run, mut w: Wal, steps: u64) needs { lp.disk.Disk } {
     r.maybe = []
@@ -37,11 +37,11 @@ priv fn work(mut r: Run, mut w: Wal, steps: u64) needs { lp.disk.Disk } {
             // A checkpoint: everything so far is stored elsewhere.
             r.base = r.next
             r.acked = []
-            if (try w.trim(r.base)) is .Err(_) { r.died = true; return }
+            let _ = try w.trim(r.base)
         }
         match try w.commit(g) {
             .Ok(l) => { r.next = l; std.Vec.append_move(mut r.acked, move g) }
-            .Err(e) => { if e is .Unknown { .. } { r.maybe = move g }; r.died = true; return }
+            .Err(e) => if e is .Unknown { .. } { r.maybe = move g; return }
         }
     }
 }
@@ -61,7 +61,7 @@ priv fn judge(mut r: Run, got: Got) -> bool {
 /// process followed by a power cut. The opening itself is cut too.
 priv fn survives(seed: u64, rounds: u64, faults: lp.disk_sim.Faults, first_cut: u64) -> bool fails { lp.types.Error } {
     provide { lp.disk_sim.Sim(faults) } {
-        let r = Run { acked: [], base: Lsn { n: 0 }, next: Lsn { n: 0 }, maybe: [], rng: seed, id: 0, died: false }
+        let r = Run { acked: [], base: Lsn { n: 0 }, next: Lsn { n: 0 }, maybe: [], rng: seed, id: 0 }
         let got = Got { at: [], frames: [] }
         for round in 0..rounds {
             let dice = std.rand.splitmix_mix(seed * 100 + round)
@@ -80,6 +80,7 @@ priv fn survives(seed: u64, rounds: u64, faults: lp.disk_sim.Faults, first_cut: 
             if dice % 3 == 0 {
                 // What a restarted process reads and accepts must survive the next power cut.
                 lp.disk_sim.Power.kill()
+                if dice % 2 == 0 { lp.disk_sim.Power.cut(1 + dice / 4096 % 12) }
                 match try open(r.base, mut got) {
                     .Ok(opened) => {
                         let w = move opened
@@ -126,24 +127,6 @@ priv fn refuses(from: Lsn) -> bool needs { lp.disk.Disk } {
     match try open(from, mut got) { .Ok(x) => { Wal.close(move x); false }, .Err(e) => e is .Corrupt { .. } }
 }
 
-test "a commit that fails Io leaves a log that still works" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1, fail_write_every: 2 }) } {
-        let _ = lp.disk.Disk.lock("d")?
-        let got = Got { at: [], frames: [] }
-        let w = open(Lsn { n: 0 }, mut got)?
-        let rng: u64 = 5
-        let first = [frame(mut rng, 0)]
-        let third = [frame(mut rng, 2)]
-        assert (try w.commit(first)) is .Ok(_)
-        assert (try w.commit([frame(mut rng, 1)])) is .Err(.Io { .. })
-        assert (try w.commit(third)) is .Ok(_)
-        Wal.close(move w)
-        let again = open(Lsn { n: 0 }, mut got)?
-        Wal.close(move again)
-        assert got.frames.len() == 2 && same(got.frames[0], first[0]) && same(got.frames[1], third[0])
-    }
-}
-
 test "a flipped bit in any durable group but the last is corruption" {
     provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
         let _ = lp.disk.Disk.lock("d")?
@@ -168,6 +151,14 @@ test "a flipped bit in any durable group but the last is corruption" {
         let fine = open(Lsn { n: 0 }, mut got)?
         Wal.close(move fine)
         assert got.frames.len() == 16
+        // Damage to the whole tail, or a tail in another format version, is not a torn commit.
+        let last = start_of(names[names.len() - 1]) ?? 0
+        let tail = ends[ends.len() - 3] - last
+        for at in [HEAD, 7] {
+            for i in 0..2u64 { lp.disk_sim.Power.flip(path_of("d", last), tail + i * BLOCK + at)? }
+            assert refuses(Lsn { n: 0 })
+            for i in 0..2u64 { lp.disk_sim.Power.flip(path_of("d", last), tail + i * BLOCK + at)? }
+        }
         // So is a file under another's name: its groups state where they belong.
         let (a, b) = (path_of("d", start_of(names[0]) ?? 0), path_of("d", start_of(names[1]) ?? 0))
         lp.disk.Disk.rename(a, "d/tmp")?
@@ -183,6 +174,22 @@ test "a flipped bit in any durable group but the last is corruption" {
         let later = open(Lsn { n: start_of(names[2]) ?? 0 }, mut got)?
         Wal.close(move later)
         assert refuses(Lsn { n: 1 << 40 })
+    }
+}
+
+test "a file cut inside the last group's padding opens without it" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let got = Got { at: [], frames: [] }
+        let w = open(Lsn { n: 0 }, mut got)?
+        assert (try w.commit([Frame { collection: 1, seq: lp.types.Seq { n: 1 }, body: Vec.filled<u8>(5000, 7) }])) is .Ok(_)
+        Wal.close(move w)
+        let f = lp.disk.Disk.open(path_of("d", 0))?
+        lp.disk.Disk.truncate(f, 6000)?
+        lp.disk.Disk.sync(f)?
+        let again = open(Lsn { n: 0 }, mut got)?
+        Wal.close(move again)
+        assert got.frames.is_empty()
     }
 }
 

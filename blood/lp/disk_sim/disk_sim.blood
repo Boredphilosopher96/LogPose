@@ -207,6 +207,8 @@ priv fn crash(mut s: State, seed: u64) {
     kill(mut s)
 }
 priv fn kill(mut s: State) {
+    for n in mut s.inodes { n.failed = false }
+    s.bad_dirs = Set.new()
     for h in mut s.handles { h = .None }
     s.dead = false
     s.cut_at = 0

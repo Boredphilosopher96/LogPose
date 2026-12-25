@@ -5,9 +5,8 @@
 /// frames, and zeros up to the next 4 KiB block, under one checksum. That makes a commit all or
 /// nothing, and a durable block is never written again.
 ///
-/// Where the log ends is a question about blocks. Only the last group can be unsynced, so a damaged
-/// group is a torn tail if no whole group follows it, and corruption otherwise. No block inside a
-/// group starts with `MAGIC`, so user bytes can't pose as a group.
+/// Only the last group can be unsynced, and no block inside a group starts with `MAGIC`. So a damaged
+/// group is a torn tail if no later block starts with `MAGIC`, and corruption otherwise.
 namespace lp.wal
 
 /// Groups start on this boundary, which is also what `O_DIRECT` needs.
@@ -111,6 +110,7 @@ priv fn whole(log: [u8], at: u64, lsn: u64) -> Option<u64> {
     let body = u64_at(log, at + 16)
     if body > log.len - at - HEAD { return .None }
     let len = HEAD + body
+    if round_up(len) > log.len - at { return .None }
     if u64_at(log, at + SUM_AT) != checksum(log[at..at + len]) || u32_at(log, at + 24).to_u64() * 4 > body { return .None }
     .Some(len)
 }
@@ -139,22 +139,22 @@ priv fn deliver(mut log: std.bytes.Bytes, at: u64, len: u64, lsn: u64, from: Lsn
     true
 }
 
-priv fn read_all(file: lp.disk.File, mut out: std.bytes.Bytes) needs { lp.disk.Disk } fails { lp.types.Error } {
-    let size = lp.disk.Disk.size(file)?
+/// Replaces `out` with the bytes of `file` from `at` to `end`.
+priv fn read_range(file: lp.disk.File, at: u64, end: u64, mut out: std.bytes.Bytes) needs { lp.disk.Disk } fails { lp.types.Error } {
     out.clear()
     let reads: Vec<lp.disk.Read> = []
-    let at: u64 = 0
-    while at < size {
-        let n = std.num.min(READ_CHUNK, size - at)
-        reads.push(lp.disk.Read { file, at, len: n.to_u32() })
-        at += n
+    let from = at
+    while from < end {
+        let n = std.num.min(READ_CHUNK, end - from)
+        reads.push(lp.disk.Read { file, at: from, len: n.to_u32() })
+        from += n
     }
     lp.disk.Disk.read_many(reads, mut out)?
 }
 
 /// Opens the log and calls `each` for every durable frame at or after `from`, in order. Cuts a torn
-/// tail. Damage before a later whole group, a missing file, and a log that ends before `from` fail
-/// `Corrupt`, because a crash leaves none of them. After a failure the frames already passed to
+/// tail. Damage before a later group, a gap between files, and a log that starts after `from` or ends
+/// before it fail `Corrupt`, because a crash leaves none of them. After a failure the frames already passed to
 /// `each` mean nothing.
 pub fn Wal.open(dir: str, from: Lsn, each: (Lsn, Frame) -> ()) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
     Wal.open_with(dir, from, Options {}, each)?
@@ -179,11 +179,13 @@ pub fn Wal.open_with(dir: str, from: Lsn, opts: Options, each: (Lsn, Frame) -> (
         let last = i + 1 == starts.len()
         let file = lp.disk.Disk.open(path)?
         errdefer lp.disk.Disk.close(file)
-        read_all(file, mut buf)?
+        read_range(file, 0, lp.disk.Disk.size(file)?, mut buf)?
         let at: u64 = 0
+        let tail: u64 = 0
         while last || start + at < starts[i + 1] {
             let .Some(len) = whole(buf, at, start + at) else { break }
             if !deliver(mut buf, at, len, start + at, from, each) { fail .Corrupt { at: "$path:$at" } }
+            tail = at
             at += round_up(len)
         }
         if !last {
@@ -193,9 +195,11 @@ pub fn Wal.open_with(dir: str, from: Lsn, opts: Options, each: (Lsn, Frame) -> (
             i += 1
             continue
         }
+        // The same mark with another version byte: not ours to cut.
+        if at + BLOCK <= buf.len() && u64_at(buf, at) != MAGIC && u64_at(buf, at) << 8 == MAGIC << 8 { fail .Corrupt { at: "$path:$at" } }
         let b = at + BLOCK
         while b < buf.len() {
-            if whole(buf, b, start + b) is .Some(_) { fail .Corrupt { at: "$path:$at" } }
+            if u64_at(buf, b) == MAGIC { fail .Corrupt { at: "$path:$at" } }
             b += BLOCK
         }
         if start + at < from.n { fail .Corrupt { at: "$path: the log ends before ${from.n}" } }
@@ -203,8 +207,13 @@ pub fn Wal.open_with(dir: str, from: Lsn, opts: Options, each: (Lsn, Frame) -> (
         let clean = size % BLOCK == 0
         for x in buf.view_of()[at..] { if x != 0 { clean = false; break } }
         if !clean { lp.disk.Disk.truncate(file, at)?; size = at }
-        // A killed process can leave a whole group, or this file's name, that was never synced. Both
-        // have to be durable before anyone acts on what `each` has shown.
+        // A killed process can leave a last group, or a file name, that was never synced, or whose sync
+        // failed: then Linux shows the bytes but will never write them. So write the group again, with a
+        // zero block after it, before anyone acts on what `each` has shown.
+        read_range(file, tail, at, mut buf)?
+        buf.resize(at - tail + BLOCK, 0)
+        lp.disk.Disk.write_at(file, tail, buf)?
+        size = std.num.max(size, at + BLOCK)
         lp.disk.Disk.sync(file)?
         lp.disk.Disk.sync_dir(dir)?
         return Wal { dir: dir.clone(), opts, starts, file, next: Lsn { n: start + at }, size, closed: false, buf }
