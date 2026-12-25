@@ -109,7 +109,7 @@ test "decode accepts only what encode writes, and never traps" {
 
 test "values without an order are refused and leave the output alone" {
     let nan = 0.0 / 0.0
-    let bad: Vec<lp.types.Value> = [.F64(nan), .Null, .Bytes([1u8]), .Json("1"), .List([]), .Vector([1.0f32])]
+    let bad: Vec<lp.types.Value> = [.F64(nan), .Null, .Bytes([1u8]), .Json("1"), .List([]), .Vector([1.0f32]), .Sparse { dims: [1u32], weights: [1.0f32] }]
     for i in 0..bad.len() {
         let out = std.bytes.Bytes.new()
         out.push_byte(7u8)
