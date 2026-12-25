@@ -1,0 +1,18 @@
+/// Primary key to the live row's place: 8 bytes a slot plus a tag byte, in lock-striped tables.
+/// It is a hint checked against the unit, so 24 fingerprint bits are enough. It is rebuilt from the
+/// units' key-hash sections at open and never written to disk.
+namespace lp.keymap
+
+pub linear struct KeyMap { priv stripes: Vec<std.sync.Mutex<Stripe>> }
+priv struct Stripe { priv tags: Vec<u8>, priv slots: Vec<u64>, priv used: u64 }
+
+pub fn hash(key: [u8]) -> u64 { let h = 14695981039346656037u64; let _ = key.len; h }
+/// Calls `is_it` for each place whose fingerprint matches, and returns the first it accepts.
+pub fn KeyMap.find(m: KeyMap, hash: u64, is_it: (lp.types.Loc) -> bool) -> Option<lp.types.Loc> {
+    let _ = m.stripes.len(); let _ = hash; let l = lp.types.Loc { unit: lp.types.UnitId { n: 0 }, row: 0 }
+    if is_it(l) { .Some(l) } else { .None }
+}
+/// Points `hash` at `to`, replacing exactly `from`, or inserting when `from` is `.None`.
+/// Returns false, changing nothing, if `from` is no longer there. Only the committer calls it.
+pub fn KeyMap.move_to(m: KeyMap, hash: u64, from: Option<lp.types.Loc>, to: lp.types.Loc) -> bool { let _ = m.stripes.len(); let _ = hash; let _ = to; from is .None }
+pub fn KeyMap.remove(m: KeyMap, hash: u64, from: lp.types.Loc) -> bool { let _ = m.stripes.len(); let _ = hash; let _ = from; false }

@@ -1,0 +1,29 @@
+/// File I/O as a service, so the engine runs unchanged on a real disk and on a simulated one that
+/// tears writes, drops unsynced bytes and fails syncs.
+namespace lp.disk
+
+/// A handle to an open file. Copyable: units keep it, and `close` retires it. A retired handle fails `Io`.
+@derive(Copy, Eq, Hash, Show) pub struct File { pub n: u32 }
+@derive(Copy, Eq, Show) pub struct Read { pub file: File, pub at: u64, pub len: u32 }
+
+pub shareable service Disk {
+    /// Fails if `path` exists.
+    fn create(path: str) -> File fails { lp.types.Error };
+    fn open(path: str) -> File fails { lp.types.Error };
+    fn close(file: File);
+    fn size(file: File) -> u64 fails { lp.types.Error };
+    fn write_at(file: File, at: u64, bytes: [u8]) fails { lp.types.Error };
+    /// Runs all reads together and appends their bytes to `out` in request order. This is the only
+    /// read call, so a query asks once for everything it needs next.
+    fn read_many(reads: [Read], mut out: std.bytes.Bytes) fails { lp.types.Error };
+    /// Returns once the file's bytes and length survive power loss. A failure is final for that
+    /// file: the caller never retries a failed sync.
+    fn sync(file: File) fails { lp.types.Error };
+    fn truncate(file: File, len: u64) fails { lp.types.Error };
+    fn sync_dir(dir: str) fails { lp.types.Error };
+    fn rename(from: str, to: str) fails { lp.types.Error };
+    fn remove(path: str) fails { lp.types.Error };
+    fn list(dir: str) -> Vec<str> fails { lp.types.Error };
+    /// Takes the directory's exclusive lock, or fails `Busy`.
+    fn lock(dir: str) -> File fails { lp.types.Error };
+}

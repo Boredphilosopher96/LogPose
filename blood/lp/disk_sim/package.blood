@@ -1,0 +1,6 @@
+/// A simulated `lp.disk.Disk` with torn writes, lost unsynced bytes, failed syncs and seeded crashes.
+Package {
+    name: "lp.disk_sim"
+    caps: []
+    deps: [Dep { name: "lp.types" }, Dep { name: "lp.disk" }]
+}

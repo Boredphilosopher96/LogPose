@@ -1,0 +1,15 @@
+/// Versions, the commit pipeline, merges, flush and recovery.
+Package {
+    name: "lp.collection"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.rowset" }
+        Dep { name: "lp.wal" }
+        Dep { name: "lp.router" }
+        Dep { name: "lp.keymap" }
+        Dep { name: "lp.unit" }
+        Dep { name: "lp.disk" }
+    ]
+}

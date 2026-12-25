@@ -1,0 +1,105 @@
+/// Model of one key while a committer, a merge and a reader interleave. It fixes the order of steps
+/// that `Collection` must follow:
+///   commit:  make the group durable, move the key map, publish the version, acknowledge
+///   merge:   build from a pinned version; install with deaths since the pin applied and a forward from
+///            the input; repoint the key map; drop the forward
+///   read:    read the key map, then pin a version, then resolve; retry only when the pinned version lacks the place
+/// The property is strict: a get never returns anything older than what a scan could already see.
+/// Commit, install and repoint all run on the committer. The build and readers run anywhere.
+namespace lp.collection.protocol_tests
+
+priv const MERGED: u8 = 4
+@derive(Eq, Copy) priv enum Bug { None, PublishBeforeMap, InstallIgnoresDeaths, ReadRetriesDead, DropForwardEarly }
+@derive(Eq, Ord, Hash, Copy) priv enum Act { Commit1, Commit2, Build, Install, Repoint, DropForward, Start, Pin }
+/// Write `w` stores value `w` at place `w`. The merge copies one place to `MERGED`. 0 is "absent".
+@derive(Eq, Ord, Hash, Copy) priv struct St {
+    priv live: u8, priv units: u8, priv map: u8, priv next: u8, priv publishing: bool, priv acked: u8,
+    priv src: u8, priv copied: u8, priv stage: u8, priv fwd: bool,
+    priv reading: bool, priv r_place: u8, priv r_min: u8, priv r_bad: bool, priv lost: bool,
+}
+@derive(Copy) priv struct M { priv bug: Bug }
+
+priv fn bit(p: u8) -> u8 { if p == 0 { 0 } else { 1u8 << (p - 1) } }
+priv fn follow(s: St, p: u8) -> u8 { if s.fwd && p == s.src { MERGED } else { p } }
+priv fn value(s: St, p: u8) -> u8 { if p == MERGED { s.copied } else { p } }
+
+priv fn go(m: M, s: St, a: Act) -> Option<St> {
+    let n = s
+    match a {
+        .Commit1 => {
+            if s.publishing || s.next > 3 { return .None }
+            // The committer finds the old row through the map; it must be the live one.
+            if follow(s, s.map) != s.live { n.lost = true }
+            n.publishing = true
+            if m.bug is .PublishBeforeMap { n.live = s.next; n.units = s.units | bit(s.next) } else { n.map = s.next }
+        },
+        .Commit2 => {
+            if !s.publishing { return .None }
+            n.map = s.next; n.live = s.next; n.units = s.units | bit(s.next)
+            n.acked = s.next; n.next = s.next + 1; n.publishing = false
+        },
+        .Build => {
+            if s.stage != 0 || s.live == 0 { return .None }
+            n.src = s.live; n.copied = s.live; n.stage = 1
+        },
+        .Install => {
+            if s.stage != 1 || s.publishing { return .None }
+            if s.live == s.src || m.bug is .InstallIgnoresDeaths { n.live = MERGED }
+            n.units = (s.units & ~bit(s.src)) | bit(MERGED); n.fwd = !(m.bug is .DropForwardEarly); n.stage = 2
+        },
+        .Repoint => {
+            if s.stage != 2 || s.publishing { return .None }
+            if s.map == s.src { n.map = MERGED }
+            n.stage = 3
+        },
+        .DropForward => { if s.stage != 3 || s.publishing { return .None }; n.fwd = false; n.stage = 4 },
+        .Start => {
+            if s.reading { return .None }
+            n.reading = true; n.r_place = s.map; n.r_min = value(s, s.live)
+        },
+        .Pin => {
+            if !s.reading { return .None }
+            let p = follow(s, s.r_place)
+            let live = s.live
+            let here = p == 0 || (s.units & bit(p)) != 0
+            if here && (p == 0 || p == live || !(m.bug is .ReadRetriesDead)) {
+                if value(s, p) < s.r_min { n.r_bad = true }
+                n.reading = false; n.r_place = 0; n.r_min = 0
+            } else { n.r_place = s.map }
+        },
+    }
+    .Some(n)
+}
+
+impl verify.Model<St, Act> for M {
+    fn init(_m: Self, mut out: Vec<St>) {
+        out.push(St { live: 0, units: 0, map: 0, next: 1, publishing: false, acked: 0, src: 0, copied: 0, stage: 0, fwd: false,
+            reading: false, r_place: 0, r_min: 0, r_bad: false, lost: false })
+    }
+    fn actions(m: Self, s: St, mut out: Vec<Act>) {
+        let all: [Act; 8] = [.Commit1, .Commit2, .Build, .Install, .Repoint, .DropForward, .Start, .Pin]
+        for i in 0..8 { if go(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: St, a: Act) -> Option<St> { go(m, s, a) }
+    fn check(_m: Self, s: St, mut broken: Vec<verify.FailureId>) {
+        if s.r_bad { broken.push(verify.FailureId.invariant("read", verify.FailureKind.Custom("stale"))) }
+        if s.lost { broken.push(verify.FailureId.invariant("commit", verify.FailureKind.Custom("wrong-row-killed"))) }
+        if s.live == MERGED && s.copied < s.acked { broken.push(verify.FailureId.invariant("merge", verify.FailureKind.Custom("resurrected"))) }
+    }
+}
+priv fn run(bug: Bug) -> verify.Proof<Act> {
+    verify.spec<M, St, Act>(M { bug }).try_explore(.{ name: "commit-merge-read", max_states: .Some(100_000), deadlock: true }).verdict
+}
+
+test "every interleaving of commit, merge and read is linearizable for a key" {
+    let p = run(.None)
+    if p is .Proved { stats: .Graph { states, edges, .. } } { assert states > 100; assert edges > states } else { assert false }
+}
+test "each step of the protocol is needed" {
+    assert run(.PublishBeforeMap) is .Violated { .. }
+    assert run(.InstallIgnoresDeaths) is .Violated { .. }
+    assert run(.DropForwardEarly) is .Violated { .. }
+}
+test "a get does not need the dead set: retrying dead places proves the same property" {
+    assert run(.ReadRetriesDead) is .Proved { .. }
+}

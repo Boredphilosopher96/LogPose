@@ -1,0 +1,7 @@
+/// Row bitsets and copy-on-write dead-row sets.
+Package {
+    name: "lp.rowset"
+    caps: []
+    deps: [
+    ]
+}

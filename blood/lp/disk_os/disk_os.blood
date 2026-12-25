@@ -1,0 +1,5 @@
+/// Real-disk layers. `Pool` runs `pread`s on the task pool. `Ring` (added beside it) batches them
+/// through io_uring with `O_DIRECT`, and is chosen at startup when the kernel allows it.
+namespace lp.disk_os
+
+pub const ALIGN: u64 = 4096

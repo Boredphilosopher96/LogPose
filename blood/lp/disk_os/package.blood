@@ -1,0 +1,6 @@
+/// Real-disk layers of `lp.disk.Disk`: a thread-pool one and an io_uring one.
+Package {
+    name: "lp.disk_os"
+    caps: [.Fs, .Scheduler]
+    deps: [Dep { name: "lp.types" }, Dep { name: "lp.disk" }]
+}

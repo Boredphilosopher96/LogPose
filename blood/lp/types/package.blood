@@ -1,0 +1,2 @@
+/// Shared vocabulary: ids, schema, values, filters, batches, errors. No I/O.
+Package { name: "lp.types", caps: [] }

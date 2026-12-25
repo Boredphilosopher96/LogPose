@@ -1,0 +1,8 @@
+/// Primary key to current row location.
+Package {
+    name: "lp.keymap"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+    ]
+}

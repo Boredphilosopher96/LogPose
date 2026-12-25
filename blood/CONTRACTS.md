@@ -1,0 +1,156 @@
+# LogPose engine: module contracts
+
+The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.0.22 (`blood check`), and the bodies are stubs or slow reference versions. This page gives what a signature can't: who owns what, the invariants, the tests that prove a module, and the build order. The reasons are in the design doc, "LogPose engine design".
+
+## Rules for every module
+
+1. Change bodies and `priv` items freely. A change to a `pub` item, in your own package or another, goes in a pull request of its own that updates this file first, because other lanes build against it. `lp.types` is the strictest case: every package depends on it.
+2. Only `lp.disk_os` touches files, and only it and `lp.engine` may start threads. Everything else takes `Disk` or `Tasks` through `needs`.
+3. Everything published to readers is immutable. The key map is the only structure that readers and the committer share and that changes in place.
+4. A hot path does not allocate after warm-up. Prove it with `@budget(max_heap_allocs: 0)` on a test wrapper.
+5. Every fast path has a slow twin, and a seeded test compares them. The twin is the specification.
+6. Bytes read from disk are checked before use. A bad byte gives `Error.Corrupt`, never a trap.
+7. A trap is a bug. Expected failures use `fails { lp.types.Error }`.
+
+## Terms
+
+| Term | Meaning |
+| --- | --- |
+| Unit | An immutable set of rows with its indexes, in memory or in a file |
+| Version | The units, dead rows and routers that a reader pins |
+| Router | The centroid tree of a vector field, shared by all units |
+| Node | One cluster in the router |
+| Dead rows | Rows of a unit that were later replaced or deleted |
+| Key map | Primary key to the row's current place |
+| Committer | The one task per collection that applies writes and installs merges |
+
+## Modules
+
+| Package | Does | Depends on |
+| --- | --- | --- |
+| `lp.types` | Ids, schema, values, filters, batches, errors, key encoding | none |
+| `lp.rowset` | Row bitsets, copy-on-write dead rows | none |
+| `lp.kern` | SIMD kernels and scalar twins | none |
+| `lp.quant` | Vector codes, block scan, top-k | kern, types |
+| `lp.router` | Centroid tree: assign, walk, split | kern, types |
+| `lp.codec` | Column pages | types, rowset |
+| `lp.oindex` | Ordered index for all non-vector fields | types, rowset |
+| `lp.keymap` | Key to place | types |
+| `lp.disk` | The disk service | types |
+| `lp.disk_os`, `lp.disk_sim` | Real and simulated disks | disk, types |
+| `lp.wal` | The shared log | disk, types |
+| `lp.unit` | Build, read, merge, persist units | rowset, kern, quant, router, codec, oindex, disk |
+| `lp.collection` | Versions, commits, merges, flush, manifest, recovery | unit, wal, keymap, router, rowset, disk |
+| `lp.query` | Plan, run, explain | unit, collection (types and service only), router, quant, oindex |
+| `lp.engine` | Catalog, memory budget, background work | collection, query, wal, disk |
+
+## Invariants and proofs
+
+### types
+
+- Byte order of `encode_key` equals value order, for tuples too. `decode_key` inverts it. `-0.0` equals `0.0`; NaN is refused at validation.
+- Proof: property test over random tuples, including empty strings, embedded zero bytes and integer limits.
+
+### rowset
+
+- Bits past `rows` are zero after every operation, so `count` never needs a mask.
+- `Dead.with` changes only the pages it touches; an older `Dead` still reads the same.
+- Proof: compare with a `Set<u32>` under random operations.
+
+### kern, quant
+
+- Kernel and twin agree exactly for integers, and within 4 units in the last place per 256 dimensions for floats.
+- A code depends only on (spec, centroid, vector). So a copied code equals a re-encoded one, byte for byte.
+- `scan_block` drops a row only when its lower bound passes `top.bound()`. On random unit vectors the bound fails for fewer than 1 row in 1,000.
+- Proof: twins; and scanning every block then taking exact distances gives the exact top 10 in at least 99.9% of queries.
+
+### router
+
+- Ids are never reused, and a split keeps every other node unchanged.
+- `walk` yields each leaf once, in ascending key order.
+- For any vector, each older router's assigned node is a leaf of the newer router or an ancestor of leaves there.
+- Proof: random split sequences against a plain array model.
+
+### oindex, codec
+
+- `select` equals a scan of the decoded values, for every operator and both layouts.
+- `estimate` always brackets the true count.
+- `walk` visits rows by (term, row), and `desc` is the exact reverse.
+- Null rows have no term. `Ne` and `Not` are complements over live rows and are applied by `Unit.select`, not here.
+
+### keymap
+
+- Fingerprint matches are hints. `find` returns a place only after `is_it` accepted it.
+- Only the committer writes. Readers take one stripe lock per lookup.
+- Memory is at most 16 bytes per key above 100,000 keys, averaged over stripes, which grow one at a time.
+
+### disk, wal
+
+- `sync` is the only durability point. After a failed `sync` the file is never written again.
+- `Wal.commit` is all or nothing. Replay returns exactly the acknowledged frames, plus possibly a whole last group whose acknowledgement was lost.
+- A frame whose checksum fails is a torn tail only if no whole frame follows it. Otherwise it is corruption.
+- Proof: `lp.disk_sim` with a crash after every write and sync, for thousands of seeds.
+
+### unit
+
+- Rows are in (node, key) order, or key order without a vector field. A node is one contiguous row range, starting at any row. Its code blocks count from that start, and only its last block is padded.
+- A persisted unit has the same bytes as the in-memory one.
+- `merge` keeps exactly the live rows, with the same values. `to` maps each input row to its new place or to `DROPPED`.
+- `merge` re-encodes a row only if its node was split or is `ROOT`.
+- Proof: `merge` against a sorted-map model; `select` against evaluating the filter on fetched rows.
+
+### collection
+
+- Commit order: log is durable, key map moves, version is published, writer is acknowledged.
+- Merge order: build from a pinned version; on the committer, apply deaths that happened since the pin and publish with `moved`; repoint the key map in slices of 4,096 between commits; drop `moved`.
+- Each key has at most one live row in a version.
+- A manifest names only files that are synced along with their directory. A checkpoint covers a log position only when every row before it is in a named file.
+- Files are deleted when no manifest names them and the last version holding them is released.
+- Proof: `protocol_tests.blood` checks every interleaving of the first two. Add a crash test that compares recovery with a model after each simulated power cut.
+
+### query
+
+- Deleted and filtered rows never reach `TopK`, so a result cannot be short while matches exist.
+- The scan visits a node's rows in all units, plus rows filed under its ancestors, each once per query. `ROOT` rows are always scanned.
+- `estimate`s and actuals both appear in `Explain`.
+- Proof: with `beta` large enough to visit everything, results equal an exact scan for random filters.
+
+## Build order
+
+Work in one lane does not touch another lane's files.
+
+| Lane | Packages | Can start | Done when |
+| --- | --- | --- | --- |
+| A | `disk_os`, `disk_sim`, `wal` | now | crash tests pass; group commit reaches the raw sync rate of the disk |
+| B | `types`, `rowset`, `codec`, `oindex` | now | twin tests pass; a range over 1M rows selects in under 1 ms |
+| C | `kern`, `quant`, `router` | now | recall and speed targets below, on real embeddings |
+| D | `keymap`, `collection` | now, with a stub unit | protocol and crash tests pass |
+| E | `unit` | now for scalar rows; vector part when C has encode and scan | merge and select match their models |
+| F | `query` | now, with an in-memory `Collection` layer | exact when `beta` is large; the recall table below |
+| G | `engine`, HTTP server, CLI | when D and F run together | the product contract's tests pass |
+| H | Benchmarks against Milvus and Cassandra | now | one command reruns every comparison |
+
+Lane B lands `encode_key` and `RowSet` first, because D, E and F use them. The bodies here already work, slowly, for `RowSet` and the kernels.
+
+## Targets for lane C and F
+
+Reference run: 549,000 real 768-dimension embeddings (arXiv abstracts, InstructorXL), recall at 10, 120 queries, 1,100 clusters, exact distances.
+
+| `beta` | No filter | 10% match | 1% match | 0.1% match | 10%, none near the query |
+| --- | --- | --- | --- | --- | --- |
+| 0.00 | 0.884 | 0.972 | 0.993 | 0.997 | 0.894 |
+| 0.05 | 0.943 | 0.990 | 0.999 | 0.999 | 0.972 |
+| 0.10 | 0.982 | 0.998 | 1.000 | 1.000 | 0.995 |
+| fixed 32 clusters | 0.959 | 0.938 | 0.827 | 0.560 | 0.395 |
+
+- `scan32`: at most 10 ns per 768-dimension code from memory on AVX2, 6 ns on AVX-512.
+- One core at recall 0.95 on 1M x 768: 2,500 queries per second or more.
+
+## Open until measured
+
+| Choice | Default now | Changes if |
+| --- | --- | --- |
+| `disk_os` layer | thread pool of `pread`s first, io_uring beside it | the pool reaches 80% of io_uring's random reads |
+| Committer thread | a pool task that never yields its slot | dedicated threads work in the Blood version we pin |
+| CPU target | build for the machine; ship `x86-64-v3` with AVX-512 checked at run time | run-time dispatch costs more than 5% |
+| `ext_bits` | 4 | recall without raw vectors is below 0.98 at 4, or equal at 3 |

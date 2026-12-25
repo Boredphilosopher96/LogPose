@@ -1,0 +1,4 @@
+Workspace {
+    members: ["lp/*"]
+    toolchain: "0.0.22"
+}

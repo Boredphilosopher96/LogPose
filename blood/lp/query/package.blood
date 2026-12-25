@@ -1,0 +1,16 @@
+/// Plan, run and explain reads over one pinned version.
+Package {
+    name: "lp.query"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.rowset" }
+        Dep { name: "lp.kern" }
+        Dep { name: "lp.quant" }
+        Dep { name: "lp.router" }
+        Dep { name: "lp.oindex" }
+        Dep { name: "lp.unit" }
+        Dep { name: "lp.collection" }
+        Dep { name: "lp.disk" }
+    ]
+}

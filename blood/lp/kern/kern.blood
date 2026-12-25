@@ -1,0 +1,34 @@
+/// SIMD kernels. Each public kernel has a `scalar_` twin, and a test compares them on random input.
+/// The twin is the specification.
+namespace lp.kern
+
+/// Squared L2 distance. Lengths are equal.
+pub fn l2(a: [f32], b: [f32]) -> f32 requires a.len == b.len { scalar_l2(a, b) }
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len { scalar_dot(a, b) }
+pub fn scalar_l2(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
+    let s = 0.0f32
+    for i in 0..a.len { let d = a[i] - b[i]; s = s + d * d }
+    s
+}
+pub fn scalar_dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
+    let s = 0.0f32
+    for i in 0..a.len { s = s + a[i] * b[i] }
+    s
+}
+/// Bytes of one 1-bit code block: 32 rows, `dim` rounded up to 64 bits each.
+pub fn block_bytes(dim: u32) -> u64 { ((dim.to_u64() + 63) / 64) * 8 * 32 }
+/// Sums the 4-bit lookup table `lut` over one block of 32 codes, giving one u16 per row.
+/// `lut` holds 16 bytes per 4 dimensions. Entries are scaled so no sum exceeds 65,535.
+pub fn scan32(lut: [u8], block: [u8], mut out: [u16]) requires out.len == 32 && lut.len == block.len {
+    for r in 0..32u64 { out[r] = scalar_scan1(lut, block, r) }
+}
+/// Row `r`'s sum. Byte `32 * g + r` packs nibble group `2g` (low) and `2g + 1` (high).
+pub fn scalar_scan1(lut: [u8], block: [u8], r: u64) -> u16 {
+    let s = 0u16
+    for g in 0..(block.len / 32) {
+        let b = block[g * 32 + r].to_u64()
+        s = s + lut[g * 32 + (b & 15)].to_u16()
+        s = s + lut[g * 32 + 16 + (b >> 4u64)].to_u16()
+    }
+    s
+}

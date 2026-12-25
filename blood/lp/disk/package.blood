@@ -1,0 +1,8 @@
+/// The only package that touches files. Everything above it uses the Disk service.
+Package {
+    name: "lp.disk"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+    ]
+}

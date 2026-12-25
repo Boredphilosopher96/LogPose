@@ -1,0 +1,15 @@
+/// The one immutable row format, in memory and on disk: build, read, merge.
+Package {
+    name: "lp.unit"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.rowset" }
+        Dep { name: "lp.kern" }
+        Dep { name: "lp.quant" }
+        Dep { name: "lp.codec" }
+        Dep { name: "lp.router" }
+        Dep { name: "lp.oindex" }
+        Dep { name: "lp.disk" }
+    ]
+}

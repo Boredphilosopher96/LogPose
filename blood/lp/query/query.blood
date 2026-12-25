@@ -1,0 +1,35 @@
+/// Reads over one pinned version. One vector operator covers every filter selectivity: it walks
+/// clusters nearest first, scores only matching live rows, and stops when no unvisited cluster can
+/// plausibly improve the result.
+namespace lp.query
+
+pub struct Near { pub field: lp.types.FieldId, pub vector: Vec<f32>, pub recall: f32 = 0.95 }
+@derive(Copy, Show) pub struct Order { pub field: lp.types.FieldId, pub desc: bool }
+/// With `near`, results are by distance. Else by `order`, or by key. `after` resumes a scroll.
+pub struct Query {
+    pub near: Option<Near>, pub filter: lp.types.Filter, pub order: Option<Order>, pub limit: u32,
+    pub fields: Vec<lp.types.FieldId>, pub after: Option<Vec<u8>>, pub explain: bool = false,
+}
+pub struct Row { pub loc: lp.types.Loc, pub score: f32, pub values: Vec<lp.types.Value> }
+pub struct Page { pub seq: lp.types.Seq, pub rows: Vec<Row>, pub next: Option<Vec<u8>>, pub explain: Option<Explain> }
+
+@derive(Copy, Eq, Show) pub enum Access { Probe, ScoreMatches, IndexOrder, KeyOrder, SortMatches }
+/// What ran, with the estimate beside the actual.
+@derive(Show) pub struct Explain {
+    pub access: Access, pub matches_low: u64, pub matches_high: u64, pub matches: u64, pub clusters: u64, pub codes: u64, pub refined: u64,
+    pub exact: u64, pub bytes_read: u64, pub reads: u64, pub micros: u64,
+}
+
+pub fn run(v: lp.collection.Version, q: Query) -> Page needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = q.limit; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+    Page { seq: v.seq, rows: [], next: .None, explain: .None }
+}
+/// Exact. Popcount of the filter's live rows.
+pub fn count(v: lp.collection.Version, f: lp.types.Filter) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = f is .True; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; v.seq.n
+}
+/// Measures the `beta` that reaches each recall, by running sampled rows as queries against an exact
+/// scan. The engine reruns it after the collection grows fourfold.
+pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<(f32, f32)> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = v.seq; let _ = field; let _ = samples; let _ = seed; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; []
+}

@@ -1,0 +1,89 @@
+/// The one row format. The committer builds a small unit in memory per group; merges make larger
+/// ones; a flush writes a unit's bytes to a file unchanged. So there is one builder, one reader and
+/// one merge, whatever tier the rows are in.
+///
+/// Row order: with a vector field, rows are sorted by (router node of the first vector field, key).
+/// Without one, by key. `RowSet`s, code blocks and vectors therefore line up in a probed cluster.
+///
+/// Bytes, all little-endian, each section starting on 4 KiB and covered by a checksum:
+///   header | blocks | key order | key hashes | per field: index | per vector field: node directory,
+///   near codes, extended codes, raw vectors | statistics | section table | footer
+namespace lp.unit
+
+@derive(Copy, Eq, Show) @repr(u8) pub enum Section { Blocks, KeyOrder, KeyHashes, Index, Nodes, Near, Ext, Raw, Stats }
+
+/// `Resident` sections are held in memory within the engine's budget. A section that does not fit is
+/// read on demand through `Disk`; results are the same and `explain` counts the bytes.
+pub struct Unit { priv id: lp.types.UnitId, priv rows: u32, priv bytes: Vec<u8>, priv file: Option<lp.disk.File> }
+
+pub fn Unit.id(u: Unit) -> lp.types.UnitId { u.id }
+pub fn Unit.rows(u: Unit) -> u32 { u.rows }
+
+/// Vector fields and what encodes them, passed to every build and merge.
+pub struct Plan { pub schema: lp.types.Schema, pub specs: Vec<lp.quant.Spec> }
+
+/// Builds a unit in memory. Keys are distinct. Vector rows are filed under `ROOT`: routing is left to
+/// the first merge, so a commit never pays for it.
+pub fn build(p: Plan, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit fails { lp.types.Error } {
+    let _ = p.specs.len(); let _ = rows.len; Unit { id, rows: 0, bytes: [], file: .None }
+}
+
+/// The new place of every surviving input row, for the key map: `to[i][row]`, or `DROPPED`.
+pub const DROPPED: u32 = 0xffff_ffff
+pub struct Merged { pub unit: Unit, pub to: Vec<Vec<u32>> }
+
+/// Merges live rows of `inputs` into one unit. Vector rows still filed under `ROOT` or a split node
+/// are routed and encoded; every other code is copied. Reads and writes through `Disk` when
+/// `path` is given, and the file is synced before return.
+pub fn merge(p: Plan, id: lp.types.UnitId, inputs: [view Unit], live: [lp.rowset.RowSet], routers: [lp.router.Router], path: Option<str>)
+    -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let _ = p.specs.len(); let _ = inputs.len; let _ = live.len; let _ = routers.len; let _ = path is .None
+    Merged { unit: Unit { id, rows: 0, bytes: [], file: .None }, to: [] }
+}
+
+/// Writes an in-memory unit's bytes to `path` and syncs the file. The unit stays readable.
+pub fn Unit.persist(u: Unit, path: str) -> lp.disk.File needs { lp.disk.Disk } fails { lp.types.Error } {
+    let f = lp.disk.Disk.create(path)?; lp.disk.Disk.write_at(f, 0, u.bytes)?; lp.disk.Disk.sync(f)?; f
+}
+/// Opens a file, checks the footer and section table, and loads the sections `resident` accepts.
+pub fn Unit.open(p: Plan, path: str, resident: (Section, u64) -> bool) -> Unit needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = p.specs.len(); let _ = resident(.Stats, 0); let f = lp.disk.Disk.open(path)?
+    Unit { id: lp.types.UnitId { n: 0 }, rows: 0, bytes: [], file: .Some(f) }
+}
+
+/// The rows matching `f`, before dead rows are removed. Uses indexes where they exist and block scans
+/// elsewhere, cheapest first, and skips a term that can no longer change the result.
+pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = f is .True; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; lp.rowset.RowSet.full(u.rows)
+}
+/// Bounds on `select(f).count()` from statistics alone.
+pub fn Unit.estimate(u: Unit, f: lp.types.Filter) -> (u32, u32) { let _ = f is .True; (0, u.rows) }
+
+/// Rows filed under `node` in vector field `field`, as `from..to`. Empty when there are none. For a
+/// second vector field the range indexes that field's own order, mapped by its node directory.
+pub fn Unit.node_rows(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { let _ = field; let _ = node; let _ = u.rows; (0, 0) }
+/// Scores the rows of `node` that are in `keep`.
+pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.quant.Query, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK)
+    needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let _ = field; let _ = node; let _ = lp.rowset.RowSet.rows(keep); let _ = slot; let _ = lp.quant.TopK.bound(top)
+    let _ = lp.quant.scan_block(q, [], [], 0, slot, 0, mut top); let _ = u.rows
+    lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+}
+/// Exact distances of `rows`, in order.
+pub fn Unit.exact(u: Unit, field: lp.types.FieldId, q: [f32], rows: [u32], mut out: Vec<f32>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = field; let _ = q.len; let _ = u.rows; for _r in rows { out.push(0.0) }; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+}
+/// The listed fields of `rows`, in order. Reads every block it needs in one `read_many`.
+pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = u.rows; let _ = rows.len; let _ = fields.len; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; []
+}
+/// The row holding `key`, dead or not. Serves reads of an old snapshot, which cannot use the key map.
+pub fn Unit.find_key(u: Unit, hash: u64, key: [u8]) -> Option<u32> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = hash; let _ = key.len; let _ = u.rows; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; .None
+}
+/// Calls `each` with rows in key order from the first key at or after `from`, until it returns false.
+pub fn Unit.keys_from(u: Unit, from: [u8], each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = u.rows; let _ = each(from, 0); lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+}

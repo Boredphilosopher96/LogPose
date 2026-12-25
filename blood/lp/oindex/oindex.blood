@@ -1,0 +1,21 @@
+/// One index shape for every non-vector field. Terms are order-preserving bytes, sorted. A field with
+/// few distinct terms keeps one posting set per term. A field with many keeps rows in term order, cut
+/// into equal-size buckets that each carry a posting set, so a wide range is an OR of whole buckets
+/// plus two partial ones. JSON terms are `path 0x00 kind value`; list fields file a row under each item.
+namespace lp.oindex
+
+/// Appends an index section. `terms[i]` belongs to `rows[i]`; pairs are sorted by term, then row.
+pub fn build(terms: Vec<Vec<u8>>, rows: [u32], unit_rows: u32, mut out: std.bytes.Bytes) { let _ = terms.len(); let _ = rows.len; out.push_u32_le(unit_rows) }
+
+@derive(Copy) pub enum Bound { Open, At { incl: bool } }
+/// Half-line or interval over term bytes. An `Open` side ignores its bytes.
+pub struct Range { pub lo: Vec<u8>, pub lo_at: Bound, pub hi: Vec<u8>, pub hi_at: Bound }
+
+/// ORs the rows whose term is in `r` into `out`.
+pub fn select(index: [u8], r: Range, mut out: lp.rowset.RowSet) fails { lp.types.Error } { let _ = index.len; let _ = r.lo.len(); let _ = lp.rowset.RowSet.rows(out); fail .Invalid { why: "todo" } }
+/// Lower and upper bound on how many rows `select` would add, from the bucket directory alone.
+pub fn estimate(index: [u8], r: Range) -> (u32, u32) { let _ = index.len; let _ = r.lo.len(); (0, 0) }
+/// Calls `each` in term order with rows that are in `keep`, until `each` returns false. Serves order-by.
+pub fn walk(index: [u8], r: Range, desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool) fails { lp.types.Error } {
+    let _ = r.lo.len(); let _ = desc; let _ = lp.rowset.RowSet.rows(keep); let _ = each(index, 0); fail .Invalid { why: "todo" }
+}
