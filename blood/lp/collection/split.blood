@@ -1,0 +1,94 @@
+/// Splitting vector clusters as a collection grows.
+///
+/// A merge that could fill a cluster first splits those that are too large, and then files its rows by the
+/// new router. Rows in other units stay under the node that was split until their own next merge, and a
+/// search finds them there, because it also scans the ancestors of every leaf it visits.
+namespace lp.collection
+
+/// The most children of one split, the rows sampled for each, and the fewest that will do.
+priv const MAX_CHILDREN: u64 = 64
+priv const SAMPLE: u64 = 128
+priv const LEAST_SAMPLE: u64 = 16
+
+/// Splits every leaf that holds too many rows. Does nothing while another task is at it.
+fn Store.split(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = s.split_work.try_with() { mut _w =>
+        let v = s.pin()
+        let found = v.with() { v => try find_splits(v, s.o.leaf_rows.to_u64()) }
+        // Nothing else replaces routers, so these are still the newest.
+        let grown: Vec<Option<lp.router.Router>> = []
+        if found is .Ok(all) { v.with() { v => for i in 0..all.len() { grown.push(if all[i].is_empty() { .None } else { .Some(v.routers[i].with() { r => r.grow(all[i]) }) }) } } }
+        unpin(move v)
+        let _ = given(move found)?
+        if grown.any({ r => r is .Some(_) }) { s.install_routers(move grown) }
+    }
+}
+fn Store.install_routers(s: Store, move grown: Vec<Option<lp.router.Router>>) needs { lp.disk.Disk } {
+    s.turn()
+    let now = s.pin()
+    let next = now.with() { v => v.next([], []) }
+    unpin(move now)
+    for i in 0..grown.len() {
+        if std.mem.replace(mut grown[i], .None) is .Some(r) { std.mem.replace(mut next.routers[i], std.sync.Shared.new(r)).release() }
+    }
+    s.publish(move next)
+    s.pass()
+}
+
+/// The splits due in each vector field.
+priv fn find_splits(v: Version, size: u64) -> Vec<Vec<lp.router.Split>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let out: Vec<Vec<lp.router.Split>> = []
+    for f in v.schema.fields {
+        let .Vector { dim, metric } = f.kind else { continue }
+        let nodes = v.routers[out.len()].with() { r => r.nodes().to_vec() }
+        let rows = Vec.filled<u64>(nodes.len(), 0)
+        for p in v.parts {
+            let (alive, all) = (p.alive(), p.dead.rows().to_u64())
+            given(p.unit.with() { u => try u.each_node(f.id) { node, n => let i = node.n.to_u64(); rows[i] = rows[i] + n.to_u64() * alive / all } })?
+        }
+        let expected = settled(nodes, rows, size)
+        let splits: Vec<lp.router.Split> = []
+        for i in 0..nodes.len() {
+            if !nodes[i].leaf || expected[i] * 2 <= size * 3 { continue }
+            let id = lp.types.NodeId { n: i.to_u32() }
+            let want = std.num.min(MAX_CHILDREN, (expected[i] + size - 1) / size)
+            let sample = sample_of(v, f.id, id, rows[i], SAMPLE * want)?
+            let children = std.num.min(want, sample.len() / dim.to_u64() / LEAST_SAMPLE)
+            if children >= 2 { splits.push(lp.router.cluster(dim, metric, id, sample, children.to_u32(), i)) }
+        }
+        out.push(move splits)
+    }
+    out
+}
+/// How many rows each leaf will hold once merges have moved every row down to one. The rows of a split node
+/// are expected to spread as those already below it do. Without this, splits would lag behind a load: most
+/// rows a merge takes are not under any leaf yet.
+priv fn settled(nodes: [lp.router.Node], rows: [u64], size: u64) -> Vec<u64> {
+    // Parents come before their children. A little is added to each node, as a few rows say little.
+    let below: Vec<u64> = [n + size / 8 + 1 for n in rows]
+    for i in 1..nodes.len { let k = nodes.len - i; let up = nodes[k].parent.n.to_u64(); below[up] = below[up] + below[k] }
+    let spread = Vec.filled<u64>(nodes.len, 0)
+    for i in 1..nodes.len { let up = nodes[i].parent.n.to_u64(); spread[up] = spread[up] + below[i] }
+    let out = rows.to_vec()
+    for i in 1..nodes.len { let up = nodes[i].parent.n.to_u64(); out[i] = out[i] + out[up] * below[i] / spread[up] }
+    out
+}
+
+/// The vectors of about `take` of the `rows` live rows under `node`, evenly spread.
+priv fn sample_of(v: Version, field: lp.types.FieldId, node: lp.types.NodeId, rows: u64, take: u64) -> Vec<f32> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let step = std.num.max(rows / take, 1)
+    let out: Vec<f32> = []
+    let at = 0u64
+    for p in v.parts {
+        let some: Vec<u32> = []
+        for row in given(p.unit.with() { u => try u.rows_under(field, node) })? {
+            if p.dead.has(row) { continue }
+            if at % step == 0 { some.push(row) }
+            at += 1
+        }
+        for values in given(p.unit.with() { u => try u.fetch(some, [field]) })? {
+            if values[0] is .Vector(x) { for y in x { out.push(y) } }
+        }
+    }
+    out
+}

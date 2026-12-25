@@ -6,17 +6,22 @@ priv const KEYS: u64 = 40
 priv const KEY: lp.types.FieldId = lp.types.FieldId { n: 1 }
 priv const VALUE: lp.types.FieldId = lp.types.FieldId { n: 2 }
 priv const POINT: lp.types.FieldId = lp.types.FieldId { n: 3 }
+priv const ARROW: lp.types.FieldId = lp.types.FieldId { n: 4 }
 /// Tiny, so that every kind of merge happens within a few writes.
 priv fn tiny(dice: u64) -> Options {
-    Options { flush_bytes: 2_000 + dice % 5 * 1_500, fanout: 2 + (dice / 8 % 2).to_u32(), max_unit_rows: 10 + (dice / 32 % 3 * 40).to_u32(), slice_rows: 1 + (dice / 128 % 3 * 6).to_u32() }
+    Options { flush_bytes: 2_000 + dice % 5 * 1_500, fanout: 2 + (dice / 8 % 2).to_u32(), max_unit_rows: 10 + (dice / 32 % 3 * 40).to_u32(), slice_rows: 1 + (dice / 128 % 3 * 6).to_u32(),
+        leaf_rows: 1 + (dice / 512 % 3 * 3).to_u32() }
 }
 priv fn small_schema() -> lp.types.Schema {
     lp.types.Schema { key: [KEY], fields: [
         lp.types.Field { id: KEY, name: "k", kind: .I64, nullable: false }, lp.types.Field { id: VALUE, name: "v", kind: .I64 },
         lp.types.Field { id: POINT, name: "p", kind: .Vector { dim: 2, metric: .L2 } },
+        lp.types.Field { id: ARROW, name: "a", kind: .Vector { dim: 3, metric: .Cosine } },
     ] }
 }
-priv fn row_of(k: i64, value: i64) -> Vec<lp.types.Value> { [.I64(k), .I64(value), .Vector([k.to_f32(), value.to_f32()])] }
+priv fn row_of(k: i64, value: i64) -> Vec<lp.types.Value> { [.I64(k), .I64(value), .Vector([k.to_f32(), value.to_f32()]), arrow(value)] }
+/// Some rows have none.
+priv fn arrow(value: i64) -> lp.types.Value { if value % 3 == 0 { .Null } else { .Vector([value.to_f32(), (value % 7).to_f32(), 5.0]) } }
 
 /// What the store must hold. `maybe` is the other possibility after a commit that ended `Unknown`.
 /// `base` is where the log must be opened if there is no store yet.
@@ -50,7 +55,42 @@ priv fn scan(v: Version) -> Option<Vec<i64>> needs { lp.disk.Disk } fails { lp.t
             out[k] = whole(got[1])
         }
     }
-    if fine { .Some(out) } else { .None }
+    if fine && clustered(v)? { .Some(out) } else { .None }
+}
+/// Every live row with a vector is found once, under a node of the router whose centroid its code was made with.
+priv fn clustered(v: Version) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    filed(v, 0, POINT, [20.0f32, -50.0])? && filed(v, 1, ARROW, [1.0f32, 2.0, 3.0])?
+}
+priv fn filed(v: Version, router: u64, field: lp.types.FieldId, q: [f32]) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let .Some(spec) = lp.unit.spec_of(v.schema, field) else { return false }
+    let query = lp.quant.Query.new(spec, q)
+    let nodes = v.routers[router].with() { r => [r.centroid(n.id).to_vec() for n in r.nodes()] }
+    let fine = true
+    for p in v.parts {
+        let left = p.live()
+        left.minus(given(p.unit.with() { u => try u.select(.IsNull { field, path: "" }) })?)
+        let seen = lp.rowset.RowSet.empty(p.dead.rows())
+        for i in 0..nodes.len() {
+            query.aim(nodes[i])
+            let top = lp.quant.TopK.new(p.dead.rows())
+            let _ = given(p.unit.with() { u => try u.scan(field, lp.types.NodeId { n: i.to_u32() }, query, p.live(), 0, mut top) })?
+            let hits = top.sorted()
+            let rows = [h.row for h in hits]
+            let exact: Vec<f32> = []
+            given(p.unit.with() { u => try u.exact(field, q, rows, mut exact) })?
+            let values = given(p.unit.with() { u => try u.fetch(rows, [field]) })?
+            for j in 0..hits.len() {
+                fine = fine && !seen.has(rows[j])
+                seen.set(rows[j])
+                let .Vector(x) = values[j][0] else { return false }
+                // Far more than a code is ever off, and less than another centroid would make it.
+                let scale = (lp.quant.exact(.L2, q, nodes[i]) * lp.quant.exact(.L2, x, nodes[i])).sqrt()
+                fine = fine && (spec.metric is .Cosine || (hits[j].dist - exact[j]).abs() <= 0.25 * scale + 0.01 * exact[j])
+            }
+        }
+        fine = fine && seen.words() == left.words()
+    }
+    fine
 }
 priv fn pinned_scan(s: Store) -> Option<Vec<i64>> needs { lp.disk.Disk } fails { lp.types.Error } {
     let v = s.pin()
@@ -360,4 +400,40 @@ test "merges in memory hold nothing back, and units too large to merge are flush
             }
         }
     }
+}
+
+test "clusters are split in step with a load, and stay split after a restart" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let r = Run.new(1)
+        r.o = Options { flush_bytes: 10_000_000, leaf_rows: 32 }
+        let w = opened_log(r.base, mut [], mut [])?
+        provide { lp.wal.Log.Grouped(move w) } {
+            let s = Store.create("c", 1, small_schema(), r.o)?
+            defer s.close()
+            for n in 0u64..160 {
+                let writes: Vec<lp.types.Write> = [.Put { row: [.I64((n * 50 + i).to_i64()), .I64(1), .Vector([anywhere(n * 100 + i), anywhere(n * 100 + i + 1_000_000)]), arrow((n * 50 + i).to_i64())] } for i in 0u64..50]
+                let _ = s.write(lp.types.Batch { writes })?
+            }
+            while s.maintain()? {}
+            s.flush()?
+            assert well_split(s)?
+        }
+        lp.disk_sim.Power.crash(1)
+        let s = Store.open("c", 1, r.o)?
+        defer s.close()
+        assert well_split(s)?
+    }
+}
+priv fn anywhere(k: u64) -> f32 { (std.rand.splitmix_mix(k) % 10_000).to_f32() }
+/// No node holds over 1.5 times `leaf_rows`, and there are not many more than it takes.
+priv fn well_split(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    defer unpin(move v)
+    let nodes = v.with() { v => v.routers[0].with() { r => r.nodes().len() } }
+    let rows = Vec.filled<u32>(nodes, 0)
+    v.with() { v => for p in v.parts { let _ = p.unit.with() { u => try u.each_node(POINT) { node, n => rows[node.n.to_u64()] = rows[node.n.to_u64()] + n } } } }
+    let most = 0u32
+    let all = 0u32
+    for n in rows { most = std.num.max(most, n); all += n }
+    all == 8000 && nodes < 600 && most <= 48 && given(v.with() { v => try clustered(v) })?
 }

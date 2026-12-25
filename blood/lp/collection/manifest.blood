@@ -73,7 +73,7 @@ priv fn open_unit(s: lp.types.Schema, path: str) -> lp.unit.Unit needs { lp.disk
     lp.unit.Unit.open(s, path) { kind, _bytes => !(kind is .Blocks | .Vectors) }?
 }
 priv fn check_options(o: Options) fails { lp.types.Error } {
-    if o.fanout < 2 || o.max_unit_rows == 0 || o.fanout > 64 || o.max_unit_rows > 4_194_304 || o.flush_bytes == 0 || o.slice_rows == 0 { fail invalid("options out of range") }
+    if o.fanout < 2 || o.max_unit_rows == 0 || o.fanout > 64 || o.max_unit_rows > 4_194_304 || o.flush_bytes == 0 || o.slice_rows == 0 || o.leaf_rows == 0 || o.leaf_rows > 4_194_304 { fail invalid("options out of range") }
 }
 priv fn assemble(dir: str, move m: Manifest, o: Options, lock: lp.disk.File, move parts: Vec<Part>, move keys: lp.keymap.KeyMap) -> Store {
     let Manifest { generation, id, seq, checkpoint, schema, routers, .. } = move m
@@ -88,7 +88,7 @@ priv fn assemble(dir: str, move m: Manifest, o: Options, lock: lp.disk.File, mov
         line: std.sync.Mutex.new(Line { waiting: Vec.new_linear(), led: false }),
         lead: std.sync.Mutex.new(Lead { replayed: [], replayed_bytes: 0, replayed_to: checkpoint, seq }),
         units: std.sync.Atomic.new(g.to_u64() << 32),
-        flush_work: std.sync.Mutex.new(()), file_work: std.sync.Mutex.new(()), merging: std.sync.Mutex.new([]),
+        flush_work: std.sync.Mutex.new(()), file_work: std.sync.Mutex.new(()), merging: std.sync.Mutex.new([]), split_work: std.sync.Mutex.new(()),
         saved: std.sync.Mutex.new(Saved { generation: g, checkpoint, kept: Vec.new_linear() }),
     }
 }
@@ -136,7 +136,7 @@ pub fn Store.start(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types
 /// `flush` persisted come back from the log.
 pub fn Store.close(move s: Store) needs { lp.disk.Disk } { s.shut(false) }
 fn Store.shut(move s: Store, delete: bool) needs { lp.disk.Disk } {
-    let Store { lock, keys, now, line, lead, flush_work, file_work, merging, saved, .. } = move s
+    let Store { lock, keys, now, line, lead, flush_work, file_work, merging, split_work, saved, .. } = move s
     let Saved { kept, .. } = std.sync.Mutex.into_inner(move saved)
     kept.drain_with() { move v => drop_version(move v, delete) }
     drop_version(std.sync.Mutex.into_inner(move now), delete)
@@ -146,6 +146,7 @@ fn Store.shut(move s: Store, delete: bool) needs { lp.disk.Disk } {
     std.sync.Mutex.into_inner(move flush_work)
     let _ = std.sync.Mutex.into_inner(move merging)
     std.sync.Mutex.into_inner(move file_work)
+    std.sync.Mutex.into_inner(move split_work)
     keys.close()
     lp.disk.Disk.close(lock)
 }

@@ -51,6 +51,19 @@ pub fn Unit.node_rows(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -
     let nodes: [Filed] = u.columns[c].nodes
     if find_node(nodes, node.n) is .Some(i) { (nodes[i].start, end_of(nodes, i, u.rows)) } else { (0, 0) }
 }
+/// Every node that has rows in vector field `field`, and how many.
+pub fn Unit.each_node(u: Unit, field: lp.types.FieldId, each: (lp.types.NodeId, u32) -> ()) fails { lp.types.Error } {
+    let nodes: [Filed] = u.columns[u.column(field)?].nodes
+    for i in 0..nodes.len { each(lp.types.NodeId { n: nodes[i].node }, end_of(nodes, i, u.rows) - nodes[i].start) }
+}
+/// The rows filed under `node`, ascending.
+pub fn Unit.rows_under(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -> Vec<u32> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let (from, to) = u.node_rows(field, node)
+    let .Some(p) = u.piece(.Places, field) else { return numbers(from.to_u64(), to.to_u64()) }
+    let l = Loaded.new()
+    let names = u.peek(p.want(from.to_u64() * 4, (to - from).to_u64() * 4), mut l)?
+    [std.bytes.load_u32_le(names, i * 4) for i in 0..(to - from).to_u64()]
+}
 /// Scores the rows of `node` that are in `keep`, and returns how many it refined. `q` is aimed at the node.
 /// Rows without a vector are passed over.
 pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.quant.Query, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK)

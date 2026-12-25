@@ -493,6 +493,9 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
             let span = u.node_rows(field, n.0)
             assert span.0 == (if span.1 == 0 { 0 } else { places })
             places += span.1 - span.0
+            let under = lp.rowset.RowSet.empty(u.rows())
+            for r in u.rows_under(field, n.0)? { under.set(r) }
+            assert under.count() == span.1 - span.0
             query.aim(n.2)
             let top = lp.quant.TopK.new(u.rows() + 1)
             let _ = u.scan(field, n.0, query, keep, 3, mut top)?
@@ -504,6 +507,7 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
             for h in hits {
                 assert keep.has(h.row) && !seen.has(h.row) && h.unit == 3
                 seen.set(h.row)
+                assert under.has(h.row)
                 if i == 0 { assert h.row >= span.0 && h.row < span.1 }
                 let .Vector(x) = rows[h.row.to_u64()][at] else { assert false; return }
                 for y in x { v.push(y) }
@@ -521,6 +525,8 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
             for j in 0..hits.len() { assert want[j].row == hits[j].row && want[j].dist == hits[j].dist }
         }
         assert places == u.rows()
+        u.each_node(field) { id, count => { let span = u.node_rows(field, id); assert count == span.1 - span.0; places -= count } }?
+        assert places == 0
         let whole: Vec<u32> = []
         for r in 0..u.rows() {
             let there = rows[r.to_u64()][at] is .Vector(_)
