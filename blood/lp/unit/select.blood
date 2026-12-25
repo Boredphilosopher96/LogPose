@@ -2,11 +2,15 @@
 /// from a scan of its column pages where it does not.
 namespace lp.unit
 
-/// The rows matching `f`, before dead rows are removed. Uses indexes where they exist and block scans
-/// elsewhere, cheapest first, and skips a term that can no longer change the result.
-pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+/// The rows of `within` matching `f`. Uses indexes where they exist and block scans elsewhere, cheapest
+/// first. It reads only blocks that hold rows of `within`, and skips a term that can no longer change the result.
+pub fn Unit.select(u: Unit, f: lp.types.Filter, within: lp.rowset.RowSet) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error }
+    requires within.rows() == u.rows
+{
     u.check(f)?
-    u.answer(f, lp.rowset.RowSet.full(u.rows))?
+    let s = u.answer(f, within)?
+    s.and_with(within)
+    s
 }
 /// Fails if any part of `f` does not fit its field. `answer` may skip that part, depending on the rows.
 priv fn Unit.check(u: Unit, f: lp.types.Filter) fails { lp.types.Error } {

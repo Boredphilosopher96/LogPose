@@ -175,10 +175,19 @@ priv fn made(mut d: Dice, id: u64, rows: u64, first: i64) -> lp.unit.Unit fails 
     let input: Vec<Vec<lp.types.Value>> = Vec.from_fn(rows) { i => a_row(mut d, first + ((i * 7919) % (rows * 2 + 1)).to_i64()) }
     lp.unit.build(schema(), lp.types.UnitId { n: id }, input)?
 }
+priv fn all_of(u: lp.unit.Unit) -> lp.rowset.RowSet { lp.rowset.RowSet.full(u.rows()) }
 priv fn holds_model(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], f: lp.types.Filter) needs { lp.disk.Disk } fails { lp.types.Error } {
-    let got = u.select(f)?
+    let got = u.select(f, all_of(u))?
     let s = schema()
-    for r in 0..u.rows() { assert got.has(r) == lp.unit.matches(s, rows[r.to_u64()], f)? }
+    let few = lp.rowset.RowSet.empty(u.rows())
+    for r in 0..u.rows() {
+        assert got.has(r) == lp.unit.matches(s, rows[r.to_u64()], f)?
+        // Ranges as clusters have them: some blocks are left out whole.
+        if r / 300 % 5 == 1 { few.set(r) }
+    }
+    let part = u.select(f, few)?
+    few.and_with(got)
+    for r in 0..u.rows() { assert part.has(r) == few.has(r) }
     let e = u.estimate(f)
     assert e.0 <= got.count() && got.count() <= e.1
 }
@@ -257,7 +266,7 @@ test "walk visits rows by term, both ways, from any term" (seed: u64) {
                 if i > 0 { let o = std.bytes.cmp(terms[i - 1], terms[i]); assert o is .Less || (o is .Equal && rows[i - 1] < rows[i]) }
             }
             if c.1.is_empty() {
-                let want = u.select(.Not(Box.new(.IsNull { field: c.0, path: "" })))?
+                let want = u.select(.Not(Box.new(.IsNull { field: c.0, path: "" })), all_of(u))?
                 want.and_with(keep)
                 assert hit.words() == want.words() && rows.len() == want.count().to_u64()
             }
@@ -434,12 +443,12 @@ test "bad input is refused" {
         ]
         let values = everyone(u)?
         for f in wrong {
-            assert (try u.select(f)) is .Err(.Invalid { .. })
+            assert (try u.select(f, all_of(u))) is .Err(.Invalid { .. })
             assert (try lp.unit.matches(schema(), values[0], f)) is .Err(.Invalid { .. })
         }
         // The first term leaves no rows, and the second is still refused.
         let hidden: lp.types.Filter = .And([.IsNull { field: KEY_A, path: "" }, .Contains { field: WHOLE, value: .I64(1) }])
-        assert (try u.select(hidden)) is .Err(.Invalid { .. })
+        assert (try u.select(hidden, all_of(u))) is .Err(.Invalid { .. })
         let twice: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
         let first = std.sync.Shared.new(move u)
         twice.push_linear(first.share())
@@ -492,7 +501,7 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
     u.keys_from([]) { _key, row => assert all_same(rows[row.to_u64()], model[k]); k += 1; true }?
     assert k == model.len
     let f: lp.types.Filter = .Match { field: BODY, words: "blue 3.14", all: true }
-    let said = u.select(f)?
+    let said = u.select(f, all_of(u))?
     for r in 0..rows.len() { assert said.has(r.to_u32()) == lp.unit.matches(s, rows[r], f)? }
     u.each_hash() { hash, row =>
         let b = std.bytes.Bytes.new()
@@ -551,7 +560,7 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
         let dists: Vec<f32> = []
         u.exact(field, q, whole, mut dists)?
         for j in 0..whole.len() { if rows[whole[j].to_u64()][at] is .Vector(x) { assert dists[j] == lp.quant.exact(spec.metric, q, x) } }
-        let gone = u.select(.IsNull { field, path: "" })?
+        let gone = u.select(.IsNull { field, path: "" }, all_of(u))?
         for r in 0..u.rows() { assert gone.has(r) == (rows[r.to_u64()][at] is .Null) }
     }
 }
@@ -674,7 +683,7 @@ priv fn damage(mut d: Dice, s: lp.types.Schema, move u: lp.unit.Unit, routers: [
         let f = lp.disk.Disk.create("d/b$i")?
         lp.disk.Disk.write_at(f, 0, b)?
         let .Ok(v) = try lp.unit.Unit.open(s, "d/b$i") { _k, _l => i % 3 == 0 } else { continue }
-        for _i in 0u64..5 { let _ = try v.select(a_filter(mut d, 1)) }
+        for _i in 0u64..5 { let _ = try v.select(a_filter(mut d, 1), all_of(v)) }
         let _ = try v.each_hash() { _h, _r => () }
         let _ = try v.keys_from([]) { _a, _b => true }
         let every = [r for r in 0..v.rows()]
