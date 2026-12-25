@@ -1,0 +1,281 @@
+/// A version held as plain rows, for the operators' tests. Every method is the slowest obvious one, so
+/// it is also the specification: `best` and `sorted` give the answers the operators must match.
+namespace lp.query
+
+priv const ID: lp.types.FieldId = lp.types.FieldId { n: 1 }
+priv const TENANT: lp.types.FieldId = lp.types.FieldId { n: 2 }
+priv const PRICE: lp.types.FieldId = lp.types.FieldId { n: 3 }
+priv const NAME: lp.types.FieldId = lp.types.FieldId { n: 4 }
+priv const NOTE: lp.types.FieldId = lp.types.FieldId { n: 5 }
+priv const BODY: lp.types.FieldId = lp.types.FieldId { n: 6 }
+priv const PLACE: lp.types.FieldId = lp.types.FieldId { n: 7 }
+priv const DIM: u32 = 8
+
+priv struct ModelUnit {
+    priv rows: Vec<Vec<lp.types.Value>>, priv keys: Vec<Vec<u8>>, priv dead: Vec<bool>,
+    /// Row ranges by node, in row order.
+    priv nodes: Vec<(lp.types.NodeId, u32, u32)>,
+}
+priv struct ModelVersion {
+    priv schema: lp.types.Schema, priv units: Vec<ModelUnit>, priv router: lp.router.Router,
+    /// How far an estimated distance may be off, as a share of it.
+    priv noise: f32,
+}
+
+priv fn model_schema() -> lp.types.Schema {
+    lp.types.Schema { key: [TENANT, ID], fields: [
+        lp.types.Field { id: ID, name: "id", kind: .I64, nullable: false },
+        lp.types.Field { id: TENANT, name: "tenant", kind: .Str, nullable: false },
+        lp.types.Field { id: PRICE, name: "price", kind: .F64 },
+        lp.types.Field { id: NAME, name: "name", kind: .Str },
+        lp.types.Field { id: NOTE, name: "note", kind: .I64, indexing: .None },
+        lp.types.Field { id: BODY, name: "body", kind: .Str, indexing: .Words },
+        lp.types.Field { id: PLACE, name: "place", kind: .Vector { dim: DIM, metric: .L2 } },
+    ] }
+}
+
+/// Null matches `Ne` and `Not`, and nothing else.
+priv fn holds(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool {
+    match f {
+        .True => true,
+        .Compare { field, op, value, .. } => {
+            let v = row[place_of(s, field)]
+            if v is .Null || value is .Null { return op is .Ne }
+            let c = order_of(v, value)
+            match op { .Eq => c is .Equal, .Ne => !(c is .Equal), .Lt => c is .Less, .Le => !(c is .Greater), .Gt => c is .Greater, .Ge => !(c is .Less) }
+        },
+        .In { field, values, .. } => {
+            let v = row[place_of(s, field)]
+            !(v is .Null) && values.view_of().any { x => !(x is .Null) && order_of(v, x) is .Equal }
+        },
+        .Prefix { field, prefix, .. } => { if row[place_of(s, field)] is .Str(v) { v.starts_with(prefix) } else { false } },
+        .IsNull { field, .. } => row[place_of(s, field)] is .Null,
+        .And { of } => { for x in of { if !holds(s, row, x) { return false } }; true },
+        .Or { of } => { for x in of { if holds(s, row, x) { return true } }; false },
+        .Not { of } => !holds(s, row, of.view()),
+        .Contains { .. } | .Match { .. } => false,
+    }
+}
+priv fn order_of(a: lp.types.Value, b: lp.types.Value) -> Ordering {
+    match a {
+        .I64(x) => match b { .I64(y) => x.cmp(y), .F64(y) => x.to_f64().cmp(y), _ => .Less },
+        .F64(x) => match b { .I64(y) => x.cmp(y.to_f64()), .F64(y) => x.cmp(y), _ => .Less },
+        .Str(x) => if b is .Str(y) { x.cmp(y) } else { .Less },
+        _ => .Less,
+    }
+}
+
+priv fn key_of(row: [lp.types.Value]) -> Vec<u8> fails { lp.types.Error } {
+    let b = std.bytes.Bytes.new()
+    lp.types.encode_key([row[1].clone(), row[0].clone()], mut b)?
+    b.into_vec()
+}
+priv fn term_of(v: lp.types.Value) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    lp.types.encode_key([v.clone()], mut b) catch { _ => assert false }
+    b.into_vec()
+}
+priv fn vector_of(row: [lp.types.Value]) -> Vec<f32> { if row[6] is .Vector(v) { v.clone() } else { [] } }
+
+/// Files rows as a merge does: by (node, key).
+priv fn model_unit(move rows: Vec<Vec<lp.types.Value>>, router: Option<view lp.router.Router>) -> ModelUnit fails { lp.types.Error } {
+    let order: Vec<(u32, Vec<u8>, u64)> = []
+    for i in 0..rows.len() {
+        let node: Vec<lp.types.NodeId> = []
+        let v = vector_of(rows[i])
+        if router is .Some(r) && !v.is_empty() { r.assign(v, mut node) } else { node.push(lp.types.ROOT) }
+        order.push((node[0].n, key_of(rows[i])?, i))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0).then(std.slice.cmp<u8>(a.1, b.1)) }
+    let u = ModelUnit { rows: [], keys: [], dead: [], nodes: [] }
+    for o in order {
+        let at = u.rows.len().to_u32()
+        let n = u.nodes.len()
+        if n == 0 || u.nodes[n - 1].0.n != o.0 { u.nodes.push((lp.types.NodeId { n: o.0 }, at, at + 1)) } else { u.nodes[n - 1].2 = at + 1 }
+        u.rows.push(rows[o.2].clone())
+        u.keys.push(o.1.clone())
+        u.dead.push(false)
+    }
+    u
+}
+
+priv layer ModelRows(m: view ModelVersion): Rows {
+    fn slots() -> u32 { m.units.len().to_u32() }
+    fn rows(slot: u32) -> u32 { m.units[slot.to_u64()].rows.len().to_u32() }
+    fn live(slot: u32) -> u32 { let n = 0u32; for d in m.units[slot.to_u64()].dead { if !d { n += 1 } }; n }
+    fn estimate(slot: u32, f: lp.types.Filter) -> (u32, u32) {
+        let n = 0u32
+        for r in m.units[slot.to_u64()].rows { if holds(m.schema, r, f) { n += 1 } }
+        (n / 2, n * 2)
+    }
+    fn select(slot: u32, f: lp.types.Filter) -> lp.rowset.RowSet fails { lp.types.Error } {
+        let u = m.units[slot.to_u64()]
+        let s = lp.rowset.RowSet.empty(u.rows.len().to_u32())
+        for i in 0..u.rows.len() { if !u.dead[i] && holds(m.schema, u.rows[i], f) { s.set(i.to_u32()) } }
+        s
+    }
+    fn fetch(slot: u32, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> fails { lp.types.Error } {
+        [[m.units[slot.to_u64()].rows[r.to_u64()][place_of(m.schema, f)].clone() for f in fields] for r in rows]
+    }
+    fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error } { holds(s, row, f) }
+    fn probe(s: lp.types.Schema, field: lp.types.FieldId, vector: [f32], beta: f32) -> Probe fails { lp.types.Error } {
+        let spec = lp.quant.Spec { dim: DIM, metric: .L2, seed: 1 }
+        Probe { field, router: router_of(s, field), vector: vector.to_vec(), code: lp.quant.Query.new(spec, vector), walk: m.router.walk(vector, beta) }
+    }
+    fn step(mut p: Probe) -> Option<lp.router.Step> { p.walk.next() }
+    fn above(p: Probe, leaf: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) { let _ = p.router; m.router.ancestors(leaf, mut out) }
+    fn node_rows(slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) {
+        let _ = field
+        for n in m.units[slot.to_u64()].nodes { if n.0 == node { return (n.1, n.2) } }
+        (0, 0)
+    }
+    fn aim(mut p: Probe, node: lp.types.NodeId) { p.code.aim(m.router.centroid(node)) }
+    fn scan(slot: u32, node: lp.types.NodeId, p: Probe, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 fails { lp.types.Error } {
+        let n = 0u32
+        for x in m.units[slot.to_u64()].nodes {
+            if x.0 != node { continue }
+            for r in x.1..x.2 {
+                if !keep.has(r) { continue }
+                let off = (std.rand.splitmix_word(slot.to_u64(), r.to_u64()) % 2001).to_f32() / 1000.0 - 1.0
+                let d = lp.kern.l2(p.vector, vector_of(m.units[slot.to_u64()].rows[r.to_u64()])) * (1.0 + off * m.noise)
+                if top.offer(lp.quant.Hit { dist: d, unit: slot, row: r, exact: false }) { n += 1 }
+            }
+        }
+        n
+    }
+    fn exact(slot: u32, field: lp.types.FieldId, vector: [f32], rows: [u32], mut out: Vec<f32>) fails { lp.types.Error } {
+        let _ = field
+        for r in rows { out.push(lp.kern.l2(vector, vector_of(m.units[slot.to_u64()].rows[r.to_u64()]))) }
+    }
+    fn corpus(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], mut sum: lp.tindex.Totals, mut holders: Vec<u64>) fails { lp.types.Error } {
+        for r in m.units[slot.to_u64()].rows {
+            let w = words_in(r[place_of(m.schema, field)])
+            sum.rows += 1
+            sum.words += w.len()
+            for i in 0..terms.len { if w.view_of().any({ x => std.slice.eq<u8>(x, terms[i].term) }) { holders[i] += 1 } }
+        }
+    }
+    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u64 fails { lp.types.Error } {
+        let n = 0u64
+        let .Bm25 { k1, b, mean_words } = how else { return 0 }
+        for r in 0..keep.rows() {
+            if !keep.has(r) { continue }
+            let w = words_in(m.units[slot.to_u64()].rows[r.to_u64()][place_of(m.schema, field)])
+            let s = 0.0f32
+            for t in terms {
+                let c = 0.0f32
+                for x in w { if std.slice.eq<u8>(x, t.term) { c += 1.0 } }
+                s += t.weight * c * (k1 + 1.0) / (c + k1 * (1.0 - b + b * w.len().to_f32() / mean_words))
+            }
+            if s > 0.0 { n += 1; let _ = top.offer(lp.quant.Hit { dist: -s, unit: slot, row: r, exact: true }) }
+        }
+        n
+    }
+    fn by_key(slot: u32, from: [u8], each: ([u8], u32) -> bool) fails { lp.types.Error } {
+        let u = m.units[slot.to_u64()]
+        let order = [i for i in 0..u.keys.len() if !(std.slice.cmp<u8>(u.keys[i], from) is .Less)]
+        order.sort_by { a, b => std.slice.cmp<u8>(u.keys[a], u.keys[b]) }
+        for i in order { if !each(u.keys[i], i.to_u32()) { return } }
+    }
+    fn by_term(slot: u32, field: lp.types.FieldId, from: [u8], desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool) fails { lp.types.Error } {
+        let u = m.units[slot.to_u64()]
+        let all: Vec<(Vec<u8>, u32)> = []
+        for i in 0..u.rows.len() {
+            let v = u.rows[i][place_of(m.schema, field)]
+            if v is .Null || !keep.has(i.to_u32()) { continue }
+            let t = term_of(v)
+            let side = std.slice.cmp<u8>(t, from)
+            if from.len == 0 || side is .Equal || (side is .Less) == desc { all.push((move t, i.to_u32())) }
+        }
+        all.sort_by { a, b => std.slice.cmp<u8>(a.0, b.0).then(a.1.cmp(b.1)) }
+        if desc { all.reverse() }
+        for x in all { if !each(x.0, x.1) { return } }
+    }
+}
+priv fn words_in(v: lp.types.Value) -> Vec<Vec<u8>> { if v is .Str(t) { [std.bytes.of_str(w) for w in lp.tindex.words(t)] } else { [] } }
+
+/// The nearest live matches by comparing them all.
+priv fn best(m: ModelVersion, f: lp.types.Filter, q: [f32], limit: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for u in 0..m.units.len() {
+        for r in 0..m.units[u].rows.len() {
+            let row = m.units[u].rows[r]
+            if m.units[u].dead[r] || row[6] is .Null || !holds(m.schema, row, f) { continue }
+            out.push(Found { slot: u.to_u32(), row: r.to_u32(), score: lp.kern.l2(q, vector_of(row)) })
+        }
+    }
+    out.sort_by { a, b => a.score.cmp(b.score).then(a.slot.cmp(b.slot)).then(a.row.cmp(b.row)) }
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+/// Rows are told apart by their `ID`, which no two share.
+priv fn id_in(row: [lp.types.Value]) -> i64 { if row[0] is .I64(n) { n } else { -1 } }
+priv fn id_at(m: ModelVersion, f: Found) -> i64 { id_in(m.units[f.slot.to_u64()].rows[f.row.to_u64()]) }
+
+/// Every live match in the query's order: by value with nulls last, then by key.
+priv fn sorted(m: ModelVersion, f: lp.types.Filter, by: Option<Order>) -> Vec<i64> {
+    let out: Vec<(Vec<u8>, Vec<u8>, i64)> = []
+    for u in m.units {
+        for r in 0..u.rows.len() {
+            if u.dead[r] || !holds(m.schema, u.rows[r], f) { continue }
+            let t: Vec<u8> = if by is .Some(o) { let v = u.rows[r][place_of(m.schema, o.field)]; if v is .Null { [] } else { term_of(v) } } else { [] }
+            out.push((move t, u.keys[r].clone(), id_in(u.rows[r])))
+        }
+    }
+    let desc = if by is .Some(o) { o.desc } else { false }
+    out.sort_by { a, b => {
+        let nulls = a.0.is_empty().cmp(b.0.is_empty())
+        let terms = if desc { std.slice.cmp<u8>(b.0, a.0) } else { std.slice.cmp<u8>(a.0, b.0) }
+        nulls.then(terms).then(std.slice.cmp<u8>(a.1, b.1))
+    } }
+    [x.2 for x in out]
+}
+
+priv fn random_row(mut g: std.rand.Rng, id: i64) -> Vec<lp.types.Value> {
+    let names: [str; 6] = ["", "a", "a\0", "a\0b", "ab", "b"]
+    let words: [str; 4] = ["red", "green", "blue", "red green"]
+    let v = [g.normal_f32() + (id % 5).to_f32() * 2.0 for _i in 0..DIM]
+    [
+        .I64(id), .Str(names[g.below(3)].clone()),
+        if g.below(10) == 0 { lp.types.Value.Null } else { lp.types.Value.F64((g.below(40)).to_f64() - 20.0) },
+        if g.below(6) == 0 { lp.types.Value.Null } else { lp.types.Value.Str(names[g.below(6)].clone()) },
+        if g.below(10) == 0 { lp.types.Value.Null } else { lp.types.Value.I64(g.below(20).to_i64()) },
+        if g.below(10) == 0 { lp.types.Value.Null } else { lp.types.Value.Str(words[g.below(4)].clone()) },
+        if g.below(12) == 0 { lp.types.Value.Null } else { lp.types.Value.Vector(move v) },
+    ]
+}
+
+/// Units as a collection leaves them: some filed before a split, some after, one not routed yet, all with deaths.
+priv fn random_version(mut g: std.rand.Rng, rows: u64) -> ModelVersion fails { lp.types.Error } {
+    let sample = [g.normal_f32() + ((i / DIM) % 5).to_f32() * 2.0 for i in 0..DIM * 200]
+    let old = lp.router.Router.new(DIM, .L2).grow([lp.router.cluster(DIM, .L2, lp.types.ROOT, sample, 6, 7)])
+    let young = old.grow([lp.router.cluster(DIM, .L2, lp.types.NodeId { n: 2 }, sample, 3, 8), lp.router.cluster(DIM, .L2, lp.types.NodeId { n: 4 }, sample, 3, 9)])
+    let m = ModelVersion { schema: model_schema(), units: [], router: young.clone(), noise: 0.001 }
+    let id = 0i64
+    for u in 0..4u64 {
+        let batch: Vec<Vec<lp.types.Value>> = []
+        for _i in 0..g.below(rows) { batch.push(random_row(mut g, id)); id += 1 }
+        let unit = if u == 0 { model_unit(move batch, .Some(old))? } else if u == 3 { model_unit(move batch, .None)? } else { model_unit(move batch, .Some(young))? }
+        for d in mut unit.dead { d = g.below(7) == 0 }
+        m.units.push(move unit)
+    }
+    m
+}
+
+priv fn random_filter(mut g: std.rand.Rng, depth: u64) -> lp.types.Filter {
+    let ops: [lp.types.Cmp; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+    let pick = g.below(if depth == 0 { 7 } else { 10 })
+    match pick {
+        0 => .True,
+        1 => .Compare { field: PRICE, path: "", op: ops[g.below(6)], value: .F64(g.below(40).to_f64() - 20.0) },
+        2 => .Compare { field: NOTE, path: "", op: ops[g.below(6)], value: .I64(g.below(20).to_i64()) },
+        3 => .In { field: PRICE, path: "", values: [.I64(g.below(9).to_i64()), .F64(-3.0), .Null] },
+        4 => .Prefix { field: NAME, path: "", prefix: "a" },
+        5 => .IsNull { field: NAME, path: "" },
+        6 => .Compare { field: ID, path: "", op: .Lt, value: .I64(g.below(30).to_i64()) },
+        7 => .Not { of: Box.new(random_filter(mut g, depth - 1)) },
+        8 => .Or { of: [random_filter(mut g, depth - 1), random_filter(mut g, depth - 1)] },
+        _ => .And { of: [random_filter(mut g, depth - 1), random_filter(mut g, depth - 1)] },
+    }
+}
