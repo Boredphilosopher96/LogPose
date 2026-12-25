@@ -55,7 +55,7 @@ test "scan32 equals its twin up to the largest sum" (seed: u64) {
         let top = std.num.min(255, 65535 / (n / 16))
         // The first seed uses the largest entries everywhere, so sums reach the limit.
         for i in 0..n { lut[i] = if seed == 0 { top.to_u8() } else { (lut[i].to_u64() % (top + 1)).to_u8() } }
-        lp.kern.scan32(lut, block, mut out)
+        provide { lp.kern.NoAhead } { lp.kern.scan32(lut, block, block, mut out) }
         for k in 0..32u64 { assert out[k] == lp.kern.scalar_scan1(lut, block, k) }
     }
 }

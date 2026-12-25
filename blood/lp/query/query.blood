@@ -44,7 +44,7 @@ pub const MAX_LIMIT: u32 = 10_000
 
 /// Checks the whole request first, and fails `Invalid` if it can't mean anything. `betas` is what
 /// `calibrate` returned for the vector fields. A field without any uses the reference run's.
-pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if !q.explain { return provide { LiveRows(v) } { answer(v.schema, v.seq, betas, q)?.0 } }
     let start = std.perf.now_ns()
     let io = std.sync.Shared.new(Io { reads: std.sync.Atomic.new(0u64), bytes: std.sync.Atomic.new(0u64) })
@@ -57,13 +57,13 @@ pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp
     page
 }
 /// Exact. Popcount of the filter's live rows.
-pub fn count(v: lp.collection.Version, f: lp.types.Filter) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn count(v: lp.collection.Version, f: lp.types.Filter) -> u64 needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     provide { LiveRows(v) } { count_rows(v.schema, f)? }
 }
 /// Measures the `beta` that reaches each recall, by running sampled rows as queries. Each sample
 /// also reads every vector for the exact answer, so this is background work.
 /// The engine reruns it after the collection grows fourfold.
-pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     provide { LiveRows(v) } { measure(v.schema, field, samples, seed)? }
 }
 

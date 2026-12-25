@@ -152,7 +152,7 @@ priv fn slice_of(d: [u8], base: u64, from: u64, to: u64) -> [u8] from { d } fail
 pub fn Unit.node_rows(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { let _ = field; let _ = node; let _ = u.rows; (0, 0) }
 /// Scores the rows of `node` that are in `keep`, and returns how many it refined.
 pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.quant.Query, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK)
-    -> u32 needs { lp.disk.Disk } fails { lp.types.Error }
+    -> u32 needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let _ = field; let _ = node; let _ = lp.rowset.RowSet.rows(keep); let _ = slot; let _ = lp.quant.TopK.bound(top)
     let _ = lp.quant.scan_block(q, [], [], 0, slot, 0, mut top); let _ = u.rows

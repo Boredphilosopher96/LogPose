@@ -4,6 +4,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "lp.types" }
+        Dep { name: "lp.quant" }
         Dep { name: "lp.kern" }
     ]
 }

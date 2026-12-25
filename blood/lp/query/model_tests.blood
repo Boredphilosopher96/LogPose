@@ -78,7 +78,7 @@ priv fn term_of(v: lp.types.Value) -> Vec<u8> {
 priv fn vector_of(row: [lp.types.Value]) -> Vec<f32> { if row[6] is .Vector(v) { v.clone() } else { [] } }
 
 /// Files rows as a merge does: by (node, key).
-priv fn model_unit(move rows: Vec<Vec<lp.types.Value>>, router: Option<view lp.router.Router>) -> ModelUnit fails { lp.types.Error } {
+priv fn model_unit(move rows: Vec<Vec<lp.types.Value>>, router: Option<view lp.router.Router>) -> ModelUnit needs { lp.kern.Ahead } fails { lp.types.Error } {
     let order: Vec<(u32, Vec<u8>, u64)> = []
     for i in 0..rows.len() {
         let node: Vec<lp.types.NodeId> = []
@@ -99,7 +99,7 @@ priv fn model_unit(move rows: Vec<Vec<lp.types.Value>>, router: Option<view lp.r
     u
 }
 
-priv layer ModelRows(m: view ModelVersion): Rows {
+priv layer ModelRows(m: view ModelVersion): Rows needs { lp.kern.Ahead } {
     fn slots() -> u32 { m.units.len().to_u32() }
     fn rows(slot: u32) -> u32 { m.units[slot.to_u64()].rows.len().to_u32() }
     fn live(slot: u32) -> u32 { let n = 0u32; for d in m.units[slot.to_u64()].dead { if !d { n += 1 } }; n }
@@ -122,7 +122,7 @@ priv layer ModelRows(m: view ModelVersion): Rows {
         let spec = lp.quant.Spec { dim: DIM, metric: .L2, seed: 1 }
         Probe { field, router: router_of(s, field), vector: vector.to_vec(), code: lp.quant.Query.new(spec, vector), walk: m.router.walk(vector, beta) }
     }
-    fn step(mut p: Probe) -> Option<lp.router.Step> { p.walk.next() }
+    fn step(mut p: Probe) -> Option<lp.router.Step> { p.walk.next(m.router) }
     fn above(p: Probe, leaf: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) { let _ = p.router; m.router.ancestors(leaf, mut out) }
     fn node_rows(slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) {
         let _ = field
@@ -247,7 +247,7 @@ priv fn random_row(mut g: std.rand.Rng, id: i64) -> Vec<lp.types.Value> {
 }
 
 /// Units as a collection leaves them: some filed before a split, some after, one not routed yet, all with deaths.
-priv fn random_version(mut g: std.rand.Rng, rows: u64) -> ModelVersion fails { lp.types.Error } {
+priv fn random_version(mut g: std.rand.Rng, rows: u64) -> ModelVersion needs { lp.kern.Ahead } fails { lp.types.Error } {
     let sample = [g.normal_f32() + ((i / DIM) % 5).to_f32() * 2.0 for i in 0..DIM * 200]
     let old = lp.router.Router.new(DIM, .L2).grow([lp.router.cluster(DIM, .L2, lp.types.ROOT, sample, 6, 7)])
     let young = old.grow([lp.router.cluster(DIM, .L2, lp.types.NodeId { n: 2 }, sample, 3, 8), lp.router.cluster(DIM, .L2, lp.types.NodeId { n: 4 }, sample, 3, 9)])

@@ -44,7 +44,7 @@ priv fn router_of(s: lp.types.Schema, field: lp.types.FieldId) -> u64 {
     n
 }
 
-priv layer LiveRows(v: view lp.collection.Version): Rows needs { lp.disk.Disk } {
+priv layer LiveRows(v: view lp.collection.Version): Rows needs { lp.disk.Disk, lp.kern.Ahead } {
     fn slots() -> u32 { v.parts.len().to_u32() }
     fn rows(slot: u32) -> u32 { v.parts[slot.to_u64()].dead.rows() }
     fn live(slot: u32) -> u32 { v.parts[slot.to_u64()].dead.rows() - v.parts[slot.to_u64()].dead.count() }
@@ -67,7 +67,7 @@ priv layer LiveRows(v: view lp.collection.Version): Rows needs { lp.disk.Disk } 
         let walk = std.sync.Shared.with(v.routers[router]) { r => r.walk(vector, beta) }
         Probe { field, router, vector: vector.to_vec(), code: lp.quant.Query.new(spec, vector), walk: move walk }
     }
-    fn step(mut p: Probe) -> Option<lp.router.Step> { p.walk.next() }
+    fn step(mut p: Probe) -> Option<lp.router.Step> { std.sync.Shared.with(v.routers[p.router]) { r => p.walk.next(r) } }
     fn above(p: Probe, leaf: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) { std.sync.Shared.with(v.routers[p.router]) { r => r.ancestors(leaf, mut out) } }
     fn node_rows(slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => u.node_rows(field, node) } }
     fn aim(mut p: Probe, node: lp.types.NodeId) { std.sync.Shared.with(v.routers[p.router]) { r => p.code.aim(r.centroid(node)) } }
