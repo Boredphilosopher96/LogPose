@@ -4,6 +4,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "lp.types" }
+        Dep { name: "lp.kern", allow_ffi: true }
         Dep { name: "lp.disk" }
         Dep { name: "lp.disk_os", caps: [.Fs], allow_ffi: true }
         Dep { name: "lp.wal" }

@@ -23,13 +23,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
     // Before any thread starts, so that every thread leaves the signals to this one.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => { std.sys.Stdio.eprintln("logpose: $e"); return 1 } }
     defer signals.close() ?? ()
-    provide { std.tasks.PoolTasks, lp.disk_os.Sys } {
-        try { provide { lp.disk_os.Os(LANES) } { run(args, signals)? } } catch { e => { std.sys.Stdio.eprintln("logpose: $e"); 1 } }
+    provide { std.tasks.PoolTasks, lp.disk_os.Sys, lp.kern.LlvmPrefetch } {
+        try { provide { lp.disk_os.Os(LANES), lp.kern.Prefetch } { run(args, signals)? } } catch { e => { std.sys.Stdio.eprintln("logpose: $e"); 1 } }
     }
 }
 /// Returns the exit status.
 priv fn run(args: Args, signals: std.sys.SignalWatcher) -> u8
-    needs { lp.disk.Disk, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { lp.types.Error }
+    needs { lp.disk.Disk, lp.kern.Ahead, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { lp.types.Error }
 {
     if args.memory < 64 { std.sys.Stdio.eprintln("logpose: --memory has to be at least 64"); return 1 }
     let (found, log) = lp.engine.open(args.dir, lp.engine.Options { memory: args.memory.saturating_mul(1_048_576) })?
