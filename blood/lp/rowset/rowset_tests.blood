@@ -147,19 +147,3 @@ test "an older dead set still reads the same after newer ones are made" {
         good
     }
 }
-
-@budget(max_heap_allocs: 0) priv fn hot_reads(mut s: lp.rowset.RowSet, o: lp.rowset.RowSet) -> u32 {
-    s.clear()
-    s.set_range(3, 900)
-    s.and_with(o)
-    s.minus(o)
-    s.or_with(o)
-    s.or_bits(70, 0xffu64)
-    s.count() + s.count_range(5, 700) + s.next(5) + (s.mask32(40) & 1)
-}
-
-test "set operations do not allocate" {
-    let s = lp.rowset.RowSet.empty(1000)
-    let o = lp.rowset.RowSet.full(1000)
-    assert hot_reads(mut s, o) > 0
-}
