@@ -105,7 +105,7 @@ test "scrolling gives every match once, in order, whatever the page size and acc
 }
 
 test "a range of keys gives what the whole filter gives, and reads little" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let g = std.rand.seeded(seed + 800)
         let (m, v) = random_version(mut g, 700)?
         defer drop_version(move v)
@@ -135,7 +135,7 @@ test "a range of keys gives what the whole filter gives, and reads little" (seed
 }
 
 test "a page that would pass 64 MiB is refused" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let s = lp.types.Schema { key: [ID], fields: [lp.types.Field { id: ID, name: "id", kind: .I64, nullable: false }, lp.types.Field { id: NOTE, name: "s", kind: .Str, indexing: .None }] }
         let rows: Vec<Vec<lp.types.Value>> = []
         for i in 0..200i64 { rows.push([.I64(i), .Str("x".repeat(1 << 19))]) }
