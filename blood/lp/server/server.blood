@@ -3,7 +3,7 @@
 /// workers, so many writers can wait at once and share one sync.
 namespace lp.server
 
-/// Requests that may run or wait for the disk at once.
+/// Requests that may run or wait for the disk at once. Fewer where a container allows fewer threads.
 priv const WORKERS: u64 = 64
 /// Requests that may wait or run. More are refused with 503.
 priv const QUEUE: u64 = 1024
@@ -163,13 +163,14 @@ pub fn serve(addr: u32, port: u16, signals: std.sys.SignalWatcher)
 priv fn react(addr: u32, port: u16, stop: std.sync.Shared<Stop>)
     needs { lp.engine.Engine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Failed }
 {
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: QUEUE, retry_after_secs: .Some(1) }, workers: WORKERS, max_response_bytes: 134_217_728 }) catch {
+    let workers = std.num.min(WORKERS, http.WorkerPool.max_workers())
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: QUEUE, retry_after_secs: .Some(1) }, workers, max_response_bytes: 134_217_728 }) catch {
         e => fail .TooManyWorkers { requested: e.requested, limit: e.limit }
     }
     defer pool.release()
     scope {
-        let workers = fork { run_workers(pool) }
-        defer std.tasks.Task.join_ok(move workers)
+        let working = fork { run_workers(pool) }
+        defer std.tasks.Task.join_ok(move working)
         defer pool.close()
         provide { http.SseHub.None, Api, http.PipeLane.None, StopWhen(stop), http.WorkerLane.FromPool(pool) } {
             try {
