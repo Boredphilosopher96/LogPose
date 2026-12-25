@@ -373,9 +373,7 @@ test "a damaged byte is always reported" (seed: u64) {
             lp.disk.Disk.write_at(f, 0, bad)?
             lp.disk.Disk.close(f)
             // Loading every section reads every byte of the body.
-            let caught = try { let v = lp.unit.Unit.open(plan(), "d/bad$i") { _k, _l => true }?; let _ = v.rows(); false }
-                catch { lp.types.Error.Corrupt { .. } => true, _ => false }
-            assert caught
+            assert (try lp.unit.Unit.open(plan(), "d/bad$i") { _k, _l => true }) is .Err(.Corrupt { .. })
         }
     }
 }
@@ -385,7 +383,7 @@ test "bad input is refused" {
         let d = Dice.new(1)
         let id = lp.types.UnitId { n: 1 }
         let row = a_row(mut d, 5)
-        assert refused(try lp.unit.build(plan(), id, [row.clone(), row.clone()]))
+        assert (try lp.unit.build(plan(), id, [row.clone(), row.clone()])) is .Err(.Invalid { .. })
         let u = lp.unit.build(plan(), id, [row])?
         let wrong: Vec<lp.types.Filter> = [
             .Compare { field: WHOLE, path: "", op: .Eq, value: .Str("a") },
@@ -399,12 +397,12 @@ test "bad input is refused" {
         ]
         let values = everyone(u)?
         for f in wrong {
-            assert try { let _ = u.select(f)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
-            assert try { let _ = lp.unit.matches(schema(), values[0], f)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
+            assert (try u.select(f)) is .Err(.Invalid { .. })
+            assert (try lp.unit.matches(schema(), values[0], f)) is .Err(.Invalid { .. })
         }
         // The first term leaves no rows, and the second is still refused.
         let hidden: lp.types.Filter = .And([.IsNull { field: KEY_A, path: "" }, .Contains { field: WHOLE, value: .I64(1) }])
-        assert try { let _ = u.select(hidden)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
+        assert (try u.select(hidden)) is .Err(.Invalid { .. })
         let twice: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
         let first = std.sync.Shared.new(move u)
         twice.push_linear(first.share())
@@ -412,10 +410,9 @@ test "bad input is refused" {
         let all = [lp.rowset.RowSet.full(1), lp.rowset.RowSet.full(1)]
         let result = try merged(id, twice, all, .None)
         twice.drain_with() { move x => x.release() }
-        assert if result is .Err(e) { e is .Invalid { .. } } else { false }
+        assert result is .Err(.Invalid { .. })
     }
 }
-priv fn refused(r: Result<lp.unit.Unit, lp.types.Error>) -> bool { if r is .Err(e) { e is .Invalid { .. } } else { false } }
 
 @budget(max_heap_allocs: 0) priv fn probe(u: lp.unit.Unit, key: [u8]) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
     let n: u64 = 0
