@@ -6,6 +6,9 @@ on:
     branches: ["main"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   repo-quality:
     runs-on: ubuntu-latest
@@ -13,21 +16,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.94.1
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
       - name: Markdown lint
         uses: DavidAnson/markdownlint-cli2-action@v23
         with:
           config: .markdownlint.json
-          globs: |
-            **/*.md
-            !target/**/*.md
+          globs: "**/*.md"
 
       - name: YAML lint
         uses: ibiqlik/action-yamllint@v3
@@ -36,4 +29,4 @@ jobs:
           config_file: .yamllint.yml
 
       - name: Typos
-        run: cargo install typos-cli --locked --version 1.49.0 && typos
+        uses: crate-ci/typos@v1.49.0
