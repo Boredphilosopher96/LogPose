@@ -17,7 +17,7 @@ priv fn same_rows(p: Page, want: [Near]) -> bool {
 }
 
 test "a recall of 1 is exact for any filter, and visiting every cluster nearly so" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let g = std.rand.seeded(seed)
         let wide = [Beta { field: PLACE, recall: 0.9, beta: 1.0e6 }]
         let (probed, asked, right) = (0u64, 0u64, 0u64)
@@ -46,7 +46,7 @@ test "a recall of 1 is exact for any filter, and visiting every cluster nearly s
 }
 
 test "a narrow search returns only live matches, and never too few" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let g = std.rand.seeded(seed + 100)
         let narrow = [Beta { field: PLACE, recall: 1.0, beta: 0.0 }]
         let skipped = 0u64
@@ -71,7 +71,7 @@ test "a narrow search returns only live matches, and never too few" (seed: u64) 
 }
 
 test "scrolling gives every match once, in order, whatever the page size and access" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let g = std.rand.seeded(seed + 200)
         let seen: Set<u64> = Set.new()
         let read = 0u64
@@ -154,7 +154,7 @@ test "a page that would pass 64 MiB is refused" {
 }
 
 test "a value shared by thousands of rows still scrolls in key order" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let m = Model { schema: model_schema(), rows: [], dead: [] }
         let v = version_of(lp.router.Router.new(DIM, .L2), Vec.new_linear())
         defer drop_version(move v)
@@ -186,7 +186,7 @@ test "a value shared by thousands of rows still scrolls in key order" {
 }
 
 test "words rank by BM25 over all units, and several ranks are joined" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let g = std.rand.seeded(seed + 300)
         let (m, v) = random_version(mut g, 200)?
         defer drop_version(move v)
@@ -230,7 +230,7 @@ test "words rank by BM25 over all units, and several ranks are joined" (seed: u6
 }
 
 test "sparse vectors rank by their dot product" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let g = std.rand.seeded(seed + 700)
         let s = lp.types.Schema { key: [ID], fields: [lp.types.Field { id: ID, name: "id", kind: .I64, nullable: false }, lp.types.Field { id: NOTE, name: "s", kind: .Sparse }] }
         let rows: Vec<Vec<lp.types.Value>> = []
@@ -263,7 +263,7 @@ priv fn sparse(mut g: std.rand.Rng) -> (Vec<u32>, Vec<f32>) {
 }
 
 test "a cursor from elsewhere is refused or harmless, and never traps" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let g = std.rand.seeded(seed + 500)
         let (_, v) = random_version(mut g, 60)?
         defer drop_version(move v)
@@ -306,7 +306,7 @@ test "a request that means nothing is refused, even on an empty collection" {
     ]
     let v = version_of(lp.router.Router.new(DIM, .L2), Vec.new_linear())
     defer drop_version(move v)
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         for q in refused { assert (try run(v, [], q)) is .Err(.Invalid { .. }) }
         assert (try count(v, deep(5000))) is .Err(.Invalid { .. })
         let q = ask(.True, 1)
@@ -320,7 +320,7 @@ test "a request that means nothing is refused, even on an empty collection" {
 }
 
 test "calibration finds a beta that reaches the asked recall" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let g = std.rand.seeded(77)
         let (m, v) = random_version(mut g, 900)?
         defer drop_version(move v)
@@ -339,7 +339,7 @@ test "calibration finds a beta that reaches the asked recall" {
 }
 
 test "many clusters: later rounds check every condition, and allocate nothing more" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let g = std.rand.seeded(5)
         let batch: Vec<Vec<lp.types.Value>> = []
         for i in 0..6000 { batch.push(random_row(mut g, i.to_i64())) }

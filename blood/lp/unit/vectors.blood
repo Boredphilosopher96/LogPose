@@ -51,10 +51,34 @@ pub fn Unit.node_rows(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -
     let nodes: [Filed] = u.columns[c].nodes
     if find_node(nodes, node.n) is .Some(i) { (nodes[i].start, end_of(nodes, i, u.rows)) } else { (0, 0) }
 }
+/// Every node with rows in vector field `field`, and how many of them have a vector.
+pub fn Unit.each_node(u: Unit, field: lp.types.FieldId, each: (lp.types.NodeId, u32) -> ()) fails { lp.types.Error } {
+    let c = u.column(field)?
+    let nodes: [Filed] = u.columns[c].nodes
+    for i in 0..nodes.len {
+        let all = end_of(nodes, i, u.rows) - nodes[i].start
+        each(lp.types.NodeId { n: nodes[i].node }, if nodes[i].node == lp.types.ROOT.n { all.saturating_sub(u.columns[c].nulls) } else { all })
+    }
+}
+/// The rows with a vector that are filed under `node`, ascending.
+pub fn Unit.rows_under(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -> Vec<u32> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let c = u.column(field)?
+    let (from, to) = u.node_rows(field, node)
+    let l = Loaded.new()
+    let named = u.piece(.Places, field)
+    let names: [u8] = if named is .Some(p) { u.peek(p.want(from.to_u64() * 4, (to - from).to_u64() * 4), mut l)? } else { [] }
+    let out: Vec<u32> = []
+    for i in 0..to - from {
+        let row = if named is .None { from + i } else { std.bytes.load_u32_le(names, i.to_u64() * 4) }
+        if row >= u.rows { fail .Corrupt { at: "unit ${u.id.n} places" } }
+        if !u.is_null_at(c, row) { out.push(row) }
+    }
+    out
+}
 /// Scores the rows of `node` that are in `keep`, and returns how many it refined. `q` is aimed at the node.
 /// Rows without a vector are passed over.
 pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.quant.Query, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK)
-    -> u32 needs { lp.disk.Disk } fails { lp.types.Error }
+    -> u32 needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let (c, s) = u.vector(field)?
     let .Some(i) = find_node(u.columns[c].nodes, node.n) else { return 0 }
@@ -166,7 +190,7 @@ priv const PORTION: u64 = 1_048_576
 
 /// Finds the new node of every row. A row stays where it is if its node is still a leaf.
 fn file_rows(column: u64, spec: lp.quant.Spec, inputs: [std.sync.Shared<Unit>], router: std.sync.Shared<lp.router.Router>, o: Order)
-    -> Filing needs { lp.disk.Disk } fails { lp.types.Error }
+    -> Filing needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let n = o.row.len()
     let f = Filing { column, spec, old: Vec.filled<u32>(n, 0), slot: Vec.filled<u32>(n, 0), node: Vec.filled<u32>(n, DROPPED) }

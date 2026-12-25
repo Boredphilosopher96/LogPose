@@ -50,12 +50,13 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - `Query.aim` takes the plain centroid, as `Router.centroid` returns it. The lookup table does not depend on the node, so aiming costs one distance and no allocation. `Query.set` and `TopK.clear` reuse memory between queries.
 - `encode` and `Query` scale cosine vectors to unit length themselves.
 - `scan_block` drops a row only when its lower bound passes `top.bound()`. On random unit vectors the bound fails for fewer than 1 row in 1,000.
+- `scan_block` and the router call the service `lp.kern.Ahead`, which loads the next block into cache meanwhile. Only `main` can provide the real one, `provide { lp.kern.LlvmPrefetch, lp.kern.Prefetch }`. Tests provide `lp.kern.NoAhead`.
 - Proof: twins; and scanning every block then taking exact distances gives the exact top 10 in at least 99.9% of queries.
 
 ### router
 
 - Ids are never reused, and a split keeps every other node unchanged.
-- `walk` yields each leaf once, in ascending key order.
+- `walk` yields each leaf once, in ascending key order. Keys are estimates from the same codes as rows, good when leaves are not much closer to each other than to their mean. `assign` is exact.
 - An infinite `beta` puts every key at minus infinity, so a scan never stops early and is exact.
 - `ROOT` is a leaf, and a step of `walk`, until its first split.
 - To split many nodes, `cluster` each on its own, in parallel if wanted, and `grow` once. A sample without two distinct vectors leaves its node a leaf.
@@ -109,6 +110,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 - Rows are in (node, key) order, or key order without a vector field. The node is that of the first vector field, where a node is one contiguous row range. Any other vector field files its rows in an order of its own, and `node_rows` then gives places in that order and not rows.
 - `build` files every row under `ROOT`. A row without a vector stays there, and no scan returns it.
+- All fields of a row are in one block. Blocks are at most about 8 KiB on average, so reading one row from a file is one small read. Two cases are larger: rows that are larger themselves, and rows whose shared values or many fields would grow the file by over a quarter if split.
 - After a merge to a path, what was already written is no longer in memory: row blocks, vectors, codes and scored indexes. Open the file again to choose what to hold.
 - A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
 - `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that `check_json` takes its JSON, before the row is logged.
@@ -133,6 +135,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - A merge keeps its own pin of the inputs until a manifest without them is durable, so a file outlives every manifest that may still name it. `start` writes a manifest before it removes leftovers, because one that a killed process renamed may not survive a power cut.
 - `flush` and `start` move the checkpoint to the end of the log, in a turn. So an idle collection does not hold the log back.
 - Unit ids start with a generation that `start` makes durable, so no id is used twice.
+- Only `split` replaces routers, one task at a time, and a manifest holds every router that its units were filed by. A merge that could fill a cluster first splits those expected to hold over 1.5 times `leaf_rows`, counting rows that still wait under a split node. A leaf that can't be split is tried again when it has doubled, and never fails the merge.
 - `Unknown` from the log ends writes until the engine is opened again. `Busy` means that merges and flushes are behind.
 - Proof: `protocol_tests` checks every interleaving of commits and a merge. `store_tests` compares the store with a model across power cuts and kills at every change, failed syncs, and concurrent writers, readers and merges.
 
@@ -179,5 +182,4 @@ Reference run: 549,000 real 768-dimension embeddings (arXiv abstracts, Instructo
 
 | Choice | Default now | Changes if |
 | --- | --- | --- |
-| `ext_bits` | 4 | recall without raw vectors is below 0.98 at 4, or equal at 3 |
 | Key map for tables of tiny rows | in memory for every collection | Cassandra stores more rows per node than fit at 16 bytes per key in the benchmark's memory |

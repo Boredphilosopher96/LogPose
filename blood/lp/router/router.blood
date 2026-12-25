@@ -1,136 +1,126 @@
 /// The centroid tree. One per vector field and collection, immutable, replaced as a whole. All units
 /// share it, so a query routes once however many units there are, and merges copy unchanged clusters.
 ///
-/// Distances to leaves come from 8-bit copies of the centroids: a pass over 2,000 leaves of 768
-/// dimensions reads 1.5 MB instead of 6 MB, which fits in a core's own cache.
+/// Distances to leaves come from the same codes as distances to rows. A pass over 20,000 leaves of 768
+/// dimensions reads 2 MB instead of 60 MB, which fits in a core's own cache. The codes are relative to
+/// the mean of the leaves. So their error grows with the spread of all leaves, and leaves much closer to
+/// each other than that are ranked roughly.
 namespace lp.router
 
 /// `radius` is the mean distance of the node's rows to its centroid.
 @derive(Copy, Show) pub struct Node { pub id: lp.types.NodeId, pub parent: lp.types.NodeId, pub leaf: bool, pub radius: f32 }
 
-/// What a leaf needs for a distance, besides its 8-bit centroid. That copy holds `centroid - middle` in
-/// steps of `step`, so data far from the origin loses no precision.
-@derive(Copy) priv struct Leaf {
-    priv id: u32,
-    /// The sum of the 8-bit centroid's numbers.
-    priv sum: i32,
-    priv step: f32,
-    /// `|centroid - middle|^2`, and `middle . (centroid - middle)`.
-    priv square: f32, priv across: f32,
-}
-
-/// Node `i` has id `i`. `middle` is the mean of the leaves.
+/// Node `i` has id `i`. The leaves are coded for squared L2 distances, as rows of one node around
+/// `middle`, their mean.
 pub struct Router {
     priv dim: u32, priv metric: lp.types.Metric, priv nodes: Vec<Node>, priv centroids: Vec<f32>,
-    priv leaves: Vec<Leaf>, priv small: Vec<i8>, priv middle: Vec<f32>,
+    priv middle: Vec<f32>, priv leaves: Vec<u32>, priv near: Vec<u8>, priv ext: Vec<u8>,
+    /// For each leaf its radius, and `|c|^2 / 2 + middle . c` with `c` its centroid less `middle`.
+    priv radii: Vec<f32>, priv shifts: Vec<f32>,
+    /// A query on the codes, to copy.
+    priv blank: lp.quant.Query,
 }
+priv fn spec(dim: u32) -> lp.quant.Spec { lp.quant.Spec { dim, metric: .L2, seed: 0 } }
 
 /// Only `ROOT`, whose centroid is the origin.
 pub fn Router.new(dim: u32, metric: lp.types.Metric) -> Router requires dim > 0 && dim <= lp.types.MAX_DIM {
     indexed(dim, metric, [Node { id: lp.types.ROOT, parent: lp.types.ROOT, leaf: true, radius: 0.0 }], Vec.filled(dim.to_u64(), 0.0))
 }
 
-/// Builds the 8-bit leaves from the nodes.
+/// Builds the codes of the leaves from the nodes.
 priv fn indexed(dim: u32, metric: lp.types.Metric, move nodes: Vec<Node>, move centroids: Vec<f32>) -> Router {
     let n = dim.to_u64()
+    let leaves = [node.id.n for node in nodes if node.leaf]
     let middle = Vec.filled<f32>(n, 0.0)
-    let count: u64 = 0
-    for node in nodes {
-        if !node.leaf { continue }
-        count += 1
-        let at = node.id.n.to_u64() * n
-        for i in 0..n { middle[i] = middle[i] + centroids[at + i] }
+    let radii = [nodes[id.to_u64()].radius for id in leaves]
+    for id in leaves {
+        for i in 0..n { middle[i] = middle[i] + centroids[id.to_u64() * n + i] / leaves.len().to_f32() }
     }
-    for x in mut middle { x = x / count.to_f32() }
-    let leaves = Vec.with_capacity<Leaf>(count)
-    let small = Vec.with_capacity<i8>(count * n)
-    for node in nodes {
-        if !node.leaf { continue }
-        let c = centroids.view_of()[node.id.n.to_u64() * n..(node.id.n.to_u64() + 1) * n]
-        let widest = 0.0f32
-        let across = 0.0f32
-        for i in 0..n {
-            widest = std.f32.max(widest, (c[i] - middle[i]).abs())
-            across += middle[i] * (c[i] - middle[i])
-        }
-        let sum: i32 = 0
-        for i in 0..n {
-            let x = nearest(if widest > 0.0 { (c[i] - middle[i]) / widest * 127.0 } else { 0.0 })
-            sum += x
-            small.push(x.to_i8())
-        }
-        leaves.push(Leaf { id: node.id.n, sum, step: widest / 127.0, square: lp.kern.l2(c, middle), across })
+    let rows = Vec.with_capacity<f32>(leaves.len() * n)
+    let shifts = Vec.with_capacity<f32>(leaves.len())
+    for id in leaves {
+        let from = rows.len()
+        for i in 0..n { rows.push(centroids[id.to_u64() * n + i] - middle[i]) }
+        let c = rows.view_of()[from..]
+        shifts.push(0.5 * lp.kern.dot(c, c) + lp.kern.dot(middle, c))
     }
-    Router { dim, metric, nodes, centroids, leaves, small, middle }
+    let origin = Vec.filled<f32>(n, 0.0)
+    let near = std.bytes.Bytes.new()
+    let ext = std.bytes.Bytes.new()
+    lp.quant.encode(spec(dim), origin, rows, mut near, mut ext)
+    let blank = lp.quant.Query.new(spec(dim), origin)
+    Router { dim, metric, nodes, centroids, middle, leaves, near: std.bytes.Bytes.into_vec(move near), ext: std.bytes.Bytes.into_vec(move ext), radii, shifts, blank }
 }
 
-@inline
-priv fn nearest(x: f32) -> i32 { (x + if x < 0.0 { -0.5f32 } else { 0.5f32 }).to_i32() }
-
-/// A vector ready to be compared with the leaves: `code` holds `v - middle` in steps, plus 128.
-priv struct Probe { priv v: Vec<f32>, priv code: Vec<u8>, priv step: f32, priv square: f32 }
-priv fn probe(r: Router) -> Probe {
-    Probe { v: Vec.with_capacity(r.dim.to_u64()), code: Vec.with_capacity(r.dim.to_u64()), step: 0.0, square: 0.0 }
+/// Offers every leaf to `pool`. A hit's row is the leaf's id.
+priv fn rank(r: Router, q: lp.quant.Query, mut pool: lp.quant.TopK) needs { lp.kern.Ahead } {
+    let near = spec(r.dim).near_block()
+    let ext = 32 * spec(r.dim).ext_bytes()
+    let leaves = r.leaves.view_of()
+    let from: u64 = 0
+    while from < leaves.len {
+        let ids = leaves[from..std.num.min(leaves.len, from + 32)]
+        let mask = 0xffff_ffffu32 >> (32 - ids.len).to_u32()
+        let _ = lp.quant.scan_block(q, r.near.view_of()[from / 32 * near..], r.ext.view_of()[from / 32 * ext..], mask, 0, ids, mut pool)
+        from += 32
+    }
 }
-priv fn point(r: Router, v: [f32], mut p: Probe) {
-    p.v.clear()
-    let size = if r.metric is .Cosine { lp.kern.dot(v, v).sqrt() } else { 1.0 }
+
+/// `v`, at unit length for cosine.
+priv fn sized(metric: lp.types.Metric, v: [f32], mut out: Vec<f32>) {
+    let size = if metric is .Cosine { lp.kern.dot(v, v).sqrt() } else { 1.0 }
     let by = if size > 0.0 { 1.0 / size } else { 0.0 }
-    let widest = 0.0f32
-    for i in 0..v.len {
-        let x = v[i] * by
-        p.v.push(x)
-        widest = std.f32.max(widest, (x - r.middle[i]).abs())
-    }
-    p.step = widest / 127.0
-    p.square = lp.kern.l2(p.v, r.middle)
-    // Divided first: `127 / widest` is infinite for the tiniest vectors.
-    let by = if widest > 0.0 { widest } else { 1.0 }
-    p.code.clear()
-    for i in 0..v.len { p.code.push((nearest((p.v[i] - r.middle[i]) / by * 127.0) + 128).to_u8()) }
+    out.clear()
+    for x in v { out.push(x * by) }
 }
 
-/// `(v - middle) . (centroid - middle)` for leaf `i`, rounded.
-@inline
-priv fn rough(r: Router, p: Probe, i: u64) -> f32 {
+/// The nearest leaf of each vector, by L2 distance (between unit vectors for cosine). Codes pick a few
+/// candidates, and more until no other leaf can be nearer; exact distances decide.
+pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) needs { lp.kern.Ahead } requires vectors.len % r.dim.to_u64() == 0 {
     let n = r.dim.to_u64()
-    let sum = lp.kern.dot_u8i8(p.code, r.small.view_of()[i * n..(i + 1) * n])
-    p.step * r.leaves[i].step * (sum - 128 * r.leaves[i].sum).to_f32()
-}
-
-/// The nearest leaf of each vector, by L2 distance (between unit vectors for cosine). Leaves are screened
-/// by 8-bit distances, so a vector ruled by one huge coordinate may get a near one instead.
-pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) requires vectors.len % r.dim.to_u64() == 0 {
-    let n = r.dim.to_u64()
-    let p = probe(r)
-    let dists = Vec.filled<f32>(r.leaves.len(), 0.0)
+    let q = r.blank.clone()
+    let few = lp.quant.TopK.new(FEW)
+    let v: Vec<f32> = []
+    let moved = Vec.filled<f32>(n, 0.0)
+    let origin = Vec.filled<f32>(n, 0.0)
     for k in 0..vectors.len / n {
-        if r.leaves.len() == 1 {
-            out.push(lp.types.NodeId { n: r.leaves[0].id })
-            continue
+        sized(r.metric, vectors[k * n..(k + 1) * n], mut v)
+        for i in 0..n { moved[i] = v[i] - r.middle[i] }
+        lp.quant.Query.set(mut q, moved)
+        lp.quant.Query.aim(mut q, origin)
+        few.clear()
+        rank(r, q, mut few)
+        let found = r.nearest(v, moved, few)
+        let count: u64 = FEW.to_u64()
+        while !found.1 && count < r.leaves.len() {
+            count = 8 * count
+            let more = lp.quant.TopK.new(std.num.min(count, r.leaves.len()).to_u32())
+            rank(r, q, mut more)
+            found = r.nearest(v, moved, more)
         }
-        point(r, vectors[k * n..(k + 1) * n], mut p)
-        let least = std.f32.INFINITY
-        for i in 0..r.leaves.len() {
-            // Two standard errors of the rounding on each side, so a leaf that may be nearest stays in.
-            let leaf = r.leaves[i]
-            let noise = 4.0 * ((p.step * p.step * leaf.square + leaf.step * leaf.step * p.square) / 12.0).sqrt()
-            let d = p.square + leaf.square - 2.0 * rough(r, p, i)
-            dists[i] = d - noise
-            least = std.f32.min(least, d + noise)
-        }
-        let best = std.f32.INFINITY
-        let id = r.leaves[0].id
-        for i in 0..r.leaves.len() {
-            if !(dists[i] <= least) { continue }
-            let d = lp.kern.l2(p.v, Router.centroid(r, lp.types.NodeId { n: r.leaves[i].id }))
-            if d < best {
-                best = d
-                id = r.leaves[i].id
-            }
-        }
-        out.push(lp.types.NodeId { n: id })
+        out.push(lp.types.NodeId { n: found.0 })
     }
+}
+
+priv const FEW: u32 = 8
+
+/// The leaf in `pool` nearest to `v`, and whether every leaf outside is farther. `moved` is `v` less `middle`.
+priv fn Router.nearest(r: Router, v: [f32], moved: [f32], pool: lp.quant.TopK) -> (u32, bool) {
+    // A nearer leaf than one at `best` lies within `size + sqrt(best)` of `middle`. The estimate of its
+    // distance has a standard error of a sixteenth of `2 * size * that / sqrt(dim)`. This allows four.
+    let size = lp.kern.dot(moved, moved).sqrt()
+    let four = 0.5 * size / r.dim.to_f32().sqrt()
+    let best = std.f32.INFINITY
+    let id = r.leaves[0]
+    for h in pool.sorted() {
+        if h.dist > best + four * (size + best.sqrt()) { return (id, true) }
+        let d = lp.kern.l2(v, r.centroid(lp.types.NodeId { n: h.row }))
+        if d < best || (d == best && h.row < id) {
+            best = d
+            id = h.row
+        }
+    }
+    (id, false)
 }
 
 pub fn Router.centroid(r: Router, id: lp.types.NodeId) -> [f32] from { r } {
@@ -149,75 +139,135 @@ pub fn Router.ancestors(r: Router, id: lp.types.NodeId, mut out: Vec<lp.types.No
     }
 }
 
-/// Leaves in the order a query should visit them: ascending `dist(q, centroid) - beta * radius`, on the
-/// scale of `lp.quant.Hit.dist`. A heap, so a query that stops early sorts only what it visits.
-pub struct Walk { priv heap: Vec<Step> }
 @derive(Copy, Show) pub struct Step { pub id: lp.types.NodeId, pub key: f32 }
+
+/// Leaves in the order a query should visit them: ascending `dist(q, centroid) - beta * radius`, on the
+/// scale of `lp.quant.Hit.dist`.
+///
+/// Every leaf gets a lower bound of its key first, from 1-bit codes. Then batches of leaves with the
+/// least bounds get their key and are sorted. So a query pays for little more than what it visits.
+pub struct Walk {
+    priv q: lp.quant.Query, priv beta: f32, priv size: f32,
+    /// `q . middle + |q - middle|^2 / 2`, the query's part of a dot product.
+    priv shift: f32,
+    /// For each leaf the lower bound of its key, and its sum for `Query.estimate`.
+    priv least: Vec<f32>, priv sums: Vec<u16>,
+    /// How many bounds fall in each `width` from `low` up. The last bucket takes all the rest.
+    priv counts: [u32; 256], priv low: f32, priv width: f32, priv bucket: u64,
+    /// Leaves whose bound is below `sure`, sorted by key; those before `at` were visited.
+    priv steps: Vec<Step>, priv at: u64, priv sure: f32,
+}
+priv const BUCKETS: u64 = 256
+priv const BATCH: u32 = 64
 
 /// An infinite `beta` puts every key at minus infinity: a scan that uses it never stops early and is
 /// exact. `ROOT` is a leaf, and so a step, until its first split.
-pub fn Router.walk(r: Router, q: [f32], beta: f32) -> Walk requires q.len == r.dim.to_u64() && beta >= 0.0 {
-    let p = probe(r)
-    point(r, q, mut p)
-    let size = lp.kern.dot(p.v, p.v).sqrt()
-    let shift = lp.kern.dot(p.v, r.middle)
-    let heap = Vec.with_capacity<Step>(r.leaves.len())
-    for i in 0..r.leaves.len() {
-        let leaf = r.leaves[i]
-        let slack = beta * r.nodes[leaf.id.to_u64()].radius
-        let key = if beta.is_infinite() {
-            std.f32.NEG_INFINITY
-        } else {
-            match r.metric {
-                .Dot => 0.0 - (rough(r, p, i) + leaf.across + shift) - slack * size
-                .L2 => signed_square(std.f32.max(0.0, p.square + leaf.square - 2.0 * rough(r, p, i)).sqrt() - slack)
-                .Cosine => 0.5 * signed_square(std.f32.max(0.0, p.square + leaf.square - 2.0 * rough(r, p, i)).sqrt() - slack)
-            }
-        }
-        heap.push(Step { id: lp.types.NodeId { n: leaf.id }, key })
+pub fn Router.walk(r: Router, q: [f32], beta: f32) -> Walk needs { lp.kern.Ahead } requires q.len == r.dim.to_u64() && beta >= 0.0 {
+    let v: Vec<f32> = []
+    sized(r.metric, q, mut v)
+    let size = lp.kern.dot(v, v).sqrt()
+    let across = lp.kern.dot(v, r.middle)
+    for i in 0..v.len() { v[i] = v[i] - r.middle[i] }
+    let shift = across + 0.5 * lp.kern.dot(v, v)
+    let count = r.leaves.len()
+    let w = Walk {
+        q: r.blank.clone(), beta, size, shift,
+        least: Vec.filled(count, std.f32.NEG_INFINITY), sums: Vec.filled(count, 0),
+        counts: [0; 256], low: 0.0, width: 0.0, bucket: BUCKETS, steps: [], at: 0, sure: std.f32.NEG_INFINITY,
     }
-    let i = heap.len() / 2
-    while i > 0 {
-        i -= 1
-        sink(mut heap, i)
+    if beta.is_infinite() {
+        w.steps = [Step { id: lp.types.NodeId { n: id }, key: std.f32.NEG_INFINITY } for id in r.leaves]
+        w.sure = std.f32.INFINITY
+        return w
     }
-    Walk { heap }
+    lp.quant.Query.set(mut w.q, v)
+    lp.quant.Query.aim(mut w.q, Vec.filled<f32>(v.len(), 0.0).view_of())
+    bounds(mut w, r)
+    w
 }
 
+/// Fills `least`, `sums` and the buckets.
+priv fn bounds(mut w: Walk, r: Router) needs { lp.kern.Ahead } {
+    let sums: [u16; 32] = [0; 32]
+    let least: [f32; 32] = [0.0; 32]
+    let low = std.f32.INFINITY
+    let total = 0.0f32
+    let count = r.leaves.len()
+    let size = spec(r.dim).near_block()
+    for b in 0..(count + 31) / 32 {
+        w.q.bounds(r.near.view_of()[b * size..], mut sums, mut least)
+        for i in 32 * b..std.num.min(count, 32 * b + 32) {
+            let k = key(r, w, least[i - 32 * b], i)
+            w.least[i] = k
+            w.sums[i] = sums[i - 32 * b]
+            low = std.f32.min(low, k)
+            total += k
+        }
+    }
+    w.low = low
+    w.width = std.f32.max(total / count.to_f32() - low, 0.0) / (BUCKETS - 1).to_f32()
+    w.bucket = 0
+    for k in w.least {
+        let b = std.num.min(((k - low) / w.width).to_u64(), BUCKETS - 1)
+        w.counts[b] = w.counts[b] + 1
+    }
+}
+
+/// The key of leaf `i` at squared distance `dist`. It never falls as `dist` grows.
+@inline
+priv fn key(r: Router, w: Walk, dist: f32, i: u64) -> f32 {
+    let slack = w.beta * r.radii[i]
+    match r.metric {
+        // A dot product follows from the distance and the two lengths.
+        .Dot => 0.5 * dist - r.shifts[i] - w.shift - slack * w.size
+        .L2 => signed_square(std.f32.max(0.0, dist).sqrt() - slack)
+        .Cosine => 0.5 * signed_square(std.f32.max(0.0, dist).sqrt() - slack)
+    }
+}
 @inline
 priv fn signed_square(x: f32) -> f32 { x * x.abs() }
-@inline
-priv fn before(a: Step, b: Step) -> bool { if a.key != b.key { a.key < b.key } else { a.id.n < b.id.n } }
-
-/// Moves the step at `i` down to its place in a heap with the least key first.
-priv fn sink(mut heap: Vec<Step>, from: u64) {
-    let i = from
-    let s = heap[i]
-    loop {
-        let c = 2 * i + 1
-        if c >= heap.len() { break }
-        if c + 1 < heap.len() && before(heap[c + 1], heap[c]) { c += 1 }
-        if !before(heap[c], s) { break }
-        heap[i] = heap[c]
-        i = c
-    }
-    heap[i] = s
-}
 
 /// The scan stops at the first step whose `key` is past the current k-th distance.
-pub fn Walk.next(mut w: Walk) -> Option<Step> {
-    if w.heap.len() == 0 { return .None }
-    let first = w.heap[0]
-    let last = w.heap.len() - 1
-    w.heap[0] = w.heap[last]
-    w.heap.truncate(last)
-    if last > 0 { sink(mut w.heap, 0) }
-    .Some(first)
+pub fn Walk.next(mut w: Walk, r: Router) -> Option<Step> {
+    loop {
+        if w.at < w.steps.len() && (w.sure == std.f32.INFINITY || w.steps[w.at].key < w.sure) {
+            w.at += 1
+            return .Some(w.steps[w.at - 1])
+        }
+        if w.sure == std.f32.INFINITY { return .None }
+        more(mut w, r)
+    }
+}
+
+/// Raises `sure` over the next `BATCH` bounds or so and gives those leaves their keys.
+priv fn more(mut w: Walk, r: Router) {
+    let from = w.sure
+    let held: u32 = 0
+    while w.bucket < BUCKETS && held < BATCH {
+        held += w.counts[w.bucket]
+        w.bucket += 1
+    }
+    w.sure = if w.bucket < BUCKETS { w.low + w.bucket.to_f32() * w.width } else { std.f32.INFINITY }
+    let rest = w.steps.view_of()[w.at..].to_vec()
+    w.steps = move rest
+    w.at = 0
+    let last = w.sure == std.f32.INFINITY
+    let each = spec(r.dim).ext_bytes()
+    for i in 0..w.least.len() {
+        // Written so that the last batch takes every bound left, even one that is not a number.
+        if w.least[i] < from || (!last && !(w.least[i] < w.sure)) { continue }
+        // The bound is wrong for 1 leaf in 2,000. It stands, so that keys never go down from batch to batch.
+        let k = std.f32.max(w.least[i], key(r, w, w.q.estimate(w.sums[i], r.ext.view_of()[i * each..(i + 1) * each]), i))
+        w.steps.push(Step { id: lp.types.NodeId { n: r.leaves[i] }, key: k })
+    }
+    w.steps.sort_by { a, b => if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { a.id.n.cmp(b.id.n) } }
 }
 
 /// Children found for one leaf. Finding them needs no router, so many leaves can be split at once and
 /// installed together.
 pub struct Split { pub id: lp.types.NodeId, priv centroids: Vec<f32>, priv radii: Vec<f32> }
+
+pub fn Split.children(s: Split) -> u64 { s.radii.len() }
 
 /// Finds up to `fanout` children of `id` by k-means over `sample`, rows of that node. 128 rows per child
 /// are enough. Fewer children come back when the sample holds fewer distinct vectors.

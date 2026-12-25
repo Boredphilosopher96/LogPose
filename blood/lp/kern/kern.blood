@@ -70,33 +70,9 @@ pub fn scalar_dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
     s
 }
 
-/// Dot product of unsigned and signed bytes. Fast only when `BLOOD_CPU` names a CPU with VNNI.
-@overflow(wrap)
-pub fn dot_u8i8(a: [u8], b: [i8]) -> i32 requires a.len == b.len {
-    let s0 = std.simd.i32x16.splat(0)
-    let s1 = s0
-    let i: u64 = 0
-    while i + 128 <= a.len {
-        s0 = std.simd.u8x64.usdot(s0, std.simd.u8x64.load_slice(a, i), std.simd.i8x64.load_slice(b, i))
-        s1 = std.simd.u8x64.usdot(s1, std.simd.u8x64.load_slice(a, i + 64), std.simd.i8x64.load_slice(b, i + 64))
-        i += 128
-    }
-    let s = (s0 + s1).reduce_add()
-    while i < a.len {
-        s += a[i].to_i32() * b[i].to_i32()
-        i += 1
-    }
-    s
-}
-
-pub fn scalar_dot_u8i8(a: [u8], b: [i8]) -> i32 requires a.len == b.len {
-    let s: i32 = 0
-    for i in 0..a.len { s += a[i].to_i32() * b[i].to_i32() }
-    s
-}
-
 /// Dot product of packed 4-bit numbers and signed bytes. In each run of 64 bytes, byte `i` holds
 /// number `i` in its low half and number `64 + i` in its high half, so a run unpacks in two steps.
+/// Fast only when `BLOOD_CPU` names a CPU with VNNI.
 @overflow(wrap)
 pub fn dot_u4i8(a: [u8], b: [i8]) -> i32 requires a.len % 64 == 0 && b.len == 2 * a.len {
     let s0 = std.simd.i32x16.splat(0)
@@ -204,14 +180,15 @@ priv fn pairs(v: simd<u8, 32>) -> simd<u16, 16> {
     std.simd.u16x16.load(a, 0)
 }
 
-/// Sums the 4-bit lookup table `lut` over one block of 32 codes, giving one u16 per row.
+/// Sums the 4-bit lookup table `lut` over one block of 32 codes, giving one u16 per row. Loads `ahead`,
+/// the block to scan next, into cache meanwhile.
 /// `lut` holds 16 bytes per 4 dimensions. Entries are scaled so no sum exceeds 65,535.
 ///
 /// Rows sit in alternate bytes of 16-bit lanes. `odd` adds the high bytes alone. `all` adds whole
 /// lanes, which is the even sum plus 256 times the odd one, modulo 65,536, so a subtraction at the
 /// end recovers it. That saves a mask per lookup.
 @overflow(wrap)
-pub fn scan32(lut: [u8], block: [u8], mut out: [u16]) requires out.len == 32 && lut.len == block.len && block.len % 32 == 0 {
+pub fn scan32(lut: [u8], block: [u8], ahead: [u8], mut out: [u16]) needs { Ahead } requires ahead.len == block.len && out.len == 32 && lut.len == block.len && block.len % 32 == 0 {
     let all0 = std.simd.u16x16.splat(0)
     let all1 = all0
     let odd0 = all0
@@ -220,15 +197,20 @@ pub fn scan32(lut: [u8], block: [u8], mut out: [u16]) requires out.len == 32 && 
     let four = std.simd.u8x32.splat(4)
     let eight = std.simd.u16x16.splat(8)
     let i: u64 = 0
-    while i + 32 <= block.len {
-        let c = std.simd.u8x32.load(block, i)
-        let x = pairs(both(std.simd.u8x16.load(lut, i)).swizzle(c & low))
-        let y = pairs(both(std.simd.u8x16.load(lut, i + 16)).swizzle((c >> four) & low))
-        all0 = all0 + x
-        odd0 = odd0 + (x >> eight)
-        all1 = all1 + y
-        odd1 = odd1 + (y >> eight)
-        i += 32
+    while i < block.len {
+        // Little by little, because a core tracks only a few dozen loads at once.
+        let end = std.num.min(i + 512, block.len)
+        Ahead.fetch(ahead[i..end])
+        while i + 32 <= end {
+            let c = std.simd.u8x32.load(block, i)
+            let x = pairs(both(std.simd.u8x16.load(lut, i)).swizzle(c & low))
+            let y = pairs(both(std.simd.u8x16.load(lut, i + 16)).swizzle((c >> four) & low))
+            all0 = all0 + x
+            odd0 = odd0 + (x >> eight)
+            all1 = all1 + y
+            odd1 = odd1 + (y >> eight)
+            i += 32
+        }
     }
     let odd = odd0 + odd1
     let even = (all0 + all1 - (odd << eight)).to_array()
@@ -249,3 +231,21 @@ pub fn scalar_scan1(lut: [u8], block: [u8], r: u64) -> u16 {
     }
     s
 }
+
+/// Loads memory into cache ahead of its use, without waiting for it. A scan that asks for the next block
+/// while it works on this one takes a third less time.
+///
+/// Blood has no prefetch, so this is an LLVM call, which only a program's `main` may allow:
+/// `provide { lp.kern.LlvmPrefetch, lp.kern.Prefetch }`. Tests provide `lp.kern.NoAhead`.
+pub shareable service Ahead { fn fetch(bytes: [u8]); }
+pub shareable extern service LlvmPrefetch { fn line(@ptr p: [u8], write: i32, locality: i32, data: i32) = "llvm.prefetch.p0"; }
+pub layer Prefetch: Ahead needs { LlvmPrefetch } {
+    fn fetch(bytes: [u8]) {
+        let i: u64 = 0
+        while i < bytes.len {
+            LlvmPrefetch.line(bytes[i..], 0, 3, 1)
+            i += 64
+        }
+    }
+}
+pub layer NoAhead: Ahead { fn fetch(bytes: [u8]) { let _ = bytes } }

@@ -8,7 +8,7 @@ priv const B: f32 = 0.75
 /// How many times the limit each of several ranks brings to the join.
 priv const JOIN_DEPTH: u32 = 4
 
-priv fn ranked(v: lp.collection.Version, betas: [Beta], q: Query, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn ranked(v: lp.collection.Version, betas: [Beta], q: Query, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if q.rank.len() == 1 { return one(v, betas, q.filter, q.rank[0], q.limit, mut t)? }
     let lists: Vec<Vec<Found>> = []
     let first: Option<Access> = .None
@@ -35,7 +35,7 @@ priv fn join(lists: [Vec<Found>], limit: u32) -> Vec<Found> {
     out
 }
 
-priv fn one(v: lp.collection.Version, betas: [Beta], f: lp.types.Filter, r: Rank, limit: u32, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn one(v: lp.collection.Version, betas: [Beta], f: lp.types.Filter, r: Rank, limit: u32, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     match r {
         .Near { field, vector, recall } => {
             let found = near(v, f, field, vector, beta_for(betas, field, recall), limit, mut t)?

@@ -139,7 +139,7 @@ priv fn upkeep() -> bool needs { lp.engine.Upkeep } fails { lp.types.Error } { l
 priv fn life(mut d: Dice, mut doubt: Option<Doubt>, steps: u64) -> bool needs { Twin, lp.disk.Disk } fails { lp.types.Error } {
     let tiny = lp.collection.Options { flush_bytes: 1500 + d.roll(4) * 1500, fanout: 2, max_unit_rows: 40, slice_rows: 3 }
     let (found, log) = lp.engine.open("data", lp.engine.Options { memory: 8_000 << d.roll(4) * 2, calibrate_from: 5, store: tiny, log: lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 } })?
-    provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found), http.SseHub.None, http.PipeLane.None, Api } {
+    provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found), lp.kern.NoAhead, http.SseHub.None, http.PipeLane.None, Api } {
         settle(mut doubt)
         if !same(d) { return false }
         for _i in 0..steps {
@@ -210,7 +210,7 @@ priv const SMALL: lp.engine.Options = lp.engine.Options { store: lp.collection.O
 test "requests and upkeep may run at the same time" {
     provide { std.tasks.PoolTasks, lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
         let (found, log) = lp.engine.open("data", SMALL)?
-        provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found) } {
+        provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found), lp.kern.NoAhead } {
             provide { http.SseHub.None, http.PipeLane.None, Api } { assert call("PUT", "/v1/collections/shared", TWO_KEYS).0 == 201 }
             let left = std.sync.Atomic.new<u64>(6)
             let bad = std.sync.Atomic.new<u64>(0)
@@ -219,7 +219,7 @@ test "requests and upkeep may run at the same time" {
         }
         lp.disk_sim.Power.kill()
         let (again, rest) = lp.engine.open("data", SMALL)?
-        provide { lp.wal.Log.Grouped(move rest), lp.engine.Engine.Live(move again), http.SseHub.None, http.PipeLane.None, Api } {
+        provide { lp.wal.Log.Grouped(move rest), lp.engine.Engine.Live(move again), lp.kern.NoAhead, http.SseHub.None, http.PipeLane.None, Api } {
             for t in 0u64..5 { for i in 143u64..150 {
                 expect("POST", "/v1/collections/shared/get", "{\"key\":[$t,\"${i % 7}\"],\"fields\":[\"stamp\"]}", 200, "{\"row\":{\"stamp\":$i}}")
             } }
