@@ -7,10 +7,10 @@
 ///
 /// Bytes, all little-endian, each section starting on 4 KiB and covered by a checksum:
 ///   header | blocks | key order | key hashes | per field: index | per vector field: node directory,
-///   near codes, extended codes, raw vectors | statistics | section table | footer
+///   near codes, extended codes, raw vectors | per ranked field: scored index | statistics | section table | footer
 namespace lp.unit
 
-@derive(Copy, Eq, Show) @repr(u8) pub enum Section { Blocks, KeyOrder, KeyHashes, Index, Nodes, Near, Ext, Raw, Stats }
+@derive(Copy, Eq, Show) @repr(u8) pub enum Section { Blocks, KeyOrder, KeyHashes, Index, Scored, Nodes, Near, Ext, Raw, Stats }
 
 /// `Resident` sections are held in memory within the engine's budget. A section that does not fit is
 /// read on demand through `Disk`; results are the same and `explain` counts the bytes.
@@ -70,6 +70,10 @@ pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.
     let _ = field; let _ = node; let _ = lp.rowset.RowSet.rows(keep); let _ = slot; let _ = lp.quant.TopK.bound(top)
     let _ = lp.quant.scan_block(q, [], [], 0, slot, 0, mut top); let _ = u.rows
     lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+}
+/// The bytes of a field's scored index, for `lp.tindex`. Empty when the field has none.
+pub fn Unit.scored(u: Unit, field: lp.types.FieldId) -> [u8] needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = field; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; u.bytes
 }
 /// Exact distances of `rows`, in order.
 pub fn Unit.exact(u: Unit, field: lp.types.FieldId, q: [f32], rows: [u32], mut out: Vec<f32>) needs { lp.disk.Disk } fails { lp.types.Error } {
