@@ -1,0 +1,109 @@
+/// Splitting vector clusters as a collection grows.
+///
+/// A merge that could fill a cluster first splits those that are too large, and then files its rows by the
+/// new router. Rows in other units stay under the node that was split until their own next merge, and a
+/// search finds them there, because it also scans the ancestors of every leaf it visits.
+namespace lp.collection
+
+/// The most children of one split, the rows sampled for each, and the fewest that will do.
+priv const MAX_CHILDREN: u64 = 64
+priv const SAMPLE: u64 = 128
+priv const LEAST_SAMPLE: u64 = 16
+
+/// The most bytes of centroids in one manifest, which is written whole. Past it, clusters grow instead.
+priv const MAX_CENTROIDS: u64 = 1 << 30
+
+/// Splits every leaf that holds too many rows.
+fn Store.split(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } { s.split_work.with() { mut failed => s.split_alone(mut failed)? } }
+fn Store.split_alone(s: Store, mut failed: Vec<Vec<u64>>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    defer unpin(move v)
+    let splits = given(v.with() { v => try find_splits(v, s.o.leaf_rows.to_u64(), mut failed) })?
+    if !splits.any({ x => !x.is_empty() }) { return }
+    let grown: Vec<Option<lp.router.Router>> = []
+    v.with() { v => for i in 0..splits.len() { grown.push(if splits[i].is_empty() { .None } else { .Some(v.routers[i].with() { r => r.grow(splits[i]) }) }) } }
+    // Nothing else replaces routers, so those were still the newest.
+    s.install_routers(move grown)
+}
+fn Store.install_routers(s: Store, move grown: Vec<Option<lp.router.Router>>) needs { lp.disk.Disk } {
+    s.turn()
+    let now = s.pin()
+    let next = now.with() { v => v.next([], []) }
+    unpin(move now)
+    for i in 0..grown.len() {
+        if std.mem.replace(mut grown[i], .None) is .Some(r) { std.mem.replace(mut next.routers[i], std.sync.Shared.new(r)).release() }
+    }
+    s.publish(move next)
+    s.pass()
+}
+
+/// The splits due in each vector field. A leaf that can't be split, because its vectors are all the same or
+/// can't be read, is tried again when it has doubled. It is no reason for the merge to fail.
+priv fn find_splits(v: Version, size: u64, mut failed: Vec<Vec<u64>>) -> Vec<Vec<lp.router.Split>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let out: Vec<Vec<lp.router.Split>> = []
+    for f in v.schema.fields {
+        let .Vector { dim, metric } = f.kind else { continue }
+        let at = out.len()
+        let nodes = v.routers[at].with() { r => r.nodes().to_vec() }
+        if failed.len() == at { failed.push([]) }
+        while failed[at].len() < nodes.len() { failed[at].push(0) }
+        let rows = Vec.filled<u64>(nodes.len(), 0)
+        for p in v.parts {
+            let (alive, all) = (p.alive(), p.dead.rows().to_u64())
+            given(p.unit.with() { u => try u.each_node(f.id) { node, n => let i = node.n.to_u64(); if i < rows.len() { rows[i] = rows[i] + n.to_u64() * alive / all } } })?
+        }
+        let expected = settled(nodes, rows, size)
+        let room = (MAX_CENTROIDS / v.routers.len() / (dim.to_u64() * 4)).saturating_sub(nodes.len())
+        let splits: Vec<lp.router.Split> = []
+        for i in 0..nodes.len() {
+            if !nodes[i].leaf || expected[i] * 2 <= size * 3 || expected[i] < failed[at][i] * 2 { continue }
+            // Too few of its rows are here yet to show how they spread.
+            let want = std.num.min(std.num.min(MAX_CHILDREN, (expected[i] + size - 1) / size), rows[i] / LEAST_SAMPLE)
+            if want < 2 || want > room { continue }
+            let id = lp.types.NodeId { n: i.to_u32() }
+            let sample = sample_of(v, f.id, id, SAMPLE * want) catch { lp.types.Error.Io { .. } | lp.types.Error.Corrupt { .. } => [], e => fail e }
+            let split = lp.router.cluster(dim, metric, id, sample, want.to_u32(), i)
+            if split.children() < 2 { failed[at][i] = expected[i]; continue }
+            room -= split.children()
+            splits.push(move split)
+        }
+        out.push(move splits)
+    }
+    out
+}
+/// How many rows each leaf will hold once merges have moved every row down to one. The rows of a split node
+/// are expected to spread as those already below it do. Without this, splits would lag behind a load: most
+/// rows a merge takes are not under any leaf yet.
+priv fn settled(nodes: [lp.router.Node], rows: [u64], size: u64) -> Vec<u64> {
+    // Parents come before their children. A little is added to each node, as a few rows say little.
+    let below: Vec<u64> = [n + size / 8 + 1 for n in rows]
+    for i in 1..nodes.len { let k = nodes.len - i; let up = nodes[k].parent.n.to_u64(); below[up] = below[up] + below[k] }
+    let spread = Vec.filled<u64>(nodes.len, 0)
+    for i in 1..nodes.len { let up = nodes[i].parent.n.to_u64(); spread[up] = spread[up] + below[i] }
+    let out = rows.to_vec()
+    for i in 1..nodes.len { let up = nodes[i].parent.n.to_u64(); out[i] = out[i] + out[up] * below[i] / spread[up] }
+    out
+}
+
+/// The vectors of `take` to twice as many live rows under `node`, evenly spread, or of all if there are fewer.
+priv fn sample_of(v: Version, field: lp.types.FieldId, node: lp.types.NodeId, take: u64) -> Vec<f32> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let there: Vec<Vec<u32>> = []
+    let total = 0u64
+    for p in v.parts {
+        let rows = given(p.unit.with() { u => try u.rows_under(field, node) })?
+        rows.retain() { r => !p.dead.has(r) }
+        total += rows.len()
+        there.push(move rows)
+    }
+    let step = std.num.max(total / take, 1)
+    let out: Vec<f32> = []
+    let at = 0u64
+    for i in 0..v.parts.len() {
+        let some: Vec<u32> = []
+        for row in there[i] { if at % step == 0 { some.push(row) }; at += 1 }
+        for values in given(v.parts[i].unit.with() { u => try u.fetch(some, [field]) })? {
+            if values[0] is .Vector(x) { for y in x { out.push(y) } }
+        }
+    }
+    out
+}

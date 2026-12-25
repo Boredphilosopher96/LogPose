@@ -82,6 +82,11 @@ priv fn held_units(v: Version, limit: u64, mut ids: Vec<lp.types.UnitId>) -> Vec
 }
 
 fn Part.alive(p: Part) -> u64 { (p.dead.rows() - p.dead.count()).to_u64() }
+priv fn total_alive(v: Version, pick: [u64]) -> u64 {
+    let n = 0u64
+    for i in pick { n += v.parts[i].alive() }
+    n
+}
 /// The bytes a merge would keep.
 fn Part.weight(p: Part) -> u64 { p.unit.with() { u => u.bytes() } * p.alive() / std.num.max(p.dead.rows().to_u64(), 1) }
 
@@ -132,10 +137,14 @@ fn Store.replace(s: Store, move v: std.sync.Shared<Version>, pick: [u64], file: 
     if file { s.keep(move v); s.save()? } else { unpin(move v) }
 }
 fn Store.merge(s: Store, v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    if v.with({ v => total_alive(v, pick) }) >= s.o.leaf_rows.to_u64() { s.split()? }
     let id = s.next_unit()
     let inputs: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
     defer inputs.drain_with() { move u => u.release() }
-    let routers = v.with() { v => share_all(v.routers) }
+    // The newest routers fit older units too.
+    let latest = s.pin()
+    let routers = latest.with() { v => share_all(v.routers) }
+    unpin(move latest)
     defer routers.drain_with() { move r => r.release() }
     let ids: Vec<lp.types.UnitId> = []
     let live: Vec<lp.rowset.RowSet> = []
