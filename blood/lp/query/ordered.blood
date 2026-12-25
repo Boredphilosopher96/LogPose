@@ -1,0 +1,261 @@
+/// Unranked queries: by key or by a scalar field, with a scroll.
+///
+/// Every row gets a place: bytes that sort as the query's order does. For key order that is the encoded
+/// key. For an ordered field it is `00 term key`, or `01 key` when the field is null. `desc` flips every
+/// bit of the term, which reverses its order because no term is a prefix of another. Rows with equal
+/// terms go by key either way. A scroll is the last row's place, so it survives merges and new versions.
+namespace lp.query
+
+/// Fetching a row costs about as much as passing this many rows in an index or in key order.
+priv const SORT_COST: u64 = 16
+/// A walk gathers at most this many rows with one term before it turns to key order for them.
+priv const TIE_ROWS: u64 = 4096
+
+priv struct Entry { priv place: Vec<u8>, priv slot: u32, priv row: u32 }
+
+/// The order, ready to compare. `after` is the place the page starts behind, or empty.
+priv struct Sorting { priv by: Option<Order>, priv kind: lp.types.Scalar, priv keys: Vec<lp.types.FieldId>, priv after: Vec<u8>, priv term: u64, priv need: u64 }
+
+priv fn in_order(s: lp.types.Schema, q: Query, mut t: Explain) -> (Vec<Found>, Option<Vec<u8>>) needs { Rows } fails { lp.types.Error } {
+    let sort = Sorting { by: q.order, kind: .Bool, keys: s.key.clone(), after: [], term: 0, need: q.limit.to_u64() + 1 }
+    let indexed = true
+    if q.order is .Some(o) {
+        let f = field_of(s, o.field)?
+        if scalar_of(f.kind) is .Some(k) { sort.kind = k }
+        indexed = !(f.indexing is .None)
+    }
+    if q.after is .Some(c) { read_cursor(c, mut sort)? }
+
+    // Each unit is walked or sorted, whichever is cheaper there. The walked ones are left in `keep`.
+    let keep: Vec<lp.rowset.RowSet> = []
+    let sorted: Vec<Entry> = []
+    let walks = false
+    for slot in 0..Rows.slots() {
+        let k = Rows.select(slot, q.filter)?
+        t.matches += k.count().to_u64()
+        if !indexed || few(sort, k) { sort_rows(sort, slot, k, mut sorted)?; k.clear() } else { walks = true }
+        keep.push(move k)
+    }
+
+    let out: Vec<Entry> = []
+    if !walks { t.access = .SortMatches } else if q.order is .Some(o) {
+        t.access = .IndexOrder
+        by_index(sort, o, mut keep, mut out)?
+    } else {
+        t.access = .KeyOrder
+        for slot in 0..Rows.slots() { by_key(sort, slot, keep[slot.to_u64()], [], sort.after, mut out)? }
+    }
+    for e in move sorted { out.push(move e) }
+    first(sort, mut out)
+
+    let next: Option<Vec<u8>> = .None
+    if out.len() == sort.need {
+        out.truncate(sort.need - 1)
+        next = .Some(write_cursor(sort, out[out.len() - 1].place))
+    }
+    ([Found { slot: e.slot, row: e.row, score: 0.0 } for e in out], move next)
+}
+
+/// Keeps the first `need` places.
+priv fn first(s: Sorting, mut out: Vec<Entry>) {
+    out.sort_unstable_by { a, b => std.slice.cmp<u8>(a.place, b.place) }
+    if out.len() > s.need { out.truncate(s.need) }
+}
+
+/// Whether sorting these rows beats walking the unit until a page is found, if matches are spread evenly.
+priv fn few(s: Sorting, keep: lp.rowset.RowSet) -> bool {
+    let n = keep.count().to_u64()
+    let rows = keep.rows().to_u64()
+    n == 0 || n * SORT_COST < std.num.min(rows, s.need * rows / n)
+}
+
+/// Adds the first `need` rows of `keep` in key order whose key is after `from`. All have the same term,
+/// or there is no order but the key, so their places are `lead` and the key.
+priv fn by_key(s: Sorting, slot: u32, keep: lp.rowset.RowSet, lead: [u8], from: [u8], mut out: Vec<Entry>) needs { Rows } fails { lp.types.Error } {
+    if few(s, keep) { return sort_rows(s, slot, keep, mut out)? }
+    let left = std.num.min(s.need, keep.count().to_u64())
+    Rows.by_key(slot, from) { key, row => {
+        if keep.has(row) && !(from.len > 0 && std.slice.eq<u8>(key, from)) {
+            let place = lead.to_vec()
+            place.push_bytes(key)
+            out.push(Entry { place: move place, slot, row })
+            left -= 1
+        }
+        left > 0
+    } }?
+}
+
+/// Fetches what places are made of for `rows`, and adds the ones after the cursor.
+priv fn add_places(s: Sorting, slot: u32, rows: [u32], mut out: Vec<Entry>) needs { Rows } fails { lp.types.Error } {
+    if rows.len == 0 { return }
+    let fields = s.keys.clone()
+    if s.by is .Some(o) { fields.push(o.field) }
+    let got = Rows.fetch(slot, rows, fields)?
+    if got.len() != rows.len { fail short_read() }
+    let place = std.bytes.Bytes.new()
+    for i in 0..rows.len {
+        place.clear()
+        if s.by is .Some(o) {
+            let v: [lp.types.Value] = got[i].view_of()[s.keys.len()..]
+            if v[0] is .Null { place.push_byte(1) } else {
+                place.push_byte(0)
+                let at = place.len()
+                lp.types.encode_key(v, mut place)?
+                if o.desc { flip(mut place.slice_mut(at, place.len())) }
+            }
+        }
+        lp.types.encode_key(got[i].view_of()[..s.keys.len()], mut place)?
+        if s.after.is_empty() || std.slice.cmp<u8>(place, s.after) is .Greater { out.push(Entry { place: place.view_of().to_vec(), slot, row: rows[i] }) }
+    }
+}
+priv fn flip(mut b: [u8]) { for x in mut b { x = ~x } }
+
+/// Adds the first `need` rows of `keep` after the cursor by reading all of them.
+priv fn sort_rows(s: Sorting, slot: u32, keep: lp.rowset.RowSet, mut out: Vec<Entry>) needs { Rows } fails { lp.types.Error } {
+    let rows: Vec<u32> = []
+    let r = keep.next(0)
+    while r < keep.rows() {
+        rows.clear()
+        while r < keep.rows() && rows.len() < CHUNK { rows.push(r); r = keep.next(r + 1) }
+        add_places(s, slot, rows, mut out)?
+        if out.len() > s.need * 2 { first(s, mut out) }
+    }
+}
+
+/// Walks every unit's index and merges. A term that many rows share is not gathered: its rows are taken
+/// in key order instead, so a page costs the same however many rows tie.
+priv fn by_index(s: Sorting, o: Order, mut keep: Vec<lp.rowset.RowSet>, mut out: Vec<Entry>) needs { Rows } fails { lp.types.Error } {
+    let nulls = !s.after.is_empty() && s.after[0] == 1
+    // The term to walk from, as stored, and the key to start behind within it.
+    let from: Vec<u8> = if s.after.is_empty() || nulls { [] } else { s.after.view_of()[1..1 + s.term].to_vec() }
+    if o.desc { flip(mut from.slice_mut(0, from.len())) }
+    let behind: Vec<u8> = if from.is_empty() { [] } else { s.after.view_of()[1 + s.term..].to_vec() }
+    let rows: Vec<Vec<u32>> = [[] for _i in 0..keep.len()]
+    while !nulls {
+        let big: Option<Crowd> = .None
+        for slot in 0..Rows.slots() {
+            let i = slot.to_u64()
+            rows[i].clear()
+            let run = Run {
+                slot, from: from.clone(), desc: o.desc, need: s.need, crowded: std.mem.replace(mut big, .None),
+                rows: std.mem.take(mut rows[i]), term: [], start: 0, tied: 0,
+            }
+            Rows.by_term(slot, o.field, from, o.desc, keep[i]) { term, row => run.take(term, row) }?
+            big = std.mem.replace(mut run.crowded, .None)
+            rows[i] = std.mem.take(mut run.rows)
+        }
+        // Rows at or past the crowded term, gathered from units walked before it was found, are dropped here.
+        let before = out.len()
+        for slot in 0..Rows.slots() { add_places(s, slot, rows[slot.to_u64()], mut out)? }
+        let .Some(crowd) = big else { break }
+        let Crowd { term, slot: at, row } = move crowd
+        let lead: Vec<u8> = [0u8]
+        lead.push_bytes(term)
+        if o.desc { flip(mut lead.slice_mut(1, lead.len())) }
+        let kept = before
+        for i in before..out.len() { if std.slice.cmp<u8>(out[i].place, lead) is .Less { out.swap(kept, i); kept += 1 } }
+        out.truncate(kept)
+        if out.len() >= s.need { break }
+        let got = Rows.fetch(at, [row], [o.field])?
+        if got.len() != 1 || got[0].len() != 1 { fail short_read() }
+        let same: lp.types.Filter = .Compare { field: o.field, path: "", op: .Eq, value: std.mem.replace(mut got[0][0], .Null) }
+        for slot in 0..Rows.slots() {
+            let i = slot.to_u64()
+            let tied = Rows.select(slot, same)?
+            tied.and_with(keep[i])
+            keep[i].minus(tied)
+            by_key(s, slot, tied, lead, if from == term { behind.view_of() } else { behind.view_of()[..0] }, mut out)?
+        }
+        if out.len() >= s.need { break }
+        from = move term
+        behind = []
+    }
+    if out.len() < s.need {
+        let lead: [u8; 1] = [1u8]
+        let missing: lp.types.Filter = .IsNull { field: o.field, path: "" }
+        for slot in 0..Rows.slots() {
+            let i = slot.to_u64()
+            if keep[i].count() == 0 { continue }
+            let none = Rows.select(slot, missing)?
+            none.and_with(keep[i])
+            by_key(s, slot, none, lead, if nulls { s.after.view_of()[1..] } else { s.after.view_of()[..0] }, mut out)?
+        }
+    }
+}
+
+/// A term that more than `TIE_ROWS` rows share, and one of the rows.
+priv struct Crowd { priv term: Vec<u8>, priv slot: u32, priv row: u32 }
+/// One unit's walk. It ends after the term that brings `need` rows, and before a crowded one.
+priv struct Run {
+    priv slot: u32, priv from: Vec<u8>, priv desc: bool, priv need: u64,
+    /// The nearest crowded term so far, in this unit or one walked before. Nothing at or past it is needed.
+    priv crowded: Option<Crowd>,
+    priv rows: Vec<u32>, priv term: Vec<u8>, priv start: u64, priv tied: u64,
+}
+priv fn Run.take(mut r: Run, term: [u8], row: u32) -> bool {
+    if !std.slice.eq<u8>(term, r.term) {
+        // Rows tied with the cursor may lie before it, so they don't count towards the page.
+        if r.rows.len() - r.tied >= r.need { return false }
+        if r.crowded is .Some(c) {
+            let side = std.slice.cmp<u8>(term, c.term)
+            if side is .Equal || (side is .Less) == r.desc { return false }
+        }
+        r.term.clear()
+        r.term.push_bytes(term)
+        r.start = r.rows.len()
+    }
+    r.rows.push(row)
+    if std.slice.eq<u8>(term, r.from) { r.tied = r.rows.len() }
+    if r.rows.len() - r.start <= TIE_ROWS { return true }
+    r.rows.truncate(r.start)
+    r.tied = std.num.min(r.tied, r.start)
+    r.crowded = .Some(Crowd { term: term.to_vec(), slot: r.slot, row })
+    false
+}
+
+/// A cursor is `01`, the kind of order, the field, then the place. It comes from outside, so a reader checks
+/// all that it cuts by. Places are only compared, so other wrong bytes start the page somewhere else and do no harm.
+priv const CURSOR: u8 = 1
+priv const HEAD: u64 = 4
+priv fn cursor_head(by: Option<Order>) -> Vec<u8> {
+    match by {
+        .None => [CURSOR, 0, 0, 0],
+        .Some(o) => [CURSOR, if o.desc { 2 } else { 1 }, (o.field.n & 255).to_u8(), (o.field.n >> 8u16).to_u8()],
+    }
+}
+priv fn write_cursor(s: Sorting, place: [u8]) -> Vec<u8> {
+    let out = cursor_head(s.by)
+    out.push_bytes(place)
+    out
+}
+priv fn read_cursor(c: [u8], mut s: Sorting) fails { lp.types.Error } {
+    if c.len <= HEAD || !std.slice.eq<u8>(c[..HEAD], cursor_head(s.by)) { fail foreign() }
+    let place = c[HEAD..]
+    if s.by is .Some(o) {
+        if place[0] > 1 { fail foreign() }
+        if place[0] == 0 {
+            let term = place[1..].to_vec()
+            if o.desc { flip(mut term) }
+            s.term = term_len(s.kind, term)
+            if s.term > term.len() { fail foreign() }
+        }
+    }
+    s.after = place.to_vec()
+}
+priv fn foreign() -> lp.types.Error { bad("`after` is not a cursor of this query") }
+/// How many bytes the term at the start of `b` takes. Past the end if it is cut short.
+priv fn term_len(k: lp.types.Scalar, b: [u8]) -> u64 {
+    match k {
+        .Bool => 1,
+        .I64 | .F64 | .Time => 8,
+        .Str => {
+            let i = 0u64
+            while i + 1 < b.len {
+                if b[i] != 0 { i += 1; continue }
+                i += 2
+                if b[i - 1] == 0 { return i }
+            }
+            b.len + 1
+        },
+    }
+}
