@@ -10,8 +10,8 @@ priv const FOOT_BYTES: u64 = 64
 priv const PIECE_BYTES: u64 = 24
 /// Where a section is when it is not in memory.
 priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
-/// Rows are encoded in groups of this many. A group is cut evenly into as many blocks as keep a block near
-/// `BLOCK_BYTES`, so that reading one row stays one small read. Every field of a row is within one block.
+/// Rows are encoded in groups of this many. A group is cut evenly into blocks of about `BLOCK_BYTES`, so that
+/// reading one row stays one small read. Every field of a row is within one block.
 priv const GROUP_ROWS: u32 = 1024
 priv const BLOCK_BYTES: u64 = 8192
 priv const FLUSH_BYTES: u64 = 262_144

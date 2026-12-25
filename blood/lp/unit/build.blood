@@ -57,14 +57,23 @@ fn Builder.group(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types
     }
     b.done += rows.to_u32()
     // The encoded size is known only afterwards. If one block is too large, the group is encoded again in parts.
+    // Each part repeats page headers and shared values, so parts that add more than a quarter are not worth it.
     let start = b.sink.buf.len()
+    let before = b.blocks.len()
     b.block(values, 0, rows)?
     let size = b.sink.buf.len() - start
     let cut = std.num.min((size + BLOCK_BYTES - 1) / BLOCK_BYTES, rows).to_u32()
     if cut > 1 {
+        let whole = b.sink.buf.view_range(start, start + size).to_vec()
         b.sink.buf.truncate(start)
-        b.blocks.truncate(b.blocks.len() - 1)
+        b.blocks.truncate(before)
         for k in 0..cut { b.block(values, starts_at(k, rows.to_u32(), cut).to_u64(), starts_at(k + 1, rows.to_u32(), cut).to_u64())? }
+        if b.sink.buf.len() - start > size + size / 4 {
+            b.sink.buf.truncate(start)
+            b.sink.buf.push_bytes(whole)
+            b.blocks.truncate(before)
+            b.blocks.push(b.blocks[before - 1] + size)
+        }
     }
     b.groups.push((b.blocks.len() - 1).to_u32())
 }

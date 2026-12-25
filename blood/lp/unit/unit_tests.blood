@@ -402,6 +402,9 @@ test "reading a row of 1 KB leaves its far neighbours on disk" {
         let all: [lp.types.FieldId; 2] = [lp.types.FieldId { n: 1 }, lp.types.FieldId { n: 2 }]
         assert (try u.fetch([0], all)) is .Err(.Corrupt { .. })
         for r in [20u32, 511, 1023] { assert all_same(u.fetch([r], all)?[0], rows[r.to_u64()]) }
+        // Rows that repeat a few large values share them in one block, instead of a copy per block.
+        for row in mut rows { let n = if row[0] is .I64(i) { i % 16 } else { 0 }; row[1] = .Str("${n + 100}".repeat(1000)) }
+        assert lp.unit.build(s, lp.types.UnitId { n: 2 }, rows)?.bytes() < 80_000
     }
 }
 
