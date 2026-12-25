@@ -144,6 +144,8 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - Deleted and filtered rows never reach `TopK`, so a result cannot be short while matches exist.
 - The scan visits a node's rows in all units, plus rows filed under its ancestors, each once per query. `ROOT` rows are always scanned.
 - `estimate`s and actuals both appear in `Explain`.
+- A filter that bounds the key walks key order and stops at the limit. A page whose values pass 64 MiB fails `Invalid` before all of it is read.
+- The winners' fields and the exact distances are read from all units in one `read_many`.
 - `run`, `count` and `calibrate` check the whole request, also on an empty collection. Callers don't repeat it.
 - The engine stores what `calibrate` returns, for all vector fields in one list, and passes the list to `run`.
 - A higher `Row.score` is always better. `next` holds the order value and the key, so a scroll survives merges and restarts.

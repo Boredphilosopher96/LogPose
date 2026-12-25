@@ -8,7 +8,7 @@
 namespace lp.query
 
 /// One way to rank rows. `Words` and `Sparse` are exact. `Near` aims for the asked recall on average,
-/// and compares every match when that is 1 or more than calibration reached.
+/// compares every match when that is 1, and searches as widely as calibration tried when it never got there.
 pub enum Rank {
     Near { field: lp.types.FieldId, vector: Vec<f32>, recall: f32 },
     Words { field: lp.types.FieldId, words: str },
@@ -90,28 +90,22 @@ priv fn answer(v: lp.collection.Version, betas: [Beta], q: Query) -> (Page, Expl
 /// The most a page's values may take, so that one request can't use up the memory.
 priv const MAX_PAGE_BYTES: u64 = 64 << 20
 
-/// Reads the asked fields of the winners, unit by unit, and keeps their order. Reads grow while values
-/// are small, so a page that is too large is refused long before all of it is read.
+/// Reads the asked fields of the winners. Reads grow while values are small, so a page that is too large
+/// is refused long before all of it is read.
 priv fn fetch(v: lp.collection.Version, found: [Found], fields: [lp.types.FieldId]) -> Vec<Row> needs { lp.disk.Disk } fails { lp.types.Error } {
-    let out: Vec<Row> = [Row { score: f.score, values: [] } for f in found]
-    if fields.len == 0 { return out }
+    if fields.len == 0 { return [Row { score: f.score, values: [] } for f in found] }
+    let out: Vec<Row> = Vec.with_capacity(found.len)
     let bytes = 0u64
-    for slot in 0..v.parts.len().to_u32() {
-        let at = [i for i in 0..found.len if found[i].slot == slot]
-        let from = 0u64
-        let size = 64u64
-        while from < at.len() {
-            let some = at.view_of()[from..std.num.min(from + size, at.len())]
-            let got = fetch_in(v, slot, [found[i].row for i in some], fields)?
-            if got.len() != some.len { fail short_read() }
-            for i in 0..some.len {
-                for x in got[i] { bytes += bytes_of(x) }
-                out[some[i]].values = std.mem.take(mut got[i])
-            }
-            if bytes > MAX_PAGE_BYTES { fail bad("the page would pass 64 MiB: ask for fewer rows or fields") }
-            from += some.len
-            if bytes < MAX_PAGE_BYTES / 16 { size *= 4 }
+    let size = 64u64
+    while out.len() < found.len {
+        let some = found[out.len()..std.num.min(out.len() + size, found.len)]
+        let got = fetch_all(v, [(f.slot, f.row) for f in some], fields)?
+        for values in move got {
+            for x in values { bytes += bytes_of(x) }
+            out.push(Row { score: found[out.len()].score, values: move values })
         }
+        if bytes > MAX_PAGE_BYTES { fail bad("the page would pass 64 MiB: ask for fewer rows or fields") }
+        if bytes < MAX_PAGE_BYTES / 16 { size *= 4 }
     }
     out
 }

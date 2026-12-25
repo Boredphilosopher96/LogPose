@@ -46,6 +46,32 @@ priv fn fetch_in(v: lp.collection.Version, slot: u32, rows: [u32], fields: [lp.t
     let r = v.parts[slot.to_u64()].unit.with() { u => try u.fetch(rows, fields) }
     r?
 }
+/// The fields of each of `at`, a slot and a row, in that order. All units are read from the disk together.
+priv fn fetch_all(v: lp.collection.Version, at: [(u32, u32)], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let reads: Vec<lp.disk.Read> = []
+    let plans: Vec<(u32, lp.unit.Fetch)> = []
+    for slot in 0..v.parts.len().to_u32() {
+        let rows = [x.1 for x in at if x.0 == slot]
+        if rows.is_empty() { continue }
+        let plan = v.parts[slot.to_u64()].unit.with() { u => try u.plan_fetch(rows, fields, mut reads) }
+        plans.push((slot, plan?))
+    }
+    let bytes = std.bytes.Bytes.new()
+    if !reads.is_empty() { lp.disk.Disk.read_many(reads, mut bytes)? }
+    let out: Vec<Vec<lp.types.Value>> = [[] for _x in at]
+    for i in 0..plans.len() {
+        let slot = plans[i].0
+        let got = v.parts[slot.to_u64()].unit.with() { u => try u.finish_fetch(mut plans[i].1, reads, bytes.view_of()) }
+        let rows = got?
+        let next = 0u64
+        for row in move rows {
+            while at[next].0 != slot { next += 1 }
+            out[next] = move row
+            next += 1
+        }
+    }
+    out
+}
 /// Rows, dead ones too, in key order from the first key at or after `from`.
 priv fn walk_keys(v: lp.collection.Version, slot: u32, from: [u8], each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {
     let r = v.parts[slot.to_u64()].unit.with() { u => try u.keys_from(from, each) }

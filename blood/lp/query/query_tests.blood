@@ -380,6 +380,6 @@ test "a recall between two measurements lies between their betas" {
     let between = beta_for(known, PLACE, 0.85) ?? 0.0
     assert (between - 0.2).abs() < 1.0e-5
     assert (beta_for(known, PLACE, 0.1) ?? 0.0) == 0.1
-    assert beta_for(known, PLACE, 0.99) is .None
+    assert (beta_for(known, PLACE, 0.99) ?? 0.0) == 0.3 && beta_for(known, PLACE, 1.0) is .None
     assert (beta_for([], PLACE, 0.944) ?? 0.0) == 0.05
 }
