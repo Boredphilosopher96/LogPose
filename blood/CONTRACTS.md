@@ -48,13 +48,16 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 ### types
 
-- Byte order of `encode_key` equals value order, for tuples too. `decode_key` inverts it. `-0.0` equals `0.0`; NaN is refused at validation.
+- Byte order of `encode_key` equals value order, for tuples of the same kinds. `decode_key` inverts it and accepts nothing else. `-0.0` equals `0.0`; NaN is refused at validation.
+- Only the `Scalar` kinds can be a key or an index term. The byte layout is in the comment on `encode_key`, with the rule for turning a string prefix into a range.
 - Proof: property test over random tuples, including empty strings, embedded zero bytes and integer limits.
 
 ### rowset
 
 - Bits past `rows` are zero after every operation, so `count` never needs a mask.
 - `Dead.with` changes only the pages it touches; an older `Dead` still reads the same.
+- `Dead` is linear: each version takes its own handle with `share` and gives it back with `release`.
+- `next` visits set rows in order; `or_bits` and `or_bytes` add rows a word at a time.
 - Proof: compare with a `Set<u32>` under random operations.
 
 ### kern, quant
@@ -73,10 +76,11 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 ### oindex, codec
 
+- `build` takes its terms as one buffer with end offsets, sorted by the caller. A row may be under many terms.
 - `select` equals a scan of the decoded values, for every operator and both layouts.
 - `estimate` always brackets the true count.
 - `walk` visits rows by (term, row), and `desc` is the exact reverse.
-- Null rows have no term. `Ne` and `Not` are complements over live rows and are applied by `Unit.select`, not here.
+- Null rows have no term, and `codec.select` never sets one, whatever the operator. `Ne` and `Not` are complements over live rows and are applied by `Unit.select`, not here.
 
 ### keymap
 
