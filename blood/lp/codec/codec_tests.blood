@@ -55,7 +55,7 @@ priv fn pick_value(mut t: std.Tape, kind: u64, spread: u64) -> lp.types.Value {
         8 => {
             let dims: Vec<u32> = []
             let weights: Vec<f32> = []
-            for i in 0..t.pick(4) { dims.push(t.pick(1000).to_u32()); weights.push(t.int_span(-9, 9).to_f32()) }
+            for i in 0..t.pick(4) { dims.push((i * 1000 + t.pick(1000)).to_u32()); weights.push((1 + t.pick(9)).to_f32()) }
             .Sparse { dims, weights }
         },
         _ => pick_scalar(mut t, kind, spread),
@@ -175,7 +175,9 @@ test "a damaged page fails or answers, but never traps" {
 test "values that a page cannot hold are refused and leave the output alone" {
     let bad: Vec<Vec<lp.types.Value>> = [
         [.F64(0.0 / 0.0)], [.Vector([1.0f32])], [.I64(1), .Time(1)], [.List([.List([])])], [.List([.F64(0.0 / 0.0)])],
-        [.Sparse { dims: [1u32], weights: [] }], [.Sparse { dims: [1u32], weights: [0.0f32 / 0.0f32] }], Vec.filled<lp.types.Value>(1025, .Null),
+        [.Sparse { dims: [1u32], weights: [] }], [.Sparse { dims: [1u32], weights: [0.0f32 / 0.0f32] }],
+        [.Sparse { dims: [1u32], weights: [1.0f32 / 0.0f32] }], [.Sparse { dims: [1u32], weights: [0.0f32] }],
+        [.Sparse { dims: [3u32, 3u32], weights: [1.0f32, 2.0f32] }], [.Sparse { dims: [3u32, 2u32], weights: [1.0f32, 2.0f32] }], Vec.filled<lp.types.Value>(1025, .Null),
     ]
     for values in bad {
         let out = std.bytes.Bytes.new()

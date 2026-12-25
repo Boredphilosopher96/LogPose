@@ -76,7 +76,9 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - A row's score does not depend on which unit holds it: the query sums `totals` and `holders` over all units first.
 - `words` is one function for writes and queries, and its output is part of the file format.
 - The term of a sparse dimension is its number as 4 big-endian bytes, in units and in queries.
-- Proof: compare with a scorer that visits every row, on random text and random sparse vectors.
+- Stored weights are finite and above zero, and query weights are not negative. `lp.codec` refuses other sparse vectors, on the way in and on the way out.
+- `merge` copies postings, so the text is never split again. It writes the same bytes as `build` on the rows that are left.
+- Proof: compare with a scorer that visits every row, on random words and random sparse vectors.
 
 ### keymap
 

@@ -26,7 +26,7 @@ priv service Rows {
 
     /// Adds the unit's totals and each term's holders.
     fn corpus(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], mut sum: lp.tindex.Totals, mut holders: Vec<u64>) fails { lp.types.Error };
-    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u64 fails { lp.types.Error };
+    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch) -> u64 fails { lp.types.Error };
 
     /// Rows, dead ones too, in key order from the first key at or after `from`.
     fn by_key(slot: u32, from: [u8], each: ([u8], u32) -> bool) fails { lp.types.Error };
@@ -84,9 +84,9 @@ priv layer LiveRows(v: view lp.collection.Version): Rows needs { lp.disk.Disk } 
         let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try add_corpus(u, field, terms, mut got, mut sum, mut holders) }
         r?
     }
-    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u64 fails { lp.types.Error } {
+    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch) -> u64 fails { lp.types.Error } {
         let got = std.bytes.Bytes.new()
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try score_unit(u, field, terms, how, keep, slot, mut got, mut top) }
+        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try score_unit(u, field, terms, how, keep, slot, mut got, mut top, mut s) }
         r?
     }
     fn by_key(slot: u32, from: [u8], each: ([u8], u32) -> bool) fails { lp.types.Error } {
@@ -104,17 +104,17 @@ priv fn add_corpus(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.T
 {
     let index = u.scored(field, mut got)?
     if index.len == 0 { return }
-    let t = lp.tindex.totals(index)
+    let t = lp.tindex.totals(index)?
     sum.rows += t.rows
     sum.words += t.words
-    for i in 0..terms.len { holders[i] += lp.tindex.holders(index, terms[i].term).to_u64() }
+    for i in 0..terms.len { holders[i] += lp.tindex.holders(index, terms[i].term)?.to_u64() }
 }
-priv fn score_unit(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, slot: u32, mut got: std.bytes.Bytes, mut top: lp.quant.TopK)
+priv fn score_unit(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, slot: u32, mut got: std.bytes.Bytes, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch)
     -> u64 needs { lp.disk.Disk } fails { lp.types.Error }
 {
     let index = u.scored(field, mut got)?
     if index.len == 0 { return 0 }
-    lp.tindex.search(index, terms, how, keep, slot, mut top)?
+    lp.tindex.search(index, terms, how, keep, slot, mut top, mut s)?
 }
 
 /// Counts what a query reads, for `explain`.
