@@ -7,15 +7,15 @@ namespace lp.query
 
 /// Candidates kept for exact distances.
 priv fn pool_of(limit: u32) -> u32 { limit * 2 + 16 }
-/// Reading one row's fields costs about as much as testing this many rows in a block scan. A condition
-/// without an index is checked on visited rows until that has cost as much as scanning every unit, and
-/// then on all rows at once. So it costs at most twice the better of the two.
-priv const FETCH_COST: u64 = 16
-/// Rows are fetched, and exact distances taken, this many at a time.
+/// Clusters looked at together in the first round. A condition without an index is checked for a whole
+/// round with one pass over its rows' blocks. Rounds double, so there are few passes, and never more is
+/// read than twice what the visited clusters need.
+priv const ROUND: u64 = 32
+/// Rows are read this many at a time.
 priv const CHUNK: u64 = 4096
 
 /// The rows of each unit that may match, and the conditions still to be checked on them.
-priv struct Matches { priv keep: Vec<lp.rowset.RowSet>, priv rest: Vec<lp.types.Filter>, priv fields: Vec<lp.types.FieldId>, priv budget: u64 }
+priv struct Matches { priv keep: Vec<lp.rowset.RowSet>, priv rest: Option<lp.types.Filter> }
 
 priv fn total(keep: [lp.rowset.RowSet]) -> u64 {
     let n = 0u64
@@ -24,142 +24,122 @@ priv fn total(keep: [lp.rowset.RowSet]) -> u64 {
 }
 
 /// The rows a rank can use. A null vector has no distance, so its row is not a match.
-priv fn matches_near(s: lp.types.Schema, f: lp.types.Filter, field: lp.types.FieldId) -> Matches needs { Rows } fails { lp.types.Error } {
-    let p = split(s, f)
+priv fn matches_near(v: lp.collection.Version, f: lp.types.Filter, field: lp.types.FieldId) -> Matches needs { lp.disk.Disk } fails { lp.types.Error } {
+    let p = split(v.schema, f)
     let has: lp.types.Filter = .Not { of: Box.new(lp.types.Filter.IsNull { field, path: "" }) }
     let sure: lp.types.Filter = .And { of: [move p.sure, move has] }
-    let m = Matches { keep: [], rest: move p.rest, fields: move p.fields, budget: 0 }
-    let rows = 0u64
-    for slot in 0..Rows.slots() {
-        m.keep.push(Rows.select(slot, sure)?)
-        rows += Rows.rows(slot).to_u64()
-    }
-    m.budget = rows / FETCH_COST
+    let m = Matches { keep: [], rest: if p.rest.is_empty() { .None } else { .Some(lp.types.Filter.And { of: move p.rest }) } }
+    for slot in 0..v.parts.len().to_u32() { m.keep.push(select_in(v, slot, sure)?) }
     m
 }
 
-/// Checks the remaining conditions on every row, through the units.
-priv fn settle(mut m: Matches) needs { Rows } fails { lp.types.Error } {
-    if m.rest.is_empty() { return }
-    let f: lp.types.Filter = .And { of: std.mem.take(mut m.rest) }
-    for slot in 0..Rows.slots() { let i = slot.to_u64(); if m.keep[i].count() > 0 { m.keep[i].and_with(Rows.select(slot, f)?) } }
-}
-
-/// Sets in `pass` those rows of `rows` that meet the remaining conditions.
-priv fn check_rows(s: lp.types.Schema, m: Matches, slot: u32, rows: [u32], mut pass: lp.rowset.RowSet) needs { Rows } fails { lp.types.Error } {
-    let whole: Vec<lp.types.Value> = [.Null for _f in s.fields]
-    let at = [place_of(s, f) for f in m.fields]
-    let from = 0u64
-    while from < rows.len {
-        let some = rows[from..std.num.min(from + CHUNK, rows.len)]
-        from += some.len
-        let got = Rows.fetch(slot, some, m.fields)?
-        if got.len() != some.len { fail short_read() }
-        for i in 0..some.len {
-            for j in 0..at.len() { whole[at[j]] = std.mem.replace(mut got[i][j], .Null) }
-            let ok = true
-            for f in m.rest { if ok && !Rows.matches(s, whole, f)? { ok = false } }
-            if ok { pass.set(some[i]) }
-        }
+/// Checks the remaining conditions on every row.
+priv fn settle(v: lp.collection.Version, mut m: Matches) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let .Some(f) = std.mem.replace(mut m.rest, .None) else { return }
+    for slot in 0..v.parts.len().to_u32() {
+        let i = slot.to_u64()
+        if m.keep[i].count() > 0 { m.keep[i] = among_in(v, slot, f, m.keep[i])? }
     }
-}
-priv fn place_of(s: lp.types.Schema, id: lp.types.FieldId) -> u64 {
-    let n = 0u64
-    for f in s.fields { if f.id == id { break }; n += 1 }
-    n
 }
 
 /// Without a `beta` every match is compared.
-priv fn near(s: lp.types.Schema, f: lp.types.Filter, field: lp.types.FieldId, vector: [f32], beta: Option<f32>, limit: u32, mut t: Explain)
-    -> Vec<Found> needs { Rows } fails { lp.types.Error }
+priv fn near(v: lp.collection.Version, f: lp.types.Filter, field: lp.types.FieldId, vector: [f32], beta: Option<f32>, limit: u32, mut t: Explain)
+    -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error }
 {
-    let m = matches_near(s, f, field)?
+    let m = matches_near(v, f, field)?
     let pool = pool_of(limit)
     // The final step compares a pool of rows exactly anyway. When no more than that match, go straight to it.
     if beta is .Some(b) && total(m.keep) > pool.to_u64() {
         t.access = .Probe
         let top = lp.quant.TopK.new(pool)
-        visit(s, mut m, field, vector, b, limit, mut top, mut t)?
-        return rerank(top.hits(), field, vector, limit, mut t)?
+        visit(v, move m, field, vector, b, limit, mut top, mut t)?
+        return rerank(v, top.hits(), field, vector, limit, mut t)?
     }
-    settle(mut m)?
+    settle(v, mut m)?
     t.matches += total(m.keep)
     t.access = .ScoreMatches
-    score_matches(m.keep, field, vector, limit, mut t)?
+    score_matches(v, m.keep, field, vector, limit, mut t)?
 }
 
 /// Scans clusters into `top`, nearest first, until the next one can't improve the `limit` best.
-priv fn visit(s: lp.types.Schema, mut m: Matches, field: lp.types.FieldId, vector: [f32], beta: f32, limit: u32, mut top: lp.quant.TopK, mut t: Explain)
-    needs { Rows } fails { lp.types.Error }
+priv fn visit(v: lp.collection.Version, move m: Matches, field: lp.types.FieldId, vector: [f32], beta: f32, limit: u32, mut top: lp.quant.TopK, mut t: Explain)
+    needs { lp.disk.Disk } fails { lp.types.Error }
 {
     // Rows are stored in cluster order of the first vector field only. For another field a node's range
     // is not a range of rows, so its matches can't be counted or checked ahead of the scan.
-    let ordered = router_of(s, field) == 0
-    if !ordered { settle(mut m)? }
-    let lazy = !m.rest.is_empty()
+    let ordered = router_of(v.schema, field) == 0
+    if !ordered { settle(v, mut m)? }
     let left = total(m.keep)
-    let scan = Scan { ordered, pass: [], rows: [], checked: 0, seen: 0, found: 0 }
-    if lazy { for slot in 0..Rows.slots() { scan.pass.push(lp.rowset.RowSet.empty(Rows.rows(slot))) } }
+    let seen = 0u64
+    let found = 0u64
+    let pass: Vec<lp.rowset.RowSet> = if m.rest is .None { std.mem.take(mut m.keep) } else { [lp.rowset.RowSet.empty(k.rows()) for k in m.keep] }
 
-    let p = Rows.probe(s, field, vector, beta)?
+    let p = probe(v, field, vector, beta)?
     let done = Marks { bits: [] }
+    let _ = done.add(lp.types.ROOT)
+    let round: Vec<lp.router.Step> = [lp.router.Step { id: lp.types.ROOT, key: std.f32.NEG_INFINITY }]
+    let size = ROUND
     let up: Vec<lp.types.NodeId> = []
     let dists: Vec<f32> = []
     let kth = std.f32.INFINITY
     let stale = 0u64
-    let _ = done.add(lp.types.ROOT)
-    scan_node(s, mut m, mut scan, mut p, lp.types.ROOT, mut top, mut t)?
-    while Rows.step(mut p) is .Some(step) {
-        if ordered && scan.seen == left { break }
-        // `kth` only falls, so an old value is safe. Refresh it once enough codes were read to pay for it.
-        if t.codes >= stale { kth = kth_of(top.hits(), limit, mut dists); stale = t.codes + top.hits().len }
-        if step.key > kth { break }
-        up.clear()
-        Rows.above(p, step.id, mut up)
-        for n in up { if done.add(n) { scan_node(s, mut m, mut scan, mut p, n, mut top, mut t)? } }
-        if done.add(step.id) { scan_node(s, mut m, mut scan, mut p, step.id, mut top, mut t)? }
-        if lazy && m.rest.is_empty() { lazy = false; left = total(m.keep); scan.seen = scan.found }
+    while !(ordered && seen == left) {
+        while round.len() < size {
+            let .Some(step) = p.walk.next() else { break }
+            up.clear()
+            above(v, p, step.id, mut up)
+            up.push(step.id)
+            for id in up { if done.add(id) { round.push(lp.router.Step { id, key: step.key }) } }
+        }
+        if round.is_empty() { break }
+        if m.rest is .Some(f) { seen += check_round(v, m.keep, f, field, round, mut pass)? }
+        for step in round {
+            // `kth` only falls, so an old value is safe. Refresh it once enough codes were read to pay for it.
+            if t.codes >= stale { kth = kth_of(top.hits(), limit, mut dists); stale = t.codes + top.hits().len }
+            if step.key > kth { t.matches += if m.rest is .None { left } else { found }; return }
+            found += scan_node(v, pass, ordered, mut p, step.id, mut top, mut t)?
+        }
+        if m.rest is .None { seen = found }
+        round.clear()
+        size *= 2
     }
-    t.matches += if lazy { scan.found } else { left }
+    t.matches += if m.rest is .None { left } else { found }
 }
 
-/// `seen` counts rows of `keep` in visited nodes, `found` those that met every condition, `checked` those read to find out.
-priv struct Scan { priv ordered: bool, priv pass: Vec<lp.rowset.RowSet>, priv rows: Vec<u32>, priv checked: u64, priv seen: u64, priv found: u64 }
+/// Adds to `pass` the rows of these nodes that meet `f`, and says how many were checked.
+priv fn check_round(v: lp.collection.Version, keep: [lp.rowset.RowSet], f: lp.types.Filter, field: lp.types.FieldId, round: [lp.router.Step], mut pass: Vec<lp.rowset.RowSet>) -> u64
+    needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let checked = 0u64
+    for slot in 0..v.parts.len().to_u32() {
+        let i = slot.to_u64()
+        let some = lp.rowset.RowSet.empty(keep[i].rows())
+        for step in round { let (from, to) = node_rows(v, slot, field, step.id); some.set_range(from, to) }
+        some.and_with(keep[i])
+        let n = some.count().to_u64()
+        if n > 0 { pass[i].or_with(among_in(v, slot, f, some)?) }
+        checked += n
+    }
+    checked
+}
 
-priv fn scan_node(s: lp.types.Schema, mut m: Matches, mut c: Scan, mut p: Probe, node: lp.types.NodeId, mut top: lp.quant.TopK, mut t: Explain)
-    needs { Rows } fails { lp.types.Error }
+/// Scans one node in every unit, and says how many matches it holds.
+priv fn scan_node(v: lp.collection.Version, pass: [lp.rowset.RowSet], ordered: bool, mut p: Probe, node: lp.types.NodeId, mut top: lp.quant.TopK, mut t: Explain) -> u64
+    needs { lp.disk.Disk } fails { lp.types.Error }
 {
     t.clusters += 1
-    let aimed = false
-    for slot in 0..Rows.slots() {
+    let found = 0u64
+    for slot in 0..v.parts.len().to_u32() {
         let i = slot.to_u64()
-        let (from, to) = Rows.node_rows(slot, p.field, node)
-        if from == to { continue }
-        let n = if c.ordered { m.keep[i].count_range(from, to).to_u64() } else { (to - from).to_u64() }
+        let (from, to) = node_rows(v, slot, p.field, node)
+        let n = if ordered { pass[i].count_range(from, to).to_u64() } else { (to - from).to_u64() }
         if n == 0 { continue }
-        c.seen += n
-        let lazy = !m.rest.is_empty()
-        if lazy {
-            c.checked += n
-            if c.checked > m.budget {
-                settle(mut m)?
-                lazy = false
-                n = m.keep[i].count_range(from, to).to_u64()
-            } else {
-                c.rows.clear()
-                let r = m.keep[i].next(from)
-                while r < to { c.rows.push(r); r = m.keep[i].next(r + 1) }
-                check_rows(s, m, slot, c.rows, mut c.pass[i])?
-                n = c.pass[i].count_range(from, to).to_u64()
-            }
-        }
-        c.found += n
-        if n == 0 { continue }
-        if !aimed { Rows.aim(mut p, node); aimed = true }
-        t.codes += n
-        // Two calls, because `if lazy { a } else { b }` as an argument would copy the whole set.
-        t.refined += if lazy { Rows.scan(slot, node, p, c.pass[i], mut top)?.to_u64() } else { Rows.scan(slot, node, p, m.keep[i], mut top)?.to_u64() }
+        if found == 0 { aim(v, mut p, node) }
+        found += n
+        t.refined += scan_in(v, slot, node, p, pass[i], mut top)?.to_u64()
     }
+    t.codes += found
+    found
 }
 
 /// The `limit`-th smallest distance, or infinity while there are fewer.
@@ -187,17 +167,17 @@ priv fn Marks.add(mut m: Marks, n: lp.types.NodeId) -> bool {
 }
 
 /// Replaces estimated distances with exact ones and keeps the `limit` best.
-priv fn rerank(hits: [lp.quant.Hit], field: lp.types.FieldId, vector: [f32], limit: u32, mut t: Explain) -> Vec<Found> needs { Rows } fails { lp.types.Error } {
+priv fn rerank(v: lp.collection.Version, hits: [lp.quant.Hit], field: lp.types.FieldId, vector: [f32], limit: u32, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
     let out: Vec<Found> = Vec.with_capacity(hits.len)
     let rows: Vec<u32> = []
     let dists: Vec<f32> = []
-    for slot in 0..Rows.slots() {
+    for slot in 0..v.parts.len().to_u32() {
         rows.clear()
         dists.clear()
         for h in hits { if h.unit == slot { if h.exact { out.push(Found { slot, row: h.row, score: h.dist }) } else { rows.push(h.row) } } }
         if rows.is_empty() { continue }
         rows.sort_unstable()
-        Rows.exact(slot, field, vector, rows, mut dists)?
+        exact_in(v, slot, field, vector, rows, mut dists)?
         t.exact += rows.len()
         for i in 0..rows.len() { out.push(Found { slot, row: rows[i], score: dists[i] }) }
     }
@@ -211,18 +191,18 @@ priv fn nearest(mut out: Vec<Found>, limit: u32) {
 }
 
 /// Exact distances of every match.
-priv fn score_matches(keep: [lp.rowset.RowSet], field: lp.types.FieldId, vector: [f32], limit: u32, mut t: Explain) -> Vec<Found> needs { Rows } fails { lp.types.Error } {
+priv fn score_matches(v: lp.collection.Version, keep: [lp.rowset.RowSet], field: lp.types.FieldId, vector: [f32], limit: u32, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
     let top = lp.quant.TopK.new(limit)
     let rows: Vec<u32> = []
     let dists: Vec<f32> = []
-    for slot in 0..Rows.slots() {
+    for slot in 0..v.parts.len().to_u32() {
         let set = keep[slot.to_u64()]
         let r = set.next(0)
         while r < set.rows() {
             rows.clear()
             dists.clear()
             while r < set.rows() && rows.len() < CHUNK { rows.push(r); r = set.next(r + 1) }
-            Rows.exact(slot, field, vector, rows, mut dists)?
+            exact_in(v, slot, field, vector, rows, mut dists)?
             t.exact += rows.len()
             for i in 0..rows.len() { let _ = top.offer(lp.quant.Hit { dist: dists[i], unit: slot, row: rows[i], exact: true }) }
         }
@@ -249,13 +229,16 @@ priv fn beta_for(betas: [Beta], field: lp.types.FieldId, recall: f32) -> Option<
     .None
 }
 
-/// The betas `measure` tries.
+/// The betas `calibrate` tries.
 priv const TRIED: [f32; 9] = [0.0, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5]
 priv const SAMPLE_LIMIT: u32 = 10
 
-priv fn measure(s: lp.types.Schema, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { Rows } fails { lp.types.Error } {
-    if !(field_of(s, field)?.kind is .Vector { .. }) { fail bad("only a vector field can be calibrated") }
-    let m = matches_near(s, .True, field)?
+/// Measures the `beta` that reaches each recall, by running sampled rows as queries. Each sample
+/// also reads every vector for the exact answer, so this is background work.
+/// The engine reruns it after the collection grows fourfold.
+pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
+    if !(field_of(v.schema, field)?.kind is .Vector { .. }) { fail bad("only a vector field can be calibrated") }
+    let m = matches_near(v, .True, field)?
     let n = total(m.keep)
     if n <= pool_of(SAMPLE_LIMIT + 1).to_u64() || samples == 0 { return [] }
     let t = Explain { access: .Probe, matches_low: 0, matches_high: 0, matches: 0, clusters: 0, codes: 0, refined: 0, exact: 0, bytes_read: 0, reads: 0, micros: 0 }
@@ -265,15 +248,15 @@ priv fn measure(s: lp.types.Schema, field: lp.types.FieldId, samples: u32, seed:
     let limit = SAMPLE_LIMIT + 1
     for _i in 0..samples {
         let (slot, row) = nth(m.keep, rng.below(n))
-        let got = Rows.fetch(slot, [row], [field])?
+        let got = fetch_in(v, slot, [row], [field])?
         if got.len() != 1 || got[0].len() != 1 { fail short_read() }
         let .Vector(q) = got[0][0] else { fail short_read() }
-        let want = [w for w in score_matches(m.keep, field, q, limit, mut t)? if !(w.slot == slot && w.row == row)]
+        let want = [w for w in score_matches(v, m.keep, field, q, limit, mut t)? if !(w.slot == slot && w.row == row)]
         want.truncate(SAMPLE_LIMIT.to_u64())
         for b in 0..TRIED.len() {
             let top = lp.quant.TopK.new(pool_of(limit))
-            visit(s, mut m, field, q, TRIED[b], limit, mut top, mut t)?
-            let have = rerank(top.hits(), field, q, limit, mut t)?
+            visit(v, m.clone(), field, q, TRIED[b], limit, mut top, mut t)?
+            let have = rerank(v, top.hits(), field, q, limit, mut t)?
             for h in have { if want.view_of().any({ w => w.slot == h.slot && w.row == h.row }) { hit[b] += 1 } }
         }
     }
