@@ -90,7 +90,7 @@ test "scrolling gives every match once, in order, whatever the page size and acc
                     let t = told(page)?
                     read += t.bytes_read
                     let _ = seen.insert(if t.access is .SortMatches { 0 } else if t.access is .IndexOrder { 1 } else { 2 })
-                    assert t.matches == want.len() && t.matches_low <= t.matches && t.matches <= t.matches_high
+                    assert t.matches <= want.len() && t.matches_low <= want.len() && want.len() <= t.matches_high
                     for id in ids(page) { got.push(id) }
                     assert got.len() <= want.len()
                     if page.next is .None { break }
@@ -101,6 +101,55 @@ test "scrolling gives every match once, in order, whatever the page size and acc
             }
         }
         assert seen.len() == 3 && read > 0
+    }
+}
+
+test "a range of keys gives what the whole filter gives, and reads little" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let g = std.rand.seeded(seed + 800)
+        let (m, v) = random_version(mut g, 700)?
+        defer drop_version(move v)
+        let ops: [lp.types.Cmp; 5] = [.Eq, .Lt, .Le, .Gt, .Ge]
+        let names: [str; 5] = ["", "a", "a\0", "a\0b", "b"]
+        for round in 0..60u64 {
+            let of: Vec<lp.types.Filter> = []
+            if g.below(4) > 0 { of.push(.Compare { field: TENANT, path: "", op: ops[if round % 2 == 0 { 0 } else { g.below(5) }], value: .Str(names[g.below(5)].clone()) }) }
+            if g.below(4) == 0 { of.push(.Prefix { field: TENANT, path: "", prefix: names[g.below(5)].clone() }) }
+            for _i in 0..g.below(3) { of.push(.Compare { field: ID, path: "", op: ops[1 + g.below(4)], value: .I64(g.below(2000).to_i64()) }) }
+            if g.below(3) == 0 { of.push(random_filter(mut g, 1)) }
+            let q = ask(.And { of: move of }, 1 + g.below(80).to_u32())
+            let want = sorted(m, q.filter, .None)?
+            let got: Vec<i64> = []
+            loop {
+                let page = run(v, [], q)?
+                for id in ids(page) { got.push(id) }
+                assert got.len() <= want.len()
+                if page.next is .None { break }
+                q.after = move page.next
+            }
+            assert got == want
+        }
+        let page = run(v, [], ask(.Compare { field: TENANT, path: "", op: .Eq, value: .Str("a") }, 5))?
+        assert told(page)?.access is .KeyOrder && told(page)?.matches <= 4 * 6
+    }
+}
+
+test "a page that would pass 64 MiB is refused" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let s = lp.types.Schema { key: [ID], fields: [lp.types.Field { id: ID, name: "id", kind: .I64, nullable: false }, lp.types.Field { id: NOTE, name: "s", kind: .Str, indexing: .None }] }
+        let rows: Vec<Vec<lp.types.Value>> = []
+        for i in 0..200i64 { rows.push([.I64(i), .Str("x".repeat(1 << 19))]) }
+        let v = version_of(lp.router.Router.new(DIM, .L2), Vec.new_linear())
+        defer drop_version(move v)
+        v.schema = s.clone()
+        let dead = Vec.filled<bool>(200, false)
+        v.parts.push_linear(part_of(s, 1, rows, dead, .None, .None)?)
+        let q = ask(.True, 200)
+        assert run(v, [], q)?.rows.len() == 200
+        q.fields = [NOTE]
+        assert (try run(v, [], q)) is .Err(.Invalid { .. })
+        q.limit = 100
+        assert run(v, [], q)?.rows.len() == 100
     }
 }
 

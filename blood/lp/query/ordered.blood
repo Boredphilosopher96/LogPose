@@ -27,19 +27,27 @@ priv fn in_order(v: lp.collection.Version, q: Query, mut t: Explain) -> (Vec<Fou
         indexed = !(f.indexing is .None)
     }
     if q.after is .Some(c) { read_cursor(c, mut sort)? }
+    let range = if q.order is .None { key_range(v.schema, q.filter)? } else { KeyRange { from: [], to: [], rest: .Some(q.filter.clone()) } }
 
     // Each unit is walked or sorted, whichever is cheaper there. The walked ones are left in `keep`.
     let keep: Vec<lp.rowset.RowSet> = []
     let sorted: Vec<Entry> = []
     let walks = false
+    let out: Vec<Entry> = []
     for slot in 0..v.parts.len().to_u32() {
+        // Within a range of keys, or with nothing else to check, the rows that match need not be known ahead.
+        if range.rest is .None || (range.is_bounded() && !few_at_most(v, sort, slot, q.filter)) {
+            t.matches += by_range(v, sort, slot, range, mut out)?
+            keep.push(lp.rowset.RowSet.empty(v.parts[slot.to_u64()].dead.rows()))
+            walks = true
+            continue
+        }
         let k = select_in(v, slot, q.filter)?
         t.matches += k.count().to_u64()
         if !indexed || few(sort, k, if q.order is .None { KEY_WALK } else { INDEX_WALK }) { sort_rows(v, sort, slot, k, mut sorted)?; k.clear() } else { walks = true }
         keep.push(move k)
     }
 
-    let out: Vec<Entry> = []
     if !walks { t.access = .SortMatches } else if q.order is .Some(o) {
         t.access = .IndexOrder
         by_index(v, sort, o, mut keep, mut out)?
@@ -64,11 +72,113 @@ priv fn first(s: Sorting, mut out: Vec<Entry>) {
     if out.len() > s.need { out.truncate(s.need) }
 }
 
-/// Whether sorting these rows beats walking the unit until a page is found, if matches are spread evenly.
-priv fn few(s: Sorting, keep: lp.rowset.RowSet, cost: u64) -> bool {
-    let n = keep.count().to_u64()
-    let rows = keep.rows().to_u64()
-    n == 0 || n * cost < std.num.min(rows, s.need * rows / n)
+/// Whether sorting `n` matches beats walking the unit until a page is found, if they are spread evenly.
+priv fn is_few(s: Sorting, n: u64, rows: u64, cost: u64) -> bool { n == 0 || n * cost < std.num.min(rows, s.need * rows / n) }
+priv fn few(s: Sorting, keep: lp.rowset.RowSet, cost: u64) -> bool { is_few(s, keep.count().to_u64(), keep.rows().to_u64(), cost) }
+priv fn few_at_most(v: lp.collection.Version, s: Sorting, slot: u32, f: lp.types.Filter) -> bool {
+    is_few(s, estimate_in(v, slot, f).1.to_u64(), v.parts[slot.to_u64()].dead.rows().to_u64(), KEY_WALK)
+}
+
+/// The keys `from..to` that hold every match, and what a row in there must still meet. An empty `to` is no end.
+priv struct KeyRange { priv from: Vec<u8>, priv to: Vec<u8>, priv rest: Option<lp.types.Filter> }
+priv fn KeyRange.is_bounded(r: KeyRange) -> bool { !r.from.is_empty() || !r.to.is_empty() }
+
+/// Takes from a filter what bounds the key: equal values for its first fields, then limits on the next one.
+priv fn key_range(s: lp.types.Schema, f: lp.types.Filter) -> KeyRange fails { lp.types.Error } {
+    let left: Vec<lp.types.Filter> = []
+    flatten(f, mut left)
+    let fixed = std.bytes.Bytes.new()
+    for id in s.key {
+        let .Some(kind) = scalar_of(field_of(s, id)?.kind) else { break }
+        let i = 0u64
+        while i < left.len() && !(left[i] is .Compare { field, op: .Eq, value, .. } && field == id && is_of(value, kind)) { i += 1 }
+        if i < left.len() {
+            if left[i] is .Compare { value, .. } { lp.types.encode_key([value.clone()], mut fixed)? }
+            left[i] = .True
+            continue
+        }
+        let r = KeyRange { from: fixed.view_of().to_vec(), to: end_of(fixed), rest: .None }
+        let other: Vec<lp.types.Filter> = []
+        for x in move left { if !(x is .True) && !narrow(mut r, x, id, kind, fixed)? { other.push(move x) } }
+        r.rest = all_of(move other)
+        return r
+    }
+    KeyRange { from: fixed.view_of().to_vec(), to: end_of(fixed), rest: all_of([x.clone() for x in left if !(x is .True)]) }
+}
+priv fn flatten(f: lp.types.Filter, mut out: Vec<lp.types.Filter>) {
+    match f { .True => {}, .And { of } => for x in of { flatten(x, mut out) }, _ => out.push(f.clone()) }
+}
+priv fn all_of(move of: Vec<lp.types.Filter>) -> Option<lp.types.Filter> { if of.is_empty() { .None } else { .Some(.And { of: move of }) } }
+priv fn is_of(v: lp.types.Value, kind: lp.types.Scalar) -> bool {
+    match kind { .Bool => v is .Bool(_), .I64 => v is .I64(_), .F64 => v is .F64(_), .Time => v is .Time(_), .Str => v is .Str(_) }
+}
+/// The first key after all that start with `prefix`, or empty.
+priv fn end_of(prefix: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let _ = lp.types.prefix_end(prefix, mut out)
+    out.into_vec()
+}
+/// Tightens the range by one condition on the field after `fixed`. False when it can't, and the condition stays.
+priv fn narrow(mut r: KeyRange, f: lp.types.Filter, id: lp.types.FieldId, kind: lp.types.Scalar, fixed: [u8]) -> bool fails { lp.types.Error } {
+    let edge = std.bytes.Bytes.new()
+    edge.push_bytes(fixed)
+    match f {
+        .Compare { field, op, value, .. } if field == id && is_of(value, kind) => {
+            lp.types.encode_key([value.clone()], mut edge)?
+            let end = end_of(edge)
+            match op {
+                .Ge => r.raise(edge),
+                .Lt => r.lower(edge),
+                .Gt => { if end.is_empty() { return false }; r.raise(end) },
+                .Le => r.lower(end),
+                .Eq | .Ne => return false,
+            }
+            true
+        },
+        .Prefix { field, prefix, .. } if field == id && kind is .Str => {
+            lp.types.encode_key([.Str(prefix.clone())], mut edge)?
+            // A string's key ends in two bytes that close it.
+            let open: [u8] = edge.view_of()[..edge.len() - 2]
+            r.raise(open)
+            r.lower(end_of(open))
+            true
+        },
+        _ => false,
+    }
+}
+priv fn KeyRange.raise(mut r: KeyRange, at: [u8]) { if std.slice.cmp<u8>(at, r.from) is .Greater { r.from = at.to_vec() } }
+priv fn KeyRange.lower(mut r: KeyRange, at: [u8]) { if at.len > 0 && (r.to.is_empty() || std.slice.cmp<u8>(at, r.to) is .Less) { r.to = at.to_vec() } }
+
+/// Adds the first `need` matches of a range in key order, and says how many it found. What the range leaves
+/// open is checked on batches that double, so little is read past the page.
+priv fn by_range(v: lp.collection.Version, s: Sorting, slot: u32, r: KeyRange, mut out: Vec<Entry>) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
+    let dead = v.parts[slot.to_u64()].dead.share()
+    defer dead.release()
+    // Keys start after this one, when it is not before the range.
+    let behind = s.after.clone()
+    let size = if r.rest is .None { s.need } else { std.num.max(64, 2 * s.need) }
+    let found = 0u64
+    let batch: Vec<Entry> = []
+    loop {
+        batch.clear()
+        let from: [u8] = if std.slice.cmp<u8>(behind, r.from) is .Less { r.from } else { behind }
+        walk_keys(v, slot, from) { key, row => {
+            if !r.to.is_empty() && !(std.slice.cmp<u8>(key, r.to) is .Less) { return false }
+            if !dead.has(row) && !std.slice.eq<u8>(key, behind) { batch.push(Entry { place: key.to_vec(), slot, row }) }
+            batch.len() < size
+        } }?
+        let more = batch.len() == size
+        if more { behind = batch[batch.len() - 1].place.clone() }
+        if r.rest is .Some(f) && !batch.is_empty() {
+            let some = lp.rowset.RowSet.empty(dead.rows())
+            for e in batch { some.set(e.row) }
+            let ok = among_in(v, slot, f, some)?
+            batch.retain { e => ok.has(e.row) }
+        }
+        for e in batch { if found < s.need { out.push(Entry { place: e.place.clone(), slot, row: e.row }); found += 1 } }
+        if !more || found == s.need { return found }
+        size *= 2
+    }
 }
 
 /// Adds the first `need` rows of `keep` in key order whose key is after `from`. All have the same term,

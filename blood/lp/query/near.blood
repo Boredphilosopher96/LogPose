@@ -52,7 +52,7 @@ priv fn near(v: lp.collection.Version, f: lp.types.Filter, field: lp.types.Field
         t.access = .Probe
         let top = lp.quant.TopK.new(pool)
         visit(v, move m, field, vector, b, limit, mut top, mut t)?
-        return rerank(v, top.hits(), field, vector, limit, mut t)?
+        return rerank(v, top, field, vector, limit, mut t)?
     }
     settle(v, mut m)?
     t.matches += total(m.keep)
@@ -170,22 +170,40 @@ priv fn Marks.add(mut m: Marks, n: lp.types.NodeId) -> bool {
     true
 }
 
-/// Replaces estimated distances with exact ones and keeps the `limit` best.
-priv fn rerank(v: lp.collection.Version, hits: [lp.quant.Hit], field: lp.types.FieldId, vector: [f32], limit: u32, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
-    let out: Vec<Found> = Vec.with_capacity(hits.len)
-    let rows: Vec<u32> = []
-    let dists: Vec<f32> = []
-    for slot in 0..v.parts.len().to_u32() {
-        rows.clear()
-        dists.clear()
-        for h in hits { if h.unit == slot { if h.exact { out.push(Found { slot, row: h.row, score: h.dist }) } else { rows.push(h.row) } } }
-        if rows.is_empty() { continue }
-        rows.sort_unstable()
-        exact_in(v, slot, field, vector, rows, mut dists)?
-        t.exact += rows.len()
-        for i in 0..rows.len() { out.push(Found { slot, row: rows[i], score: dists[i] }) }
-    }
+/// How far past the worst error seen an estimate may still be off. Errors are close to normal, and the
+/// worst of ten is about one and a half standard errors, so this allows about four.
+priv const DOUBT: f32 = 2.5
+/// Exact distances taken at first, at least. Their errors stand for those of the rest.
+priv const FIRST: u64 = 10
+
+/// Replaces estimated distances with exact ones and keeps the `limit` best. Raw vectors are usually on the
+/// disk, so it reads the best candidates first, and of the others only those that could still get in.
+priv fn rerank(v: lp.collection.Version, top: lp.quant.TopK, field: lp.types.FieldId, vector: [f32], limit: u32, mut t: Explain) -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let hits = top.sorted()
+    let first = std.num.min(hits.len(), std.num.max(limit.to_u64(), FIRST))
+    let out = exact_of(v, hits.view_of()[..first], field, vector, mut t)?
+    if first == hits.len() { nearest(mut out, limit); return out }
+    let off = 0.0f32
+    for i in 0..first { off = std.f32.max(off, (out[i].score - hits[i].dist).abs()) }
     nearest(mut out, limit)
+    let bar = out[out.len() - 1].score + DOUBT * off
+    let end = first
+    while end < hits.len() && hits[end].dist <= bar { end += 1 }
+    for f in exact_of(v, hits.view_of()[first..end], field, vector, mut t)? { out.push(f) }
+    nearest(mut out, limit)
+    out
+}
+/// The exact distance of each hit, in the order given.
+priv fn exact_of(v: lp.collection.Version, hits: [lp.quant.Hit], field: lp.types.FieldId, vector: [f32], mut t: Explain) -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let out: Vec<Found> = [Found { slot: h.unit, row: h.row, score: h.dist } for h in hits]
+    for slot in 0..v.parts.len().to_u32() {
+        let at = [i for i in 0..hits.len if hits[i].unit == slot]
+        if at.is_empty() { continue }
+        let dists: Vec<f32> = []
+        exact_in(v, slot, field, vector, [hits[i].row for i in at], mut dists)?
+        t.exact += at.len()
+        for i in 0..at.len() { out[at[i]].score = dists[i] }
+    }
     out
 }
 /// Ties go to the older unit, then the lower row, as in `TopK`.
@@ -260,7 +278,7 @@ pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32
         for b in 0..TRIED.len() {
             let top = lp.quant.TopK.new(pool_of(limit))
             visit(v, m.clone(), field, q, TRIED[b], limit, mut top, mut t)?
-            let have = rerank(v, top.hits(), field, q, limit, mut t)?
+            let have = rerank(v, top, field, q, limit, mut t)?
             for h in have { if want.view_of().any({ w => w.slot == h.slot && w.row == h.row }) { hit[b] += 1 } }
         }
     }
