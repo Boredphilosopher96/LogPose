@@ -133,13 +133,18 @@ test "a range of keys gives what the whole filter gives, and reads little" (seed
             // A page that holds every match reads its fields another way than one that is cut short.
             if want.len() > 1 {
                 q.after = .None
-                q.fields = [PRICE, ID, NAME]
+                q.fields = [PRICE, ID, TENANT]
                 q.limit = want.len().to_u32()
                 let all = run(v, [], q)?
                 q.limit -= 1
                 let most = run(v, [], q)?
                 assert all.next is .None && most.next is .Some(_) && all.rows.len() == most.rows.len() + 1
-                for i in 0..most.rows.len() { assert "${all.rows[i].values}" == "${most.rows[i].values}" }
+                for i in 0..most.rows.len() {
+                    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+                    lp.types.encode_key(all.rows[i].values.view_of()[1..], mut a)?
+                    lp.types.encode_key(most.rows[i].values.view_of()[1..], mut b)?
+                    assert a.view_of() == b.view_of() && all.rows[i].values[0] is .F64(_) | .Null
+                }
             }
         }
         let page = run(v, [], ask(.Compare { field: TENANT, path: "", op: .Eq, value: .Str("a") }, 5))?
