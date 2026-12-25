@@ -414,8 +414,8 @@ pub fn Query.aim(mut q: Query, centroid: [f32]) requires centroid.len == q.spec.
     }
 }
 
-/// A candidate. `dist` is an estimate until `exact` is true. Ties order by unit, then row.
-@derive(Copy, Show) pub struct Hit { pub dist: f32, pub unit: u32, pub row: u32, pub exact: bool }
+/// A candidate. Ties order by unit, then row.
+@derive(Copy, Show) pub struct Hit { pub dist: f32, pub unit: u32, pub row: u32 }
 
 /// Whether `a` is a worse hit than `b`.
 @inline
@@ -546,7 +546,7 @@ pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, rows: [
         if top.hits.len() == top.k.to_u64() && least[r] >= top.bound() { continue }
         refined += 1
         let dist = Query.estimate(q, sums[r], ext[r * each..(r + 1) * each])
-        top.offer(Hit { dist, unit, row: rows[r], exact: false })
+        top.offer(Hit { dist, unit, row: rows[r] })
     }
     refined
 }

@@ -81,7 +81,7 @@ priv fn full_scan(m: Model, terms: [lp.tindex.Term], how: lp.tindex.Scoring, kee
             }
         }
     }
-    for r in 0..m.rows { if held[r.to_u64()] && keep.has(r) { top.offer(lp.quant.Hit { dist: 0.0 - sums[r.to_u64()], unit: slot, row: r, exact: true }) } }
+    for r in 0..m.rows { if held[r.to_u64()] && keep.has(r) { top.offer(lp.quant.Hit { dist: 0.0 - sums[r.to_u64()], unit: slot, row: r }) } }
 }
 
 priv fn same_hits(a: lp.quant.TopK, b: lp.quant.TopK) -> bool {
