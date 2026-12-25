@@ -41,10 +41,50 @@ priv fn among_in(v: lp.collection.Version, slot: u32, f: lp.types.Filter, within
     r?
 }
 priv fn estimate_in(v: lp.collection.Version, slot: u32, f: lp.types.Filter) -> (u32, u32) { v.parts[slot.to_u64()].unit.with() { u => u.estimate(f) } }
-/// One row of values for each of `rows`.
-priv fn fetch_in(v: lp.collection.Version, slot: u32, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
-    let r = v.parts[slot.to_u64()].unit.with() { u => try u.fetch(rows, fields) }
-    r?
+/// How much one step of a fetch decodes at most, unless a single row takes more.
+priv const STEP_BYTES: u64 = 16 << 20
+/// The fields of the first of `at`, each a slot and a row, in that order: at least one, and as many as a
+/// step allows. All units are read from the disk together. Fails when the values pass `room`, and lowers it.
+priv fn fetch_some(v: lp.collection.Version, at: [(u32, u32)], fields: [lp.types.FieldId], mut room: u64) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let n = std.num.min(at.len, 4096)
+    let reads: Vec<lp.disk.Read> = []
+    let plans: Vec<(u32, lp.unit.Fetch)> = []
+    loop {
+        let bytes = 0u64
+        for slot in 0..v.parts.len().to_u32() {
+            let rows = [x.1 for x in at[..n] if x.0 == slot]
+            if rows.is_empty() { continue }
+            let plan = v.parts[slot.to_u64()].unit.with() { u => try u.plan_fetch(rows, fields, mut reads) }
+            let plan = plan?
+            bytes += plan.bytes
+            plans.push((slot, move plan))
+        }
+        if n <= 1 || bytes <= STEP_BYTES { break }
+        n = std.num.max(1, std.num.min(n / 2, n * STEP_BYTES / bytes))
+        reads.clear()
+        plans.clear()
+    }
+    let bytes = std.bytes.Bytes.new()
+    if !reads.is_empty() { lp.disk.Disk.read_many(reads, mut bytes)? }
+    let out: Vec<Vec<lp.types.Value>> = [[] for _x in at[..n]]
+    for i in 0..plans.len() {
+        let slot = plans[i].0
+        let got = v.parts[slot.to_u64()].unit.with() { u => try u.finish_fetch(plans[i].1, reads, bytes.view_of(), mut room) }
+        let rows = got?
+        let next = 0u64
+        for row in move rows {
+            while at[next].0 != slot { next += 1 }
+            out[next] = move row
+            next += 1
+        }
+    }
+    out
+}
+/// One field of one row.
+priv fn value_at(v: lp.collection.Version, slot: u32, row: u32, field: lp.types.FieldId) -> lp.types.Value needs { lp.disk.Disk } fails { lp.types.Error } {
+    let room = std.u64.MAX
+    let got = fetch_some(v, [(slot, row)], [field], mut room)?
+    std.mem.replace(mut got[0][0], .Null)
 }
 /// Rows, dead ones too, in key order from the first key at or after `from`.
 priv fn walk_keys(v: lp.collection.Version, slot: u32, from: [u8], each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {

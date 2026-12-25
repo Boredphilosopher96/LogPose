@@ -171,6 +171,26 @@ pub fn Unit.scored(u: Unit, field: lp.types.FieldId, mut got: std.bytes.Bytes) -
 }
 /// The listed fields of `rows`, in order. Reads every block it needs in one `read_many`.
 pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let reads: Vec<lp.disk.Read> = []
+    let f = u.plan_fetch(rows, fields, mut reads)?
+    let bytes = std.bytes.Bytes.new()
+    if !reads.is_empty() { lp.disk.Disk.read_many(reads, mut bytes)? }
+    let room = std.u64.MAX
+    u.finish_fetch(f, reads, bytes.view_of(), mut room)?
+}
+/// A fetch whose reads are still to be made, so that several units can share one `read_many`.
+pub struct Fetch {
+    /// What the fetch decodes from, in memory or read.
+    pub bytes: u64,
+    priv rows: Vec<u32>, priv blocks: Vec<u32>,
+    /// The column of each field, and where its vectors start among the wants. Row `i` has the `i`th.
+    priv at: Vec<u64>, priv vectors: Vec<Option<u64>>,
+    priv got: Vec<Got>,
+    /// The reads of this fetch, among all that were planned together.
+    priv from: u64, priv to: u64,
+}
+/// Adds the reads a fetch takes to `reads`.
+pub fn Unit.plan_fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId], mut reads: Vec<lp.disk.Read>) -> Fetch fails { lp.types.Error } {
     let blocks: Vec<u32> = Vec.with_capacity(rows.len)
     for r in rows {
         if r >= u.rows { fail .Invalid { why: "a fetch names a row past the end of its unit" } }
@@ -185,7 +205,6 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
     if !scalars { blocks.clear() }
     for b in blocks { wants.push(u.block_want(section, b)) }
     let at: Vec<u64> = Vec.with_capacity(fields.len)
-    // Where the vectors of each field start among the wants. Row `i` has the `i`th.
     let vectors: Vec<Option<u64>> = Vec.with_capacity(fields.len)
     for f in fields {
         let c = u.column(f)?
@@ -194,26 +213,53 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
         vectors.push(.Some(wants.len()))
         for w in u.vector_wants(f, s, rows)? { wants.push(w) }
     }
+    let from = reads.len()
     let l = Loaded.new()
-    u.load(wants, mut l)?
-    let out: Vec<Vec<lp.types.Value>> = Vec.with_capacity(rows.len)
-    for i in 0..rows.len {
-        let r = rows[i]
-        let row: Vec<lp.types.Value> = Vec.with_capacity(fields.len)
-        for c in 0..at.len() {
-            let .Some(first) = vectors[c] else {
+    u.place(wants, mut l, mut reads)?
+    let bytes = 0u64
+    for w in wants { bytes += w.len }
+    Fetch { bytes, rows: rows.to_vec(), blocks: move blocks, at: move at, vectors: move vectors, got: move l.got, from, to: reads.len() }
+}
+/// The rows of a planned fetch. `bytes` is what `read_many` returned for all of `reads`. Takes the size of
+/// the values from `room`, and fails `Invalid` when they don't fit: equal values are stored once, so a few
+/// bytes can decode to many.
+pub fn Unit.finish_fetch(u: Unit, f: Fetch, reads: [lp.disk.Read], bytes: [u8], mut room: u64) -> Vec<Vec<lp.types.Value>> fails { lp.types.Error } {
+    let start = size_of(reads[..f.from])
+    let mine = bytes[start..start + size_of(reads[f.from..f.to])]
+    u.check_reads(reads[f.from..f.to], mine)?
+    let out: Vec<Vec<lp.types.Value>> = Vec.with_capacity(f.rows.len())
+    for i in 0..f.rows.len() {
+        let r = f.rows[i]
+        let row: Vec<lp.types.Value> = Vec.with_capacity(f.at.len())
+        for c in 0..f.at.len() {
+            let .Some(first) = f.vectors[c] else {
                 let b = u.block_of(r)
-                row.push(lp.codec.get(page_in(l.view(u, blocks.binary_search(b.n) ?? 0), at[c])?, r - b.first)?)
+                row.push(lp.codec.get(page_in(f.got[f.blocks.binary_search(b.n) ?? 0].of(u, mine), f.at[c])?, r - b.first)?)
                 continue
             }
-            if u.is_null_at(at[c], r) { row.push(.Null); continue }
+            if u.is_null_at(f.at[c], r) { row.push(.Null); continue }
             let v: Vec<f32> = []
-            read_floats(l.view(u, first + i), mut v)
+            read_floats(f.got[first + i].of(u, mine), mut v)
             row.push(.Vector(move v))
+        }
+        for x in row {
+            let n = bytes_of(x)
+            if n > room { fail .Invalid { why: "the values take too many bytes: ask for fewer rows or fields" } }
+            room -= n
         }
         out.push(move row)
     }
     out
+}
+priv fn bytes_of(x: lp.types.Value) -> u64 {
+    match x {
+        .Null | .Bool(_) | .I64(_) | .F64(_) | .Time(_) => 8,
+        .Str(s) | .Json(s) => s.len(),
+        .Bytes(b) => b.len(),
+        .List(of) => { let n = 0u64; for y in of { n += bytes_of(y) }; n },
+        .Vector(f) => f.len() * 4,
+        .Sparse { dims, .. } => dims.len() * 8,
+    }
 }
 
 fn Unit.is_null_at(u: Unit, c: u64, row: u32) -> bool {

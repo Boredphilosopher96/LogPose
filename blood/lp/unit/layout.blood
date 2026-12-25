@@ -237,10 +237,9 @@ fn Piece.whole(p: Piece) -> Want { p.want(0, p.len) }
 struct Loaded { priv bytes: std.bytes.Bytes, priv got: Vec<Got> }
 @derive(Copy) struct Got { priv at: u64, priv len: u64, priv held: bool }
 fn Loaded.new() -> Loaded { Loaded { bytes: std.bytes.Bytes.new(), got: [] } }
-fn Loaded.view(l: Loaded, u: Unit, i: u64) -> [u8] from { l, u } {
-    let g = l.got[i]
-    if g.held { u.held[g.at..g.at + g.len] } else { l.bytes.view_range(g.at, g.at + g.len) }
-}
+fn Loaded.view(l: Loaded, u: Unit, i: u64) -> [u8] from { l, u } { l.got[i].of(u, l.bytes.view_of()) }
+/// The bytes of one want, given what its reads returned.
+fn Got.of(g: Got, u: Unit, read: [u8]) -> [u8] from { u, read } { (if g.held { u.held.view_of() } else { read })[g.at..g.at + g.len] }
 /// One range. It is read into `l` only when it is not in memory, so the usual case allocates nothing.
 fn Unit.peek(u: Unit, w: Want, mut l: Loaded) -> [u8] from { u, l } needs { lp.disk.Disk } fails { lp.types.Error } {
     if w.mem == NOWHERE { u.load([w], mut l)? }
@@ -250,6 +249,14 @@ fn Unit.peek(u: Unit, w: Want, mut l: Loaded) -> [u8] from { u, l } needs { lp.d
 fn Loaded.peeked(l: Loaded, u: Unit, w: Want) -> [u8] from { l, u } { if w.mem == NOWHERE { l.view(u, 0) } else { u.held[w.mem..w.mem + w.len] } }
 /// Reads every wanted range that is not in memory with one call to the disk, and checks it.
 fn Unit.load(u: Unit, wants: [Want], mut l: Loaded) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let reads: Vec<lp.disk.Read> = []
+    u.place(wants, mut l, mut reads)?
+    if reads.is_empty() { return }
+    lp.disk.Disk.read_many(reads, mut l.bytes)?
+    u.check_reads(reads, l.bytes.view_of())?
+}
+/// Adds the reads that `wants` takes, and notes in `l` where each want will be in their bytes.
+fn Unit.place(u: Unit, wants: [Want], mut l: Loaded, mut reads: Vec<lp.disk.Read>) fails { lp.types.Error } {
     l.bytes.clear()
     l.got.clear()
     // Page ranges to read. Wants that come in file order and share a page, or touch, become one range.
@@ -272,16 +279,18 @@ fn Unit.load(u: Unit, wants: [Want], mut l: Loaded) needs { lp.disk.Disk } fails
     }
     if ranges.is_empty() { return }
     let .Some(file) = u.file else { fail .Invalid { why: "a unit without a file lacks a section" } }
-    let reads: Vec<lp.disk.Read> = []
     for r in ranges { push_reads(file, r.0, r.1, mut reads) }
-    lp.disk.Disk.read_many(reads, mut l.bytes)?
-    if l.bytes.len() != end { fail .Corrupt { at: "unit ${u.id.n} is cut short" } }
+}
+/// Fails unless `bytes` holds what `reads` asked for, and matches the checksums.
+fn Unit.check_reads(u: Unit, reads: [lp.disk.Read], bytes: [u8]) fails { lp.types.Error } {
+    if bytes.len != size_of(reads) { fail .Corrupt { at: "unit ${u.id.n} is cut short" } }
     let at: u64 = 0
     for r in reads {
-        check_pages(l.bytes.view_range(at, at + r.len.to_u64()), r.at, u.checks, u.id)?
+        check_pages(bytes[at..at + r.len.to_u64()], r.at, u.checks, u.id)?
         at += r.len.to_u64()
     }
 }
+fn size_of(reads: [lp.disk.Read]) -> u64 { let n = 0u64; for r in reads { n += r.len.to_u64() }; n }
 /// A read holds its length in 32 bits, so a long range takes several.
 fn push_reads(file: lp.disk.File, from: u64, to: u64, mut out: Vec<lp.disk.Read>) {
     let at = from

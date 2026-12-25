@@ -8,7 +8,7 @@
 namespace lp.query
 
 /// One way to rank rows. `Words` and `Sparse` are exact. `Near` aims for the asked recall on average,
-/// and compares every match when that is 1 or more than calibration reached.
+/// compares every match when that is 1, and searches as widely as calibration tried when it never got there.
 pub enum Rank {
     Near { field: lp.types.FieldId, vector: Vec<f32>, recall: f32 },
     Words { field: lp.types.FieldId, words: str },
@@ -33,7 +33,7 @@ pub const MAX_LIMIT: u32 = 10_000
 @derive(Copy, Eq, Show) pub enum Access { Probe, Postings, ScoreMatches, IndexOrder, KeyOrder, SortMatches }
 /// What ran, with the estimate beside the actual. With several ranks, `access` is the first one's and
 /// the counts are sums. `matches` leaves out rows that an unindexed condition was never checked on,
-/// because their clusters were not visited.
+/// because their clusters were not visited, and rows past the page in a range of keys.
 @derive(Show) pub struct Explain {
     pub access: Access, pub matches_low: u64, pub matches_high: u64, pub matches: u64, pub clusters: u64, pub codes: u64, pub refined: u64,
     pub exact: u64, pub bytes_read: u64, pub reads: u64, pub micros: u64,
@@ -87,22 +87,18 @@ priv fn answer(v: lp.collection.Version, betas: [Beta], q: Query) -> (Page, Expl
 /// A row in the result: its unit's slot in the version, and its score.
 @derive(Copy) priv struct Found { priv slot: u32, priv row: u32, priv score: f32 }
 
-/// Reads the asked fields of the winners, one call per unit, and keeps their order.
+/// The most a page's values may take, so that one request can't use up the memory.
+priv const MAX_PAGE_BYTES: u64 = 64 << 20
+
+/// Reads the asked fields of the winners, a step at a time.
 priv fn fetch(v: lp.collection.Version, found: [Found], fields: [lp.types.FieldId]) -> Vec<Row> needs { lp.disk.Disk } fails { lp.types.Error } {
+    if fields.len == 0 { return [Row { score: f.score, values: [] } for f in found] }
+    let at = [(f.slot, f.row) for f in found]
     let out: Vec<Row> = Vec.with_capacity(found.len)
-    for f in found { out.push(Row { score: f.score, values: [] }) }
-    if fields.len == 0 { return out }
-    let at: Vec<u64> = []
-    let rows: Vec<u32> = []
-    for slot in 0..v.parts.len().to_u32() {
-        at.clear()
-        rows.clear()
-        for i in 0..found.len { if found[i].slot == slot { at.push(i); rows.push(found[i].row) } }
-        if rows.is_empty() { continue }
-        let got = fetch_in(v, slot, rows, fields)?
-        got.reverse()
-        for i in 0..at.len() { out[at[i]].values = got.pop() catch { NotFound => fail short_read() } }
+    let room = MAX_PAGE_BYTES
+    while out.len() < found.len {
+        let got = fetch_some(v, at.view_of()[out.len()..], fields, mut room)?
+        for values in move got { out.push(Row { score: found[out.len()].score, values: move values }) }
     }
     out
 }
-priv fn short_read() -> lp.types.Error { .Corrupt { at: "a unit returned fewer rows than asked" } }
