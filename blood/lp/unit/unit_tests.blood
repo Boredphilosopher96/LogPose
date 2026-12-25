@@ -432,13 +432,13 @@ test "bad input is refused" {
 
 priv const FIRST: lp.types.FieldId = lp.types.FieldId { n: 20 }
 priv const SECOND: lp.types.FieldId = lp.types.FieldId { n: 21 }
-/// The key, a vector, a number, and another vector.
+/// The key, a vector, a number, another vector, and words.
 priv fn vector_schema() -> lp.types.Schema {
     lp.types.Schema {
         key: [KEY_B],
         fields: [
             field(KEY_B, .I64, .None), field(FIRST, .Vector { dim: 5, metric: .L2 }, .Auto), field(WHOLE, .I64, .Auto),
-            field(SECOND, .Vector { dim: 9, metric: .Cosine }, .Auto),
+            field(SECOND, .Vector { dim: 9, metric: .Cosine }, .Auto), field(BODY, .Str, .Words),
         ],
     }
 }
@@ -450,7 +450,7 @@ priv fn vector_rows(mut d: Dice, n: u64, first: i64, nulls: bool) -> Vec<Vec<lp.
     Vec.from_fn(n) { i =>
         let a: lp.types.Value = if nulls && d.roll(5) == 0 { .Null } else { .Vector(a_vector(mut d, 5)) }
         let b: lp.types.Value = if nulls && d.roll(5) == 0 { .Null } else { .Vector(a_vector(mut d, 9)) }
-        [.I64(first + ((i * 7919) % (2 * n + 1)).to_i64()), a, .I64(d.roll(4).to_i64()), b]
+        [.I64(first + ((i * 7919) % (2 * n + 1)).to_i64()), a, .I64(d.roll(4).to_i64()), b, .Str(some_words(mut d, 6))]
     }
 }
 /// `r` with every leaf split that has two distinct vectors in a sample.
@@ -470,6 +470,9 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
     let k: u64 = 0
     u.keys_from([]) { _key, row => assert all_same(rows[row.to_u64()], model[k]); k += 1; true }?
     assert k == model.len
+    let f: lp.types.Filter = .Match { field: BODY, words: "blue 3.14", all: true }
+    let said = u.select(f)?
+    for r in 0..rows.len() { assert said.has(r.to_u32()) == lp.unit.matches(s, rows[r], f)? }
     u.each_hash() { hash, row =>
         let b = std.bytes.Bytes.new()
         let .Ok(_) = try lp.types.encode_key([rows[row.to_u64()][0].clone()], mut b) else { assert false; return }

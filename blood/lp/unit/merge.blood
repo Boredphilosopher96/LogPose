@@ -117,6 +117,7 @@ priv fn Builder.merged_scores(mut b: Builder, c: u64, inputs: [std.sync.Shared<U
 }
 priv fn Unit.copy_scores(u: Unit, field: lp.types.FieldId, mut out: std.bytes.Bytes) needs { lp.disk.Disk } fails { lp.types.Error } {
     out.push_bytes(u.peek(u.section(.Scored, field)?.whole(), mut Loaded.new())?)
+    if lp.tindex.totals(out)?.rows != u.rows.to_u64() { fail .Corrupt { at: "unit ${u.id.n} scored index" } }
 }
 
 fn numbers(from: u64, to: u64) -> Vec<u32> { Vec.from_fn(to - from) { i => (from + i).to_u32() } }
