@@ -2,6 +2,7 @@
 Package {
     name: "lp.query"
     caps: []
+    test_deps: [Dep { name: "lp.disk_sim" }]
     deps: [
         Dep { name: "lp.types" }
         Dep { name: "lp.rowset" }

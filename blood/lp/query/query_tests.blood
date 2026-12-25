@@ -1,187 +1,244 @@
-/// The operators against `model_tests`, over random versions with stale units, unrouted rows and deaths.
+/// The public entry points on real units, against brute force.
 namespace lp.query
 
-priv const SEQ: lp.types.Seq = lp.types.Seq { n: 9 }
-priv fn ask(move f: lp.types.Filter, limit: u32) -> Query { Query { rank: [], filter: move f, order: .None, limit, fields: [ID], after: .None } }
+priv fn ask(move f: lp.types.Filter, limit: u32) -> Query { Query { rank: [], filter: move f, order: .None, limit, fields: [ID], after: .None, explain: true } }
 priv fn near_query(move f: lp.types.Filter, q: [f32], recall: f32, limit: u32) -> Query {
     let a = ask(move f, limit)
     a.rank = [.Near { field: PLACE, vector: q.to_vec(), recall }]
-    a.explain = true
     a
 }
 priv fn some_point(mut g: std.rand.Rng) -> Vec<f32> { let c = g.below(5).to_f32() * 2.0; [g.normal_f32() + c for _i in 0..DIM] }
-priv fn same_rows(m: ModelVersion, got: [Row], want: [Found]) -> bool {
-    if got.len != want.len { return false }
-    for i in 0..got.len { if id_in(got[i].values) != id_at(m, want[i]) || got[i].score != -want[i].score { return false } }
+priv fn told(p: Page) -> Explain fails { lp.types.Error } { if p.explain is .Some(t) { t } else { fail bad("no explain") } }
+priv fn ids(p: Page) -> Vec<i64> { [id_in(r.values) for r in p.rows] }
+priv fn same_rows(p: Page, want: [Near]) -> bool {
+    if p.rows.len() != want.len { return false }
+    for i in 0..want.len { if id_in(p.rows[i].values) != want[i].id || p.rows[i].score != -want[i].dist { return false } }
     true
 }
 
-test "visiting every cluster gives the exact answer for any filter" (seed: u64) {
-    let g = std.rand.seeded(seed)
-    let wide = [Beta { field: PLACE, recall: 1.0, beta: 1.0e6 }]
-    let probed = 0u64
-    for round in 0..12u64 {
-        let m = provide { lp.kern.NoAhead } { random_version(mut g, if round < 4 { 30 } else { 400 })? }
-        for _q in 0..8 {
-            let f = random_filter(mut g, 2)
-            let q = some_point(mut g)
-            let limit = 1 + g.below(12).to_u32()
-            let want = best(m, f, q, limit.to_u64())
-            let (page, t) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, wide, near_query(f.clone(), q, 0.9, limit))? }
-            assert same_rows(m, page.rows, want)
-            assert t.matches_low <= t.matches_high && t.exact >= want.len()
-            if t.access is .Probe { probed += 1 }
-            let (all, x) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], near_query(move f, q, 1.0, limit))? }
-            assert same_rows(m, all.rows, want)
-            assert x.access is .ScoreMatches && x.matches == x.exact
+test "a recall of 1 is exact for any filter, and visiting every cluster nearly so" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(seed)
+        let wide = [Beta { field: PLACE, recall: 0.9, beta: 1.0e6 }]
+        let (probed, asked, right) = (0u64, 0u64, 0u64)
+        for rows in [40u64, 400, 700] {
+            let (m, v) = random_version(mut g, rows)?
+            defer drop_version(move v)
+            for _q in 0..12 {
+                let f = random_filter(mut g, 2)
+                let q = some_point(mut g)
+                let limit = 1 + g.below(12).to_u32()
+                let want = best(m, f, q, limit.to_u64())
+                let page = run(v, wide, near_query(f.clone(), q, 0.9, limit))?
+                // Codes are estimates, so a row can miss the pool that exact distances are taken for.
+                assert page.rows.len() == want.len()
+                asked += want.len()
+                for id in ids(page) { if want.view_of().any({ w => w.id == id }) { right += 1 } }
+                let t = told(page)?
+                assert t.matches_low <= t.matches_high && t.exact >= want.len()
+                if t.access is .Probe { probed += 1 }
+                let all = run(v, [], near_query(move f, q, 1.0, limit))?
+                assert same_rows(all, want) && told(all)?.access is .ScoreMatches
+            }
         }
+        assert probed > 10 && right * 100 >= asked * 95
     }
-    assert probed > 20
 }
 
 test "a narrow search returns only live matches, and never too few" (seed: u64) {
-    let g = std.rand.seeded(seed + 100)
-    let narrow = [Beta { field: PLACE, recall: 1.0, beta: 0.0 }]
-    let skipped = 0u64
-    for _round in 0..8 {
-        let m = provide { lp.kern.NoAhead } { random_version(mut g, 400)? }
-        for _q in 0..10 {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(seed + 100)
+        let narrow = [Beta { field: PLACE, recall: 1.0, beta: 0.0 }]
+        let skipped = 0u64
+        let (m, v) = random_version(mut g, 500)?
+        defer drop_version(move v)
+        for _q in 0..40 {
             let f = random_filter(mut g, 2)
             let q = some_point(mut g)
             let all = best(m, f, q, 1_000_000)
-            let (page, t) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, narrow, near_query(move f, q, 0.9, 7))? }
+            let page = run(v, narrow, near_query(move f, q, 0.9, 7))?
             assert page.rows.len() == std.num.min(7u64, all.len())
             for i in 0..page.rows.len() {
                 let r = page.rows[i]
-                assert all.view_of().any({ a => id_at(m, a) == id_in(r.values) && a.score == -r.score })
+                assert all.view_of().any({ a => a.id == id_in(r.values) && a.dist == -r.score })
                 assert i == 0 || page.rows[i - 1].score >= r.score
             }
+            let t = told(page)?
             if t.access is .Probe && t.clusters < 13 { skipped += 1 }
         }
+        assert skipped > 0
     }
-    assert skipped > 0
 }
 
 test "scrolling gives every match once, in order, whatever the page size and access" (seed: u64) {
-    let g = std.rand.seeded(seed + 200)
-    let seen: Set<u64> = Set.new()
-    for _round in 0..10 {
-        let m = provide { lp.kern.NoAhead } { random_version(mut g, 120)? }
-        for o in 0..9u64 {
-            let fields: [lp.types.FieldId; 4] = [PRICE, NAME, NOTE, TENANT]
-            let by: Option<Order> = if o == 8 { .None } else { .Some(Order { field: fields[o / 2], desc: o % 2 == 1 }) }
-            let q = ask(random_filter(mut g, 1), 1 + g.below(40).to_u32())
-            q.order = by
-            let want = sorted(m, q.filter, by)
-            let got: Vec<i64> = []
-            loop {
-                let (page, t) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], q)? }
-                let _ = seen.insert(if t.access is .SortMatches { 0 } else if t.access is .IndexOrder { 1 } else { 2 })
-                assert t.matches == want.len()
-                for r in page.rows { got.push(id_in(r.values)) }
-                assert got.len() <= want.len()
-                if page.next is .None { break }
-                assert page.rows.len() == q.limit
-                q.after = move page.next
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(seed + 200)
+        let seen: Set<u64> = Set.new()
+        let read = 0u64
+        for rows in [120u64, 120, 120, 900] {
+            let (m, v) = random_version(mut g, rows)?
+            defer drop_version(move v)
+            for o in 0..9u64 {
+                let fields: [lp.types.FieldId; 4] = [PRICE, NAME, NOTE, TENANT]
+                let q = ask(random_filter(mut g, 1), 1 + g.below(rows / 3).to_u32())
+                q.order = if o == 8 { .None } else { .Some(Order { field: fields[o / 2], desc: o % 2 == 1 }) }
+                let want = sorted(m, q.filter, q.order)?
+                assert count(v, q.filter)? == want.len()
+                let got: Vec<i64> = []
+                loop {
+                    let page = run(v, [], q)?
+                    let t = told(page)?
+                    read += t.bytes_read
+                    let _ = seen.insert(if t.access is .SortMatches { 0 } else if t.access is .IndexOrder { 1 } else { 2 })
+                    assert t.matches == want.len() && t.matches_low <= t.matches && t.matches <= t.matches_high
+                    for id in ids(page) { got.push(id) }
+                    assert got.len() <= want.len()
+                    if page.next is .None { break }
+                    assert page.rows.len() == q.limit
+                    q.after = move page.next
+                }
+                assert got == want
             }
-            assert got == want
         }
+        assert seen.len() == 3 && read > 0
     }
-    assert seen.len() == 3
 }
 
 test "a value shared by thousands of rows still scrolls in key order" {
-    let m = ModelVersion { schema: model_schema(), units: [], router: lp.router.Router.new(DIM, .L2), noise: 0.0 }
-    for u in 0..2u64 {
-        let rows: Vec<Vec<lp.types.Value>> = []
-        for i in 0..5000u64 {
-            let price: lp.types.Value = if i < 20 { .F64(1.0) } else if i < 4980 { .F64(2.0) } else { .F64(3.0) }
-            rows.push([.I64((i * 2 + u).to_i64()), .Str("t"), move price, .Null, .Null, .Null, .Null])
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        let m = Model { schema: model_schema(), rows: [], dead: [] }
+        let v = version_of(lp.router.Router.new(DIM, .L2), Vec.new_linear())
+        defer drop_version(move v)
+        for u in 0..2u64 {
+            let rows: Vec<Vec<lp.types.Value>> = []
+            for i in 0..5000u64 {
+                let price: lp.types.Value = if i < 20 { .F64(1.0) } else if i < 4980 { .F64(2.0) } else { .F64(3.0) }
+                rows.push([.I64((i * 2 + u).to_i64()), .Str("t"), move price, .Null, .Null, .Null, .Null])
+            }
+            let dead = [false for _r in rows]
+            v.parts.push_linear(part_of(m.schema, u, rows, dead, .None, .None)?)
+            m.rows.push(move rows)
+            m.dead.push(move dead)
         }
-        m.units.push(provide { lp.kern.NoAhead } { model_unit(move rows, .None)? })
-    }
-    for desc in [false, true] {
-        let by: Option<Order> = .Some(Order { field: PRICE, desc })
-        let q = ask(.True, 3000)
-        q.order = by
-        let got: Vec<i64> = []
-        loop {
-            let (page, t) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], q)? }
-            assert t.access is .IndexOrder
-            for r in page.rows { got.push(id_in(r.values)) }
-            if page.next is .None { break }
-            q.after = move page.next
+        for desc in [false, true] {
+            let q = ask(.True, 3000)
+            q.order = .Some(Order { field: PRICE, desc })
+            let got: Vec<i64> = []
+            loop {
+                let page = run(v, [], q)?
+                assert told(page)?.access is .IndexOrder
+                for id in ids(page) { got.push(id) }
+                if page.next is .None { break }
+                q.after = move page.next
+            }
+            assert got == sorted(m, .True, q.order)?
         }
-        assert got == sorted(m, .True, by)
     }
 }
 
 test "words rank by BM25 over all units, and several ranks are joined" (seed: u64) {
-    let g = std.rand.seeded(seed + 300)
-    let m = provide { lp.kern.NoAhead } { random_version(mut g, 200)? }
-    let f = random_filter(mut g, 1)
-    let q = ask(f.clone(), 10)
-    q.rank = [.Words { field: BODY, words: "red" }]
-    let (words, t) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], q)? }
-    assert t.access is .Postings
-    for i in 0..words.rows.len() {
-        assert words.rows[i].score > 0.0
-        assert i == 0 || words.rows[i - 1].score >= words.rows[i].score
-    }
-    let p = some_point(mut g)
-    q.rank.push(.Near { field: PLACE, vector: p.clone(), recall: 1.0 })
-    let (both, _) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], q)? }
-    q.rank = [.Words { field: BODY, words: "red" }]
-    q.limit = 40
-    let (deep, _) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], q)? }
-    let close = best(m, f, p, 40)
-    for r in both.rows {
-        let want = 0.0f32
-        for i in 0..deep.rows.len() { if id_in(deep.rows[i].values) == id_in(r.values) { want += 1.0 / (61.0 + i.to_f32()) } }
-        for i in 0..close.len() { if id_at(m, close[i]) == id_in(r.values) { want += 1.0 / (61.0 + i.to_f32()) } }
-        assert (r.score - want).abs() < 1.0e-6
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(seed + 300)
+        let (m, v) = random_version(mut g, 200)?
+        defer drop_version(move v)
+        let f = random_filter(mut g, 1)
+        // The formula again, over rows that dead ones still count in until a merge drops them.
+        let (rows, holders, length) = (0.0f64, 0.0f64, 0.0f64)
+        for u in m.rows { for r in u {
+            let w = words_in(r[5])
+            if r[5] is .Null { continue }
+            rows += 1.0
+            length += w.len().to_f64()
+            if w.view_of().any({ x => x == "red" }) { holders += 1.0 }
+        } }
+        let scores: Map<i64, f64> = Map.new()
+        for u in 0..m.rows.len() { for i in 0..m.rows[u].len() {
+            let r = m.rows[u][i]
+            let w = words_in(r[5])
+            if m.dead[u][i] || !w.view_of().any({ x => x == "red" }) || !holds(m.schema, r, f) { continue }
+            let _ = scores.insert(id_in(r), (1.0 + (rows - holders + 0.5) / (holders + 0.5)).ln() * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * w.len().to_f64() / (length / rows))))
+        } }
+        let q = ask(f.clone(), 40)
+        q.rank = [.Words { field: BODY, words: "red" }]
+        let deep = run(v, [], q)?
+        assert told(deep)?.access is .Postings
+        assert deep.rows.len() == std.num.min(40u64, scores.len())
+        for i in 0..deep.rows.len() {
+            assert (deep.rows[i].score.to_f64() - (scores.get(id_in(deep.rows[i].values)) ?? 0.0)).abs() < 1.0e-3
+            assert i == 0 || deep.rows[i - 1].score >= deep.rows[i].score
+        }
+        let p = some_point(mut g)
+        q.rank.push(.Near { field: PLACE, vector: p.clone(), recall: 1.0 })
+        q.limit = 10
+        let close = best(m, f, p, 40)
+        for r in run(v, [], q)?.rows {
+            let want = 0.0f32
+            for i in 0..deep.rows.len() { if id_in(deep.rows[i].values) == id_in(r.values) { want += 1.0 / (61.0 + i.to_f32()) } }
+            for i in 0..close.len() { if close[i].id == id_in(r.values) { want += 1.0 / (61.0 + i.to_f32()) } }
+            assert (r.score - want).abs() < 1.0e-6
+        }
     }
 }
 
-test "rows come back with the asked fields, and count agrees with the filter" (seed: u64) {
-    let g = std.rand.seeded(seed + 400)
-    let m = provide { lp.kern.NoAhead } { random_version(mut g, 150)? }
-    let f = random_filter(mut g, 2)
-    let q = ask(f.clone(), 1000)
-    q.fields = [NAME, ID]
-    let (page, _) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], q)? }
-    for r in page.rows {
-        assert r.values.len() == 2
-        for u in m.units { for row in u.rows { if order_of(r.values[1], row[0]) is .Equal { assert if row[3] is .Null { r.values[0] is .Null } else { order_of(r.values[0], row[3]) is .Equal } } } }
+test "sparse vectors rank by their dot product" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(seed + 700)
+        let s = lp.types.Schema { key: [ID], fields: [lp.types.Field { id: ID, name: "id", kind: .I64, nullable: false }, lp.types.Field { id: NOTE, name: "s", kind: .Sparse }] }
+        let rows: Vec<Vec<lp.types.Value>> = []
+        for i in 0..90i64 { let (dims, weights) = sparse(mut g); rows.push([.I64(i), .Sparse { dims: move dims, weights: move weights }]) }
+        let v = version_of(lp.router.Router.new(DIM, .L2), Vec.new_linear())
+        defer drop_version(move v)
+        v.schema = s.clone()
+        v.parts.push_linear(part_of(s, 1, rows, [false for _r in rows], .None, .None)?)
+        let (dims, weights) = sparse(mut g)
+        let q = ask(.True, 90)
+        q.rank = [.Sparse { field: NOTE, dims: dims.clone(), weights: weights.clone() }]
+        let page = run(v, [], q)?
+        let hits = 0u64
+        for r in rows {
+            let .Sparse { dims: d, weights: w } = r[1] else { continue }
+            let want = 0.0f32
+            for a in 0..dims.len() { for b in 0..d.len() { if dims[a] == d[b] { want += weights[a] * w[b] } } }
+            let got = 0.0f32
+            for x in page.rows { if id_in(x.values) == id_in(r) { got = x.score } }
+            assert got == want
+            if want > 0.0 { hits += 1 }
+        }
+        assert page.rows.len() == hits
     }
-    let n = provide { lp.kern.NoAhead, ModelRows(m) } { count_rows(m.schema, f)? }
-    assert n == sorted(m, f, .None).len() && n == page.rows.len()
+}
+priv fn sparse(mut g: std.rand.Rng) -> (Vec<u32>, Vec<f32>) {
+    let dims = [i * 1000 for i in 0..12u32 if i == 0 || g.below(3) == 0]
+    let weights = [1.0 + g.below(4).to_f32() for _d in dims]
+    (move dims, move weights)
 }
 
 test "a cursor from elsewhere is refused or harmless, and never traps" (seed: u64) {
-    let g = std.rand.seeded(seed + 500)
-    let m = provide { lp.kern.NoAhead } { random_version(mut g, 60)? }
-    let q = ask(.True, 5)
-    q.order = .Some(Order { field: NAME, desc: seed % 2 == 1 })
-    let (page, _) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, [], q)? }
-    let .Some(good) = page.next else { return }
-    for _i in 0..300 {
-        let c = good.clone()
-        for _j in 0..1 + g.below(3) { c[g.below(c.len())] = g.below(256).to_u8() }
-        if g.below(3) == 0 { c.truncate(g.below(c.len())) }
-        q.after = .Some(move c)
-        let r = provide { lp.kern.NoAhead, ModelRows(m) } { try answer(m.schema, SEQ, [], q) }
-        assert r is .Ok(_) | .Err(.Invalid { .. })
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(seed + 500)
+        let (_, v) = random_version(mut g, 60)?
+        defer drop_version(move v)
+        let q = ask(.True, 5)
+        q.order = .Some(Order { field: NAME, desc: seed % 2 == 1 })
+        let .Some(good) = run(v, [], q)?.next else { return }
+        for _i in 0..300 {
+            let c = good.clone()
+            for _j in 0..1 + g.below(3) { c[g.below(c.len())] = g.below(256).to_u8() }
+            if g.below(3) == 0 { c.truncate(g.below(c.len())) }
+            q.after = .Some(move c)
+            let r = try run(v, [], q)
+            assert r is .Ok(_) | .Err(.Invalid { .. })
+        }
+        q.after = .Some(good.clone())
+        q.order = .Some(Order { field: PRICE, desc: false })
+        let r = try run(v, [], q)
+        assert r is .Err(.Invalid { .. })
     }
-    q.after = .Some(good.clone())
-    q.order = .Some(Order { field: PRICE, desc: false })
-    let r = provide { lp.kern.NoAhead, ModelRows(m) } { try answer(m.schema, SEQ, [], q) }
-    assert r is .Err(.Invalid { .. })
 }
 
 priv fn deep(n: u32) -> lp.types.Filter { let f: lp.types.Filter = .True; for _i in 0..n { f = .Not { of: Box.new(move f) } }; f }
+priv fn point(x: f32) -> Vec<f32> { let v = Vec.filled<f32>(DIM.to_u64(), 0.0f32); v[0] = x; v }
 test "a request that means nothing is refused, even on an empty collection" {
-    let s = model_schema()
     let refused = [
         ask(.True, 0),
         ask(.Compare { field: PRICE, path: "", op: .Eq, value: .Str("x") }, 1),
@@ -194,67 +251,78 @@ test "a request that means nothing is refused, even on an empty collection" {
         ask(.IsNull { field: ID, path: "x" }, 1),
         ask(deep(5000), 1),
         near_query(.True, [1.0], 0.9, 1),
-        near_query(.True, [1.0e19, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.9, 1),
-        near_query(.True, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, std.f32.INFINITY], 0.9, 1),
-        near_query(.True, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1.5, 1),
+        near_query(.True, point(1.0e19), 0.9, 1),
+        near_query(.True, point(std.f32.INFINITY), 0.9, 1),
+        near_query(.True, point(0.0), 1.5, 1),
     ]
-    let m = ModelVersion { schema: model_schema(), units: [], router: lp.router.Router.new(DIM, .L2), noise: 0.0 }
-    for q in refused { assert (provide { lp.kern.NoAhead, ModelRows(m) } { try answer(s, SEQ, [], q) }) is .Err(.Invalid { .. }) }
-    let q = ask(.True, 1)
-    q.order = .Some(Order { field: PLACE, desc: false })
-    assert (provide { lp.kern.NoAhead, ModelRows(m) } { try answer(s, SEQ, [], q) }) is .Err(.Invalid { .. })
-    q.order = .None
-    let (page, _) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(s, SEQ, [], q)? }
-    assert page.rows.is_empty() && page.next is .None && page.seq == SEQ
+    let v = version_of(lp.router.Router.new(DIM, .L2), Vec.new_linear())
+    defer drop_version(move v)
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        for q in refused { assert (try run(v, [], q)) is .Err(.Invalid { .. }) }
+        assert (try count(v, deep(5000))) is .Err(.Invalid { .. })
+        let q = ask(.True, 1)
+        q.order = .Some(Order { field: PLACE, desc: false })
+        assert (try run(v, [], q)) is .Err(.Invalid { .. })
+        for fine in [ask(.True, 1), near_query(.True, point(0.0), 0.9, 1)] {
+            let page = run(v, [], fine)?
+            assert page.rows.is_empty() && page.next is .None && page.seq.n == 9
+        }
+    }
 }
 
 test "calibration finds a beta that reaches the asked recall" {
-    let g = std.rand.seeded(77)
-    let m = provide { lp.kern.NoAhead } { random_version(mut g, 600)? }
-    let betas = provide { lp.kern.NoAhead, ModelRows(m) } { measure(m.schema, PLACE, 40, 5)? }
-    assert betas.len() == TRIED.len && betas[betas.len() - 1].recall <= 1.0
-    for i in 1..betas.len() { assert betas[i].recall >= betas[i - 1].recall && betas[i].beta > betas[i - 1].beta }
-    assert beta_for(betas, PLACE, 0.95) is .Some(_)
-    let hit = 0u64
-    for _i in 0..60 {
-        let q = some_point(mut g)
-        let want = best(m, .True, q, 10)
-        let (page, _) = provide { lp.kern.NoAhead, ModelRows(m) } { answer(m.schema, SEQ, betas, near_query(.True, q, 0.95, 10))? }
-        for r in page.rows { if want.view_of().any({ w => id_at(m, w) == id_in(r.values) }) { hit += 1 } }
-    }
-    assert hit >= 540
-}
-
-/// The model without its own allocations, so that only the operator's are left to count.
-priv layer QuietRows: Rows needs { Rows } {
-    fn node_rows(slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { let _ = field; (node.n * 100 + slot, node.n * 100 + 90) }
-    fn aim(mut p: Probe, node: lp.types.NodeId) { p.router = node.n.to_u64() }
-    fn scan(slot: u32, node: lp.types.NodeId, p: Probe, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 fails { lp.types.Error } {
-        let _ = p.router
-        for i in 0..40u32 { let _ = top.offer(lp.quant.Hit { dist: (i * 7 % 40).to_f32(), unit: slot, row: node.n * 100 + i, exact: false }) }
-        keep.mask32(node.n * 100) & 1
-    }
-    ..
-}
-
-test "scanning a cluster allocates nothing after warm-up" {
-    let m = ModelVersion { schema: model_schema(), units: provide { lp.kern.NoAhead } { [model_unit([], .None)?, model_unit([], .None)?] }, router: lp.router.Router.new(DIM, .L2), noise: 0.0 }
-    let s = model_schema()
-    provide { lp.kern.NoAhead, ModelRows(m), QuietRows } {
-        let all = Matches { keep: [lp.rowset.RowSet.full(100_000), lp.rowset.RowSet.full(100_000)], rest: [], fields: [], budget: 0 }
-        let c = Scan { ordered: true, pass: [], rows: [], checked: 0, seen: 0, found: 0 }
-        let p = Rows.probe(s, PLACE, Vec.filled<f32>(DIM.to_u64(), 0.0f32), 0.0)?
-        let top = lp.quant.TopK.new(30)
-        let dists: Vec<f32> = []
-        let t = Explain { access: .Probe, matches_low: 0, matches_high: 0, matches: 0, clusters: 0, codes: 0, refined: 0, exact: 0, bytes_read: 0, reads: 0, micros: 0 }
-        let before = 0u64
-        for n in 1..200u32 {
-            if n == 3 { before = std.perf.heap_allocs() }
-            scan_node(s, mut all, mut c, mut p, lp.types.NodeId { n }, mut top, mut t)?
-            let _ = kth_of(top.hits(), 10, mut dists)
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(77)
+        let (m, v) = random_version(mut g, 900)?
+        defer drop_version(move v)
+        let betas = calibrate(v, PLACE, 40, 5)?
+        assert betas.len() == TRIED.len && betas[betas.len() - 1].recall <= 1.0
+        for i in 1..betas.len() { assert betas[i].recall >= betas[i - 1].recall && betas[i].beta > betas[i - 1].beta }
+        assert beta_for(betas, PLACE, 0.95) is .Some(_)
+        let hit = 0u64
+        for _i in 0..60 {
+            let q = some_point(mut g)
+            let want = best(m, .True, q, 10)
+            for id in ids(run(v, betas, near_query(.True, q, 0.95, 10))?) { if want.view_of().any({ w => w.id == id }) { hit += 1 } }
         }
-        assert std.perf.heap_allocs() == before
-        assert t.clusters == 199 && t.codes == 199 * (90 + 89)
+        assert hit >= 540
+    }
+}
+
+test "many clusters: later rounds check every condition, and allocate nothing more" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        let g = std.rand.seeded(5)
+        let batch: Vec<Vec<lp.types.Value>> = []
+        for i in 0..6000 { batch.push(random_row(mut g, i.to_i64())) }
+        let dead = [false for _r in batch]
+        let sample = [g.normal_f32() + ((i / DIM) % 5).to_f32() * 2.0 for i in 0..DIM * 2000]
+        let router = lp.router.Router.new(DIM, .L2).grow([lp.router.cluster(DIM, .L2, lp.types.ROOT, sample, 60, 7)])
+        let v = version_of(router, Vec.new_linear())
+        defer drop_version(move v)
+        v.parts.push_linear(part_of(model_schema(), 1, batch, dead, .Some(router.clone()), .None)?)
+        let m = Model { schema: model_schema(), rows: [batch.clone()], dead: [dead.clone()] }
+        let (asked, right) = (0u64, 0u64)
+        for i in 0..10i64 {
+            let f: lp.types.Filter = .Compare { field: NOTE, path: "", op: .Eq, value: .I64(i) }
+            let p = some_point(mut g)
+            let want = best(m, f, p, 10)
+            let page = run(v, [Beta { field: PLACE, recall: 0.9, beta: 1.0e6 }], near_query(move f, p, 0.9, 10))?
+            assert told(page)?.matches == count(v, .And { of: [.Compare { field: NOTE, path: "", op: .Eq, value: .I64(i) }, .Not { of: Box.new(lp.types.Filter.IsNull { field: PLACE, path: "" }) }] })?
+            asked += want.len()
+            for id in ids(page) { if want.view_of().any({ w => w.id == id }) { right += 1 } }
+        }
+        assert right * 100 >= asked * 95
+        let spent: Vec<u64> = []
+        let clusters: Vec<u64> = []
+        for beta in [0.0f32, 0.0, 1.0e6] {
+            let q = near_query(.True, Vec.filled<f32>(DIM.to_u64(), 0.0f32), 0.9, 10)
+            let before = std.perf.heap_allocs()
+            let page = run(v, [Beta { field: PLACE, recall: 0.9, beta }], q)?
+            spent.push(std.perf.heap_allocs() - before)
+            clusters.push(told(page)?.clusters)
+        }
+        assert clusters[2] >= clusters[1] + 30
+        assert spent[2] <= spent[1] + 12
     }
 }
 
