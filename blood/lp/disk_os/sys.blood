@@ -1,0 +1,178 @@
+/// The C calls behind the disk, and the one io_uring submission path. Addresses are plain `u64`s.
+/// Kernel-shared memory is only touched through `memcpy` calls and only while nothing is in flight,
+/// so no ordering between threads is involved.
+namespace lp.disk_os
+
+pub shareable extern service Sys {
+    fn uring_setup(nr: i64, ...entries: u32, params: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn uring_enter(nr: i64, ...fd: u32, submit: u32, wait: u32, flags: u32, sig: u64, sigsz: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn mmap(hint: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap";
+    fn load(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy";
+    fn store(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy";
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn pread(fd: i32, addr: u64, len: u64, off: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn pwrite_at(fd: i32, addr: u64, len: u64, off: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn pwrite(fd: i32, bytes: [u8], off: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync";
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn flock(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "flock";
+    fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+}
+
+priv const EINTR: i32 = 4
+priv const EIO: i32 = 5
+priv const EAGAIN: i32 = 11
+priv const ENOMEM: i32 = 12
+priv const EBUSY: i32 = 16
+priv const SETUP: i64 = 425
+priv const ENTER: i64 = 426
+priv const GETEVENTS: u32 = 1
+priv const OP_READ: u8 = 22
+priv const OP_WRITE: u8 = 23
+priv const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const RW: i32 = 3
+/// MAP_SHARED | MAP_POPULATE and MAP_PRIVATE | MAP_ANONYMOUS.
+priv const SHARED: i32 = 0x8001
+priv const ANON: i32 = 0x22
+priv const SQES: i64 = 0x1000_0000
+
+priv const DEPTH: u32 = 256
+/// Bytes of aligned buffer per lane: the most one batch moves.
+priv const LANE: u64 = 2 << 20
+/// The largest single request, so a long transfer keeps several in flight.
+priv const PIECE: u64 = 256 << 10
+
+/// One request. `need` bytes must move; a read may ask for more, up to a block boundary.
+@derive(Copy) priv struct Piece { fd: i32, plain: i32, off: u64, buf: u64, len: u64, need: u64, file: u32 }
+/// Bytes of the buffer to append to the caller's output.
+@derive(Copy) priv struct Slice { buf: u64, len: u64 }
+
+/// A ring and its buffer, leased by one call at a time.
+priv struct Lane {
+    fd: i32, ring: u64, ring_len: u64, sqes: u64, sqes_len: u64,
+    sq_tail: u64, sq_mask: u32, cq_head: u64, cq_tail: u64, cq_mask: u32, cqes: u64,
+    /// Next submission and completion, as free-running counters.
+    tail: u32, head: u32,
+    buf: u64, used: u64,
+    pieces: Vec<Piece>, slices: Vec<Slice>,
+}
+
+@inline priv fn get32(at: u64) -> u32 needs { Sys } { let b = [0u8; 4]; let _ = Sys.load(mut b, at, 4); std.bytes.load_u32_le(b, 0) }
+@inline priv fn put32(at: u64, v: u32) needs { Sys } {
+    let b = [v.to_u8(), (v >> 8).to_u8(), (v >> 16).to_u8(), (v >> 24).to_u8()]
+    let _ = Sys.store(at, b, 4)
+}
+
+priv fn open_lane() -> Lane needs { Sys } fails { std.os.Errno } {
+    let p = Sys.mmap(0, 4096, RW, ANON, -1, 0)
+    if p == MAP_FAILED { fail std.os.Errno { code: ENOMEM } }
+    defer { let _ = Sys.munmap(p, 4096) }
+    let fd = Sys.uring_setup(SETUP, DEPTH, p)?.to_i32()
+    errdefer { let _ = Sys.close(fd) }
+    let sq = get32(p)
+    let cq = get32(p + 4)
+    let ring_len = std.num.max(get32(p + 64) + sq * 4, get32(p + 100) + cq * 16).to_u64()
+    let sqes_len = sq.to_u64() * 64
+    let ring = Sys.mmap(0, ring_len, RW, SHARED, fd, 0)
+    let sqes = Sys.mmap(0, sqes_len, RW, SHARED, fd, SQES)
+    let buf = Sys.mmap(0, LANE, RW, ANON, -1, 0)
+    if ring == MAP_FAILED || sqes == MAP_FAILED || buf == MAP_FAILED { fail std.os.Errno { code: ENOMEM } }
+    let order = ring + get32(p + 64).to_u64()
+    for i in 0..sq { put32(order + i.to_u64() * 4, i) }
+    Lane {
+        fd, ring, ring_len, sqes, sqes_len,
+        sq_tail: ring + get32(p + 44).to_u64(), sq_mask: sq - 1,
+        cq_head: ring + get32(p + 80).to_u64(), cq_tail: ring + get32(p + 84).to_u64(), cq_mask: cq - 1,
+        cqes: ring + get32(p + 100).to_u64(),
+        tail: 0, head: 0, buf, used: 0, pieces: [], slices: [],
+    }
+}
+priv fn close_lane(move l: Lane) needs { Sys } {
+    let _ = Sys.munmap(l.buf, LANE)
+    let _ = Sys.munmap(l.sqes, l.sqes_len)
+    let _ = Sys.munmap(l.ring, l.ring_len)
+    let _ = Sys.close(l.fd)
+}
+
+/// Adds a request for `len` bytes of buffer, which the caller has checked are free.
+priv fn push(mut l: Lane, f: Open, off: u64, len: u64, need: u64) {
+    l.pieces.push(Piece { fd: f.direct, plain: f.plain, off, buf: l.buf + l.used, len, need, file: f.n })
+    l.used += len
+}
+priv fn fits(l: Lane, len: u64) -> bool { l.pieces.len() < DEPTH.to_u64() && l.used + len <= LANE }
+priv fn reset(mut l: Lane) { l.used = 0; l.pieces.clear(); l.slices.clear() }
+
+/// Runs every piece and returns when none is in flight. On failure the first bad piece is reported,
+/// but all have ended, so the buffer is free again either way.
+@overflow(wrap)
+priv fn run(mut l: Lane, op: u8) needs { Sys } fails { Fault } {
+    let n = l.pieces.len().to_u32()
+    if n == 0 { return }
+    if n == 1 {
+        // Alone, a request gains nothing from the ring and makes a commit about 12% slower.
+        let p = l.pieces[0]
+        let got = try { if op == OP_READ { Sys.pread(p.fd, p.buf, p.len, p.off.to_i64())? } else { Sys.pwrite_at(p.fd, p.buf, p.len, p.off.to_i64())? } } catch {
+            std.os.Errno { code } => if code == EINTR { 0 } else { fail Fault { code, file: p.file, at: p.off } }
+        }
+        finish(p, op, got.to_u64())?
+        return
+    }
+    for i in 0..n {
+        let p = l.pieces[i.to_u64()]
+        let e = [0u8; 64]
+        e[0] = op
+        std.bytes.store_u32_le_slice(mut e, 4, p.fd.to_u32())
+        std.bytes.store_u64_le_slice(mut e, 8, p.off)
+        std.bytes.store_u64_le_slice(mut e, 16, p.buf)
+        std.bytes.store_u32_le_slice(mut e, 24, p.len.to_u32())
+        std.bytes.store_u64_le_slice(mut e, 32, i.to_u64())
+        let _ = Sys.store(l.sqes + ((l.tail + i) & l.sq_mask).to_u64() * 64, e, 64)
+    }
+    put32(l.sq_tail, l.tail + n)
+    let sent: u32 = 0
+    let done: u32 = 0
+    let bad: Option<Fault> = .None
+    while done < sent || sent < n && bad is .None {
+        let more = if bad is .None { n - sent } else { 0 }
+        try { sent += Sys.uring_enter(ENTER, l.fd.to_u32(), more, sent + more - done, GETEVENTS, 0, 0)?.to_u32() } catch {
+            std.os.Errno { code } => if code != EINTR && code != EAGAIN && code != EBUSY { bad = .Some(Fault { code, file: l.pieces[0].file, at: l.pieces[0].off }) }
+        }
+        let tail = get32(l.cq_tail)
+        while l.head != tail {
+            let c = [0u8; 16]
+            let _ = Sys.load(mut c, l.cqes + (l.head & l.cq_mask).to_u64() * 16, 16)
+            l.head += 1
+            done += 1
+            let p = l.pieces[std.bytes.load_u64_le(c, 0)]
+            let res = std.bytes.load_u32_le(c, 8).to_i32()
+            try { if res < 0 && res != -EINTR && res != -EAGAIN { fail Fault { code: -res, file: p.file, at: p.off } }; finish(p, op, std.num.max(res, 0).to_u64())? } catch {
+                e => if bad is .None { bad = .Some(e) }
+            }
+        }
+        put32(l.cq_head, l.head)
+    }
+    // Entries the kernel never took are withdrawn.
+    l.tail += sent
+    put32(l.sq_tail, l.tail)
+    if bad is .Some(e) { fail e }
+}
+
+/// Moves what a short transfer left, through the page cache because the rest may be unaligned.
+priv fn finish(p: Piece, op: u8, moved: u64) needs { Sys } fails { Fault } {
+    let got = moved
+    while got < p.need {
+        let left = p.need - got
+        let off = (p.off + got).to_i64()
+        let n = try {
+            if op == OP_READ { Sys.pread(p.plain, p.buf + got, left, off)? } else { Sys.pwrite_at(p.plain, p.buf + got, left, off)? }
+        } catch { std.os.Errno { code } => if code == EINTR { continue } else { fail Fault { code, file: p.file, at: p.off } } }
+        if n <= 0 { fail Fault { code: if op == OP_READ { ENDED } else { EIO }, file: p.file, at: p.off + got } }
+        got += n.to_u64()
+    }
+}

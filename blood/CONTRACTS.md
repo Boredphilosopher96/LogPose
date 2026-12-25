@@ -116,7 +116,8 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - `Wal.open` writes the last group again and syncs it, so a restarted process never acts on a group that a later power cut removes.
 - Positions count bytes. `Wal.open(from)` fails `Corrupt` if the file holding `from` is missing, so trim only to the lowest position in any durable manifest, and open from that.
 - Committers of different collections call `lp.wal.Log`, which puts everything that arrives during one sync into the next group.
-- Proof: `lp.disk_sim` with a power cut during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
+- `lp.disk_os.Os` needs `lp.disk_os.Sys`, its C calls, which `main` provides. Whole blocks bypass the page cache, so write in 4 KiB blocks. A file is closed only after its last reader is done.
+- Proof: `lp.disk_os` answers random calls as `lp.disk_sim` does, and the log survives a power cut in `lp.disk_sim` during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
 
 ### unit
 
