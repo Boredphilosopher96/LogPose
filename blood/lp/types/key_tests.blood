@@ -107,6 +107,32 @@ test "decode accepts only what encode writes, and never traps" {
     }
 }
 
+test "a prefix range holds exactly the strings that start with the prefix" {
+    verify.property(seed: 8, trials: 20000) { mut t =>
+        let first = pick_i64(mut t)
+        let p = pick_str(mut t)
+        let s = if t.bool() { "$p${pick_str(mut t)}" } else { pick_str(mut t) }
+        let .Ok(lo) = try enc([.I64(first), .Str(p.clone())]) else { return false }
+        lo.truncate(lo.len() - 2)
+        let hi = std.bytes.Bytes.new()
+        let ends = lp.types.prefix_end(lo, mut hi)
+        let .Ok(key) = try enc([.I64(first), .Str(s.clone())]) else { return false }
+        let inside = std.bytes.cmp(key, lo) != .Less && (!ends || std.bytes.cmp(key, hi) == .Less)
+        inside == s.starts_with(p)
+    }
+}
+
+test "a prefix of only ff bytes, or none, has no end" {
+    let out = std.bytes.Bytes.new()
+    assert !lp.types.prefix_end([], mut out)
+    assert !lp.types.prefix_end([0xffu8, 0xffu8], mut out)
+    assert out.is_empty()
+}
+
+test "decode refuses the bytes that negative zero would have" {
+    assert (try lp.types.decode_key([0x7fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [.F64])) is .Err(.Corrupt { .. })
+}
+
 test "values without an order are refused and leave the output alone" {
     let nan = 0.0 / 0.0
     let bad: Vec<lp.types.Value> = [.F64(nan), .Null, .Bytes([1u8]), .Json("1"), .List([]), .Vector([1.0f32]), .Sparse { dims: [1u32], weights: [1.0f32] }]

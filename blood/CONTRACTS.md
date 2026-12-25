@@ -50,7 +50,7 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 ### types
 
 - Byte order of `encode_key` equals value order, for tuples of the same kinds. `decode_key` inverts it and accepts nothing else. `-0.0` equals `0.0`; NaN is refused at validation.
-- Only the `Scalar` kinds can be a key or an index term. The byte layout is in the comment on `encode_key`, with the rule for turning a string prefix into a range.
+- Only the `Scalar` kinds can be a key or an index term. The byte layout is in the comment on `encode_key`. `prefix_end` turns a string prefix into a range.
 - Proof: property test over random tuples, including empty strings, embedded zero bytes and integer limits.
 
 ### rowset
@@ -145,7 +145,7 @@ Work in one lane does not touch another lane's files.
 | H | Benchmarks against Milvus and Cassandra | now | one command reruns every comparison |
 | I | `tindex` | now | results equal the full scorer; ranked queries beat Milvus on the same text |
 
-Lane B lands `encode_key` and `RowSet` first, because D, E and F use them. The bodies here already work, slowly, for `RowSet` and the kernels.
+Lane B lands `encode_key` and `RowSet` first, because D, E and F use them. The kernels here already work, slowly.
 
 ## Targets for lane C and F
 

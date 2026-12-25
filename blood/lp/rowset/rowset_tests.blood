@@ -83,13 +83,15 @@ test "random operations agree with a set of row numbers" {
                     for i in 0..64u32 { if (bits >> i.to_u64()) & 1 == 1 && from + i < rows { next.insert(from + i) } }
                 },
                 _ => {
-                    // The last word is all ones, so bits past the end must be dropped.
-                    let bytes = std.bytes.Bytes.zeroed(o.words().len * 8)
-                    let last = o.words().len - 1
-                    bytes.put_u64_le(last * 8, std.u64.MAX)
-                    s.or_bytes(bytes)
+                    let bytes = std.bytes.Bytes.new()
                     for r in model.items_view() { next.insert(r) }
-                    for r in (last * 64).to_u32()..rows { next.insert(r) }
+                    for w in 0..o.words().len {
+                        // Bits past the end are often set here, and must be dropped.
+                        let bits = if w % 64 < 2 || w + 1 == o.words().len { t.draw<u64>() } else { 0u64 }
+                        bytes.push_u64_le(bits)
+                        for i in 0..64u64 { if (bits >> i) & 1 == 1 && w * 64 + i < rows.to_u64() { next.insert((w * 64 + i).to_u32()) } }
+                    }
+                    s.or_bytes(bytes)
                 },
             }
             model = next
