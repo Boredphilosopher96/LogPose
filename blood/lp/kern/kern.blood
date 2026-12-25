@@ -1,27 +1,244 @@
 /// SIMD kernels. Each public kernel has a `scalar_` twin, and a test compares them on random input.
 /// The twin is the specification.
+///
+/// Every width is fixed at 256 bits or written lane by lane, so results are the same bits whatever
+/// CPU the build targets. Codes written on one machine can be merged on another.
 namespace lp.kern
 
+priv const LANES: u64 = 32
+
 /// Squared L2 distance. Lengths are equal.
-pub fn l2(a: [f32], b: [f32]) -> f32 requires a.len == b.len { scalar_l2(a, b) }
-pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len { scalar_dot(a, b) }
-pub fn scalar_l2(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
-    let s = 0.0f32
-    for i in 0..a.len { let d = a[i] - b[i]; s = s + d * d }
+pub fn l2(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + LANES <= a.len {
+        let x0 = std.simd.f32x8.load_slice(a, i) - std.simd.f32x8.load_slice(b, i)
+        let x1 = std.simd.f32x8.load_slice(a, i + 8) - std.simd.f32x8.load_slice(b, i + 8)
+        let x2 = std.simd.f32x8.load_slice(a, i + 16) - std.simd.f32x8.load_slice(b, i + 16)
+        let x3 = std.simd.f32x8.load_slice(a, i + 24) - std.simd.f32x8.load_slice(b, i + 24)
+        s0 = x0.fma(x0, s0)
+        s1 = x1.fma(x1, s1)
+        s2 = x2.fma(x2, s2)
+        s3 = x3.fma(x3, s3)
+        i += LANES
+    }
+    let s = ((s0 + s1) + (s2 + s3)).reduce_add()
+    while i < a.len {
+        let d = a[i] - b[i]
+        s += d * d
+        i += 1
+    }
     s
 }
+
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + LANES <= a.len {
+        s0 = std.simd.f32x8.load_slice(a, i).fma(std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.load_slice(a, i + 8).fma(std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.load_slice(a, i + 16).fma(std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.load_slice(a, i + 24).fma(std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += LANES
+    }
+    let s = ((s0 + s1) + (s2 + s3)).reduce_add()
+    while i < a.len {
+        s += a[i] * b[i]
+        i += 1
+    }
+    s
+}
+
+pub fn scalar_l2(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
+    let s = 0.0f32
+    for i in 0..a.len {
+        let d = a[i] - b[i]
+        s = s + d * d
+    }
+    s
+}
+
 pub fn scalar_dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
     let s = 0.0f32
     for i in 0..a.len { s = s + a[i] * b[i] }
     s
 }
+
+/// Dot product of unsigned and signed bytes. Fast only when `BLOOD_CPU` names a CPU with VNNI.
+@overflow(wrap)
+pub fn dot_u8i8(a: [u8], b: [i8]) -> i32 requires a.len == b.len {
+    let s0 = std.simd.i32x16.splat(0)
+    let s1 = s0
+    let i: u64 = 0
+    while i + 128 <= a.len {
+        s0 = std.simd.u8x64.usdot(s0, std.simd.u8x64.load_slice(a, i), std.simd.i8x64.load_slice(b, i))
+        s1 = std.simd.u8x64.usdot(s1, std.simd.u8x64.load_slice(a, i + 64), std.simd.i8x64.load_slice(b, i + 64))
+        i += 128
+    }
+    let s = (s0 + s1).reduce_add()
+    while i < a.len {
+        s += a[i].to_i32() * b[i].to_i32()
+        i += 1
+    }
+    s
+}
+
+pub fn scalar_dot_u8i8(a: [u8], b: [i8]) -> i32 requires a.len == b.len {
+    let s: i32 = 0
+    for i in 0..a.len { s += a[i].to_i32() * b[i].to_i32() }
+    s
+}
+
+/// Dot product of packed 4-bit numbers and signed bytes. In each run of 64 bytes, byte `i` holds
+/// number `i` in its low half and number `64 + i` in its high half, so a run unpacks in two steps.
+@overflow(wrap)
+pub fn dot_u4i8(a: [u8], b: [i8]) -> i32 requires a.len % 64 == 0 && b.len == 2 * a.len {
+    let s0 = std.simd.i32x16.splat(0)
+    let s1 = s0
+    let low = std.simd.u8x64.splat(15)
+    let four = std.simd.u8x64.splat(4)
+    let i: u64 = 0
+    while i + 64 <= a.len {
+        let x = std.simd.u8x64.load_slice(a, i)
+        s0 = std.simd.u8x64.usdot(s0, x & low, std.simd.i8x64.load_slice(b, 2 * i))
+        s1 = std.simd.u8x64.usdot(s1, (x >> four) & low, std.simd.i8x64.load_slice(b, 2 * i + 64))
+        i += 64
+    }
+    (s0 + s1).reduce_add()
+}
+
+pub fn scalar_dot_u4i8(a: [u8], b: [i8]) -> i32 requires a.len % 64 == 0 && b.len == 2 * a.len {
+    let s: i32 = 0
+    for i in 0..a.len {
+        let at = i / 64 * 128 + i % 64
+        s += (a[i] & 15).to_i32() * b[at].to_i32() + (a[i] >> 4).to_i32() * b[at + 64].to_i32()
+    }
+    s
+}
+
+/// Walsh-Hadamard transform in place, unscaled: applying it twice multiplies by `x.len`, which is a
+/// power of two. Only adds and subtracts, in a fixed order, so every CPU gives the same bits.
+pub fn hadamard(mut x: [f32]) requires x.len > 0 && x.len & (x.len - 1) == 0 {
+    if x.len < 8 {
+        scalar_hadamard(mut x)
+        return
+    }
+    let i: u64 = 0
+    while i + 8 <= x.len {
+        let a = std.simd.f32x8.load_slice(x, i).to_array()
+        let b0 = a[0] + a[1]
+        let b1 = a[0] - a[1]
+        let b2 = a[2] + a[3]
+        let b3 = a[2] - a[3]
+        let b4 = a[4] + a[5]
+        let b5 = a[4] - a[5]
+        let b6 = a[6] + a[7]
+        let b7 = a[6] - a[7]
+        let c0 = b0 + b2
+        let c1 = b1 + b3
+        let c2 = b0 - b2
+        let c3 = b1 - b3
+        let c4 = b4 + b6
+        let c5 = b5 + b7
+        let c6 = b4 - b6
+        let c7 = b5 - b7
+        std.simd.f32x8.from_array([c0 + c4, c1 + c5, c2 + c6, c3 + c7, c0 - c4, c1 - c5, c2 - c6, c3 - c7]).store_slice(mut x, i)
+        i += 8
+    }
+    let half: u64 = 8
+    while half < x.len {
+        let from: u64 = 0
+        while from < x.len {
+            let j = from
+            while j < from + half {
+                let a = std.simd.f32x8.load_slice(x, j)
+                let b = std.simd.f32x8.load_slice(x, j + half)
+                (a + b).store_slice(mut x, j)
+                (a - b).store_slice(mut x, j + half)
+                j += 8
+            }
+            from += 2 * half
+        }
+        half = 2 * half
+    }
+}
+
+pub fn scalar_hadamard(mut x: [f32]) requires x.len > 0 && x.len & (x.len - 1) == 0 {
+    let half: u64 = 1
+    while half < x.len {
+        for i in 0..x.len {
+            if (i / half) % 2 == 0 {
+                let a = x[i]
+                let b = x[i + half]
+                x[i] = a + b
+                x[i + half] = a - b
+            }
+        }
+        half = 2 * half
+    }
+}
+
 /// Bytes of one 1-bit code block: 32 rows, `dim` rounded up to 64 bits each.
 pub fn block_bytes(dim: u32) -> u64 { ((dim.to_u64() + 63) / 64) * 8 * 32 }
+
+/// The same 16 bytes in both halves, because `swizzle` looks up each half on its own.
+@inline(always)
+priv fn both(v: simd<u8, 16>) -> simd<u8, 32> {
+    let a = v.to_array()
+    std.simd.u8x32.from_array([
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+    ])
+}
+
+/// Byte pairs read as 16-bit lanes, low byte first.
+@inline(always)
+priv fn pairs(v: simd<u8, 32>) -> simd<u16, 16> {
+    let a = v.to_array()
+    std.simd.u16x16.load(a, 0)
+}
+
 /// Sums the 4-bit lookup table `lut` over one block of 32 codes, giving one u16 per row.
 /// `lut` holds 16 bytes per 4 dimensions. Entries are scaled so no sum exceeds 65,535.
-pub fn scan32(lut: [u8], block: [u8], mut out: [u16]) requires out.len == 32 && lut.len == block.len {
-    for r in 0..32u64 { out[r] = scalar_scan1(lut, block, r) }
+///
+/// Rows sit in alternate bytes of 16-bit lanes. `odd` adds the high bytes alone. `all` adds whole
+/// lanes, which is the even sum plus 256 times the odd one, modulo 65,536, so a subtraction at the
+/// end recovers it. That saves a mask per lookup.
+@overflow(wrap)
+pub fn scan32(lut: [u8], block: [u8], mut out: [u16]) requires out.len == 32 && lut.len == block.len && block.len % 32 == 0 {
+    let all0 = std.simd.u16x16.splat(0)
+    let all1 = all0
+    let odd0 = all0
+    let odd1 = all0
+    let low = std.simd.u8x32.splat(15)
+    let four = std.simd.u8x32.splat(4)
+    let eight = std.simd.u16x16.splat(8)
+    let i: u64 = 0
+    while i + 32 <= block.len {
+        let c = std.simd.u8x32.load(block, i)
+        let x = pairs(both(std.simd.u8x16.load(lut, i)).swizzle(c & low))
+        let y = pairs(both(std.simd.u8x16.load(lut, i + 16)).swizzle((c >> four) & low))
+        all0 = all0 + x
+        odd0 = odd0 + (x >> eight)
+        all1 = all1 + y
+        odd1 = odd1 + (y >> eight)
+        i += 32
+    }
+    let odd = odd0 + odd1
+    let even = (all0 + all1 - (odd << eight)).to_array()
+    let odds = odd.to_array()
+    for k in 0..16u64 {
+        out[2 * k] = even[k]
+        out[2 * k + 1] = odds[k]
+    }
 }
+
 /// Row `r`'s sum. Byte `32 * g + r` packs nibble group `2g` (low) and `2g + 1` (high).
 pub fn scalar_scan1(lut: [u8], block: [u8], r: u64) -> u16 {
     let s = 0u16
