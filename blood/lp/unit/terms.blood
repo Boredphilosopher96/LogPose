@@ -429,8 +429,7 @@ fn field_of(f: lp.types.Filter) -> Option<lp.types.FieldId> {
         .True | .And(_) | .Or(_) | .Not(_) => .None,
     }
 }
-/// Whether one row, given as the schema's fields in order, matches `f`. The slow twin of `Unit.select`,
-/// and the check for unindexed conditions on a few candidates.
+/// Whether one row, given as the schema's fields in order, matches `f`. The slow twin of `Unit.select`.
 pub fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error } {
     match f {
         .True => true,
