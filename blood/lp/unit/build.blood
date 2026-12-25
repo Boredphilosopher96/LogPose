@@ -30,11 +30,6 @@ priv fn has_index(f: lp.types.Field) -> bool {
 priv fn has_scores(f: lp.types.Field) -> bool {
     match f.kind { .Sparse => !(f.indexing is .None), .Str => f.indexing is .Words, _ => false }
 }
-fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
-    for f in s.fields {
-        if f.kind is .Vector { .. } { fail .Invalid { why: "units do not store vector fields yet" } }
-    }
-}
 fn check_rows(n: u64) fails { lp.types.Error } {
     if n > lp.keymap.MAX_ROWS.to_u64() { fail .Invalid { why: "too many rows for one unit" } }
 }
@@ -42,7 +37,7 @@ fn check_rows(n: u64) fails { lp.types.Error } {
 fn Builder.new(s: lp.types.Schema, rows: u32, file: Option<lp.disk.File>) -> Builder {
     let b = Builder { sink: Sink.new(file), rows, done: 0, fields: s.fields.clone(), columns: [], nulls: [], terms: [], scored: [], blocks: [0] }
     for f in s.fields {
-        b.columns.push(Column { id: f.id, kind: f.kind, nulls: 0, null_rows: .None })
+        b.columns.push(Column { id: f.id, kind: f.kind, nulls: 0, null_rows: .None, nodes: [] })
         b.nulls.push(lp.rowset.RowSet.empty(rows))
         b.terms.push(Terms.new())
         b.scored.push(Scored { postings: [], lengths: [] })
@@ -51,6 +46,7 @@ fn Builder.new(s: lp.types.Schema, rows: u32, file: Option<lp.disk.File>) -> Bui
     b
 }
 /// Appends the next block: for each field, the values of the same `BLOCK_ROWS` rows (fewer in the last).
+/// Vectors are stored apart, so for a vector field any value but null says that the row has one.
 fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types.Error } {
     let rows = if values.len == 0 { 0u64 } else { values[0].len() }
     let start = b.sink.buf.len()
@@ -60,7 +56,7 @@ fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types
         // Wraps past 4 GiB, which fails below.
         let at = (b.sink.buf.len() - start) & 0xffff_ffff
         b.sink.buf.put_u32_le(start + 4 * c, at.to_u32())
-        lp.codec.encode(values[c], mut b.sink.buf)?
+        if !(b.fields[c].kind is .Vector { .. }) { lp.codec.encode(values[c], mut b.sink.buf)? }
         for i in 0..rows {
             let row = b.done + i.to_u32()
             if is_null(values[c][i])? {
@@ -104,11 +100,11 @@ fn Scored.add(mut s: Scored, v: lp.types.Value, row: u32) {
     }
 }
 
-/// Writes everything that follows the blocks. `keys` are in row order and ascend.
-fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys) -> Unit fails { lp.types.Error } {
+/// Writes everything that follows the blocks and vectors. `keys` are in row order. `by_key` lists the rows in
+/// key order when that is another.
+fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys, by_key: Option<Vec<u32>>) -> Unit fails { lp.types.Error } {
     let Builder { sink, rows, fields, columns, nulls, terms, scored, blocks, .. } = move b
     let s = move sink
-    s.end()
 
     let width = keys.width()
     s.begin(.KeyOrder, NO_FIELD)
@@ -119,6 +115,11 @@ fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys) -> Unit fail
     }
     s.buf.push_bytes(keys.bytes)
     s.end()
+    if by_key is .Some(of) {
+        s.begin(.ByKey, NO_FIELD)
+        for row in of { s.buf.push_u32_le(row) }
+        s.end()
+    }
 
     for c in 0..fields.len() {
         if has_index(fields[c]) {
@@ -142,11 +143,10 @@ fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys) -> Unit fail
 /// Builds a unit in memory. The caller has checked that every row fits the schema. Keys are distinct. Input that is already in `encode_key` order keeps its
 /// order: `rows[i]` becomes row `i`. Vector rows are filed under `ROOT`: routing is left to the first
 /// merge, so a commit never pays for it.
-pub fn build(p: Plan, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit fails { lp.types.Error } {
-    check_schema(p.schema)?
+pub fn build(s: lp.types.Schema, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit fails { lp.types.Error } {
     check_rows(rows.len)?
     let at: Vec<u64> = []
-    for k in p.schema.key { at.push(place_of(p.schema, k)?) }
+    for k in s.key { at.push(place_of(s, k)?) }
     let keys = Keys.new()
     let key: Vec<lp.types.Value> = []
     for row in rows {
@@ -165,16 +165,20 @@ pub fn build(p: Plan, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit 
         keys = move moved
         for i in 1..rows.len { if std.bytes.eq(keys.key(i - 1), keys.key(i)) { fail .Invalid { why: "two rows share a key" } } }
     }
-    let b = Builder.new(p.schema, rows.len.to_u32(), .None)
+    let b = Builder.new(s, rows.len.to_u32(), .None)
     let from: u64 = 0
     while from < rows.len {
         let to = std.num.min(from + BLOCK_ROWS.to_u64(), rows.len)
-        let values: Vec<Vec<lp.types.Value>> = Vec.from_fn(p.schema.fields.len()) { c => Vec.from_fn(to - from) { i => rows[order[from + i].to_u64()][c].clone() } }
+        let values: Vec<Vec<lp.types.Value>> = Vec.from_fn(s.fields.len()) { c => Vec.from_fn(to - from) { i => stand_in(rows[order[from + i].to_u64()][c]) } }
         b.block(values)?
         from = to
     }
-    Builder.finish(move b, id, keys)?
+    b.sink.end()
+    for c in 0..s.fields.len() { if spec_at(s.fields[c].id, s.fields[c].kind) is .Some(spec) { b.new_vectors(c, spec, rows, order) } }
+    Builder.finish(move b, id, keys, .None)?
 }
+/// A value for `Builder.block`, which has no use for the numbers of a vector.
+priv fn stand_in(v: lp.types.Value) -> lp.types.Value { if v is .Vector(_) { .Bool(true) } else { v.clone() } }
 priv fn place_of(s: lp.types.Schema, id: lp.types.FieldId) -> u64 fails { lp.types.Error } {
     for i in 0..s.fields.len() { if s.fields[i].id == id { return i } }
     fail .Invalid { why: "a key field is not in the schema" }
