@@ -1,4 +1,21 @@
 /// Column pages of up to 1,024 rows. Every encoding answers a single row without decoding the page.
+///
+/// A page holds one field. `Bool`, `I64`, `Time` and `F64` values become words: `u64`s in the order of
+/// the values. All other kinds become byte strings. An encoding then works on one of these two forms:
+///
+/// | Encoding | Words | Byte strings |
+/// | --- | --- | --- |
+/// | `Plain` | 8 bytes each | end offsets, then the bytes |
+/// | `Packed` | distance from the smallest, in `width` bits | not used |
+/// | `Dict` | sorted distinct words, then a code of `width` bits per row | sorted distinct strings, then codes |
+/// | `Const` | the one word, in the header | the one string |
+///
+/// Dictionaries are sorted, so every comparison becomes a range of codes, and one loop scans them all.
+///
+/// Bytes, little-endian: a header of 16, a bitmap of the rows that are not null (left out when none is),
+/// then the encoding's part. Header: encoding, tag, rows `u16`, width, flags, distinct `u16`, base `u64`.
+/// End offsets are 2 bytes each when the strings are shorter than 64 KiB together, otherwise 4. Packed
+/// numbers are followed by 8 zero bytes, so that each can be read with one 8-byte load.
 namespace lp.codec
 
 pub const PAGE_ROWS: u64 = 1024
@@ -6,9 +23,523 @@ pub const PAGE_ROWS: u64 = 1024
 @derive(Copy, Eq, Show) @repr(u8) pub enum Encoding { Plain, Packed, Dict, Const }
 
 /// Encodes `values` (one field, at most `PAGE_ROWS`) with the smallest encoding and appends the page.
-pub fn encode(values: [lp.types.Value], mut out: std.bytes.Bytes) fails { lp.types.Error } { let _ = values.len; let _ = out.len(); fail .Invalid { why: "todo" } }
-pub fn get(page: [u8], row: u32) -> lp.types.Value fails { lp.types.Error } { let _ = page.len; let _ = row; fail .Invalid { why: "todo" } }
-/// Sets `first + i` in `out` for each row `i` of the page where `value <op> arg` holds.
+/// Nulls are allowed anywhere. NaN, a dense vector, a nested list and mixed kinds fail `Invalid`, and
+/// then `out` is as it was before the call.
+pub fn encode(values: [lp.types.Value], mut out: std.bytes.Bytes) fails { lp.types.Error } {
+    if values.len > PAGE_ROWS { fail .Invalid { why: "a page holds at most 1024 rows" } }
+    let tag = NULL
+    let nulls = false
+    for i in 0..values.len {
+        let t = tag_of(values[i])?
+        if t == NULL { nulls = true }
+        else if tag == NULL { tag = t }
+        else if tag != t { fail .Invalid { why: "a page holds values of one kind" } }
+    }
+    if tag == NULL {
+        put_header(mut out, .Const, NULL, values, 0, 0, 0)
+        return
+    }
+    if is_word(tag) { encode_words(values, tag, nulls, mut out)? } else { encode_strings(values, tag, nulls, mut out)? }
+}
+
+/// The value of `row`, exactly as it was encoded.
+pub fn get(page: [u8], row: u32) -> lp.types.Value fails { lp.types.Error } {
+    let p = open(page)?
+    let r = row.to_u64()
+    if r >= p.rows { fail .Invalid { why: "no such row in the page" } }
+    if p.tag == NULL || !present(p, r) { return .Null }
+    if is_word(p.tag) {
+        let w = match p.encoding {
+            .Const => p.base,
+            .Plain => std.bytes.load_u64_le(p.body, r * 8),
+            .Packed => {
+                let d = unpack(p.codes, p.width, r)
+                if d > std.u64.MAX - p.base { fail corrupt("base") }
+                p.base + d
+            },
+            .Dict => std.bytes.load_u64_le(p.body, code(p, r)? * 8),
+        }
+        return from_word(p.tag, w)?
+    }
+    let bytes = match p.encoding { .Dict => string_at(p, code(p, r)?)?, .Const => string_at(p, 0)?, _ => string_at(p, r)? }
+    from_bytes(p.tag, bytes)?
+}
+
+/// Sets `first + i` in `out` for each row `i` of the page where `value <op> arg` holds. A null row is
+/// never set, not even for `Ne`. `arg` has the page's kind, which is a scalar or `Bytes`. Does not allocate.
 pub fn select(page: [u8], op: lp.types.Cmp, arg: lp.types.Value, first: u32, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
-    let _ = page.len; let _ = op; let _ = arg is .Null; let _ = first; let _ = lp.rowset.RowSet.rows(out); fail .Invalid { why: "todo" }
+    let p = open(page)?
+    if first.to_u64() + p.rows > out.rows().to_u64() { fail .Invalid { why: "the page ends past the row set" } }
+    if p.tag == NULL { return }
+    if tag_of(arg)? != p.tag || p.tag > BYTES { fail .Invalid { why: "a page is compared with a scalar of its own kind" } }
+    let ne = op == .Ne
+    if is_word(p.tag) {
+        let w = to_word(arg)?
+        // Zero has two words. `-0.0` is the one just below `0.0`.
+        let zero = p.tag == F64 && (w == SIGN || w == SIGN - 1)
+        let range = word_range(op, if zero { SIGN - 1 } else { w }, if zero { SIGN } else { w })
+        match p.encoding {
+            .Const => put_all(p, first, (range is .Some(s) && p.base >= s.lo && p.base <= s.hi) != ne, mut out),
+            .Plain => scan(p, p.body, 64, range, ne, first, mut out),
+            .Packed => scan(p, p.codes, p.width, range.and_then() { move s => below_base(s, p.base) }, ne, first, mut out),
+            .Dict => {
+                let codes: Option<Span> = if range is .Some(s) { span(words_below(p, s.lo, false), words_below(p, s.hi, true)) } else { .None }
+                scan(p, p.codes, p.width, codes, ne, first, mut out)
+            },
+        }
+        return
+    }
+    let key: [u8] = match arg { .Str(v) => v, .Bytes(v) => v, _ => fail .Invalid { why: "a page is compared with a scalar of its own kind" } }
+    match p.encoding {
+        .Const => put_all(p, first, holds(op, std.bytes.cmp(string_at(p, 0)?, key)), mut out),
+        .Dict => {
+            let below = strings_below(p, key, false)?
+            let up_to = strings_below(p, key, true)?
+            let codes = match op {
+                .Eq | .Ne => span(below, up_to),
+                .Lt => span(0, below),
+                .Le => span(0, up_to),
+                .Gt => span(up_to, p.count),
+                .Ge => span(below, p.count),
+            }
+            scan(p, p.codes, p.width, codes, ne, first, mut out)
+        },
+        _ => {
+            for r in 0..p.rows {
+                if present(p, r) && holds(op, std.bytes.cmp(string_at(p, r)?, key)) { out.set(first + r.to_u32()) }
+            }
+        },
+    }
+}
+
+// Tags are part of the file format, as encodings are.
+priv const NULL: u8 = 0
+priv const BOOL: u8 = 1
+priv const I64: u8 = 2
+priv const TIME: u8 = 3
+priv const F64: u8 = 4
+priv const STR: u8 = 5
+priv const BYTES: u8 = 6
+priv const JSON: u8 = 7
+priv const LIST: u8 = 8
+priv const SPARSE: u8 = 9
+
+priv const HEADER: u64 = 16
+priv const HAS_NULLS: u8 = 1
+/// Wider numbers do not fit one 8-byte load at every bit offset.
+priv const MAX_PACKED: u64 = 56
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+
+priv fn corrupt(what: str) -> lp.types.Error { .Corrupt { at: "column page: $what" } }
+
+priv fn tag_of(v: lp.types.Value) -> u8 fails { lp.types.Error } {
+    match v {
+        .Null => NULL, .Bool(_) => BOOL, .I64(_) => I64, .Time(_) => TIME, .F64(_) => F64, .Str(_) => STR,
+        .Bytes(_) => BYTES, .Json(_) => JSON, .List(_) => LIST, .Sparse { .. } => SPARSE,
+        .Vector(_) => fail .Invalid { why: "dense vectors are not stored in column pages" },
+    }
+}
+@inline priv fn is_word(tag: u8) -> bool { tag >= BOOL && tag <= F64 }
+
+/// Keeps the order of the values and every bit of them, `-0.0` included.
+priv fn to_word(v: lp.types.Value) -> u64 fails { lp.types.Error } {
+    match v {
+        .Bool(b) => if b { 1u64 } else { 0u64 },
+        .I64(n) => n.to_u64() ^ SIGN,
+        .Time(n) => n.to_u64() ^ SIGN,
+        .F64(f) => {
+            if f.is_nan() { fail .Invalid { why: "NaN is not a value" } }
+            let bits = f.to_bits()
+            if bits & SIGN == 0 { bits ^ SIGN } else { ~bits }
+        },
+        _ => fail .Invalid { why: "not a number, time or bool" },
+    }
+}
+priv fn from_word(tag: u8, w: u64) -> lp.types.Value fails { lp.types.Error } {
+    match tag {
+        BOOL => { if w > 1 { fail corrupt("bool") }; .Bool(w == 1) },
+        I64 => .I64((w ^ SIGN).to_i64()),
+        TIME => .Time((w ^ SIGN).to_i64()),
+        _ => {
+            let f = std.f64.from_bits(if w & SIGN != 0 { w ^ SIGN } else { ~w })
+            if f.is_nan() { fail corrupt("f64") }
+            .F64(f)
+        },
+    }
+}
+
+/// Appends the bytes of a value that is not a word.
+priv fn put_bytes(v: lp.types.Value, mut out: std.bytes.Bytes) fails { lp.types.Error } {
+    match v {
+        .Str(s) => out.push_str(s),
+        .Json(s) => out.push_str(s),
+        .Bytes(b) => out.push_bytes(b),
+        .Sparse { dims, weights } => {
+            if dims.len() != weights.len() { fail .Invalid { why: "a sparse vector needs one weight per dimension" } }
+            for i in 0..dims.len() { out.push_u32_le(dims[i]) }
+            for i in 0..weights.len() { out.push_u32_le(weights[i].to_bits()) }
+        },
+        .List(items) => {
+            for i in 0..items.len() {
+                let tag = tag_of(items[i])?
+                if tag > STR { fail .Invalid { why: "a list holds scalars" } }
+                out.push_byte(tag)
+                if items[i] is .Str(s) {
+                    out.push_u32_le(s.len().to_u32())
+                    out.push_str(s)
+                } else if tag != NULL { out.push_u64_le(to_word(items[i])?) }
+            }
+        },
+        _ => fail .Invalid { why: "not a byte string" },
+    }
+}
+priv fn from_bytes(tag: u8, b: [u8]) -> lp.types.Value fails { lp.types.Error } {
+    match tag {
+        STR => .Str(text(b)?),
+        JSON => .Json(text(b)?),
+        BYTES => .Bytes(b.to_vec()),
+        SPARSE => {
+            if b.len % 8 != 0 { fail corrupt("sparse vector") }
+            let n = b.len / 8
+            let dims: Vec<u32> = Vec.with_capacity(n)
+            let weights: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                dims.push(std.bytes.load_u32_le(b, i * 4))
+                weights.push(std.f32.from_bits(std.bytes.load_u32_le(b, (n + i) * 4)))
+            }
+            .Sparse { dims, weights }
+        },
+        _ => {
+            let items: Vec<lp.types.Value> = []
+            let at: u64 = 0
+            while at < b.len {
+                let t = b[at]
+                at += 1
+                if t == NULL {
+                    items.push(.Null)
+                    continue
+                }
+                if t > STR { fail corrupt("list") }
+                let fixed: u64 = if t == STR { 4 } else { 8 }
+                if b.len - at < fixed { fail corrupt("list") }
+                if t == STR {
+                    let n = std.bytes.load_u32_le(b, at).to_u64()
+                    at += 4
+                    if b.len - at < n { fail corrupt("list") }
+                    items.push(.Str(text(b[at..at + n])?))
+                    at += n
+                } else {
+                    items.push(from_word(t, std.bytes.load_u64_le(b, at))?)
+                    at += 8
+                }
+            }
+            .List(items)
+        },
+    }
+}
+priv fn text(b: [u8]) -> str fails { lp.types.Error } { std.bytes.to_str(b) catch { std.Malformed { .. } => fail corrupt("text") } }
+
+priv fn put_header(mut out: std.bytes.Bytes, e: Encoding, tag: u8, values: [lp.types.Value], width: u64, count: u64, base: u64) {
+    let nulls = false
+    for i in 0..values.len { if values[i] is .Null { nulls = true } }
+    let flagged = nulls && tag != NULL
+    out.push_byte(match e { .Plain => 0u8, .Packed => 1u8, .Dict => 2u8, .Const => 3u8 })
+    out.push_byte(tag)
+    out.push_u16_le(values.len.to_u16())
+    out.push_byte(width.to_u8())
+    out.push_byte(if flagged { HAS_NULLS } else { 0u8 })
+    out.push_u16_le(count.to_u16())
+    out.push_u64_le(base)
+    if !flagged { return }
+    let at: u64 = 0
+    while at < values.len {
+        let bits: u64 = 0
+        for i in 0..std.num.min(64u64, values.len - at) { if !(values[at + i] is .Null) { bits = bits | (1u64 << i) } }
+        out.push_u64_le(bits)
+        at += 64
+    }
+}
+
+/// How many bits `n` needs.
+@inline priv fn bits_for(n: u64) -> u64 { 64 - n.leading_zeros() }
+@inline priv fn packed_bytes(rows: u64, width: u64) -> u64 { (rows * width + 7) / 8 + 8 }
+
+priv fn put_packed(nums: [u64], width: u64, mut out: std.bytes.Bytes) {
+    let end = out.len() + packed_bytes(nums.len, width)
+    let word: u64 = 0
+    let used: u64 = 0
+    for i in 0..nums.len {
+        word = word | (nums[i] << used)
+        used += width
+        while used >= 8 {
+            out.push_byte((word & 255).to_u8())
+            word = word >> 8
+            used -= 8
+        }
+    }
+    if used > 0 { out.push_byte(word.to_u8()) }
+    out.resize(end, 0u8)
+}
+/// Number `i` of `width` bits, `1..=MAX_PACKED`.
+@inline @overflow(wrap) priv fn unpack(b: [u8], width: u64, i: u64) -> u64 {
+    let bit = i * width
+    (std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & (0xffff_ffff_ffff_ffffu64 >> (64 - width))
+}
+
+priv fn encode_words(values: [lp.types.Value], tag: u8, nulls: bool, mut out: std.bytes.Bytes) fails { lp.types.Error } {
+    let words: Vec<u64> = Vec.with_capacity(values.len)
+    let dict: Vec<u64> = Vec.with_capacity(values.len)
+    for i in 0..values.len {
+        if values[i] is .Null { words.push(0u64); continue }
+        let w = to_word(values[i])?
+        words.push(w)
+        dict.push(w)
+    }
+    dict.sort()
+    dict.dedup()
+    let least = dict[0]
+    let n = dict.len()
+    if n == 1 {
+        put_header(mut out, .Const, tag, values, 0, 0, least)
+        return
+    }
+    // A null row packs as the smallest value, which its presence bit hides.
+    if nulls { for i in 0..words.len() { if values[i] is .Null { words[i] = least } } }
+    let width = bits_for(dict[n - 1] - least)
+    let code_width = bits_for(n - 1)
+    let plain = values.len * 8
+    let packed = if width <= MAX_PACKED { packed_bytes(values.len, width) } else { plain }
+    let coded = n * 8 + packed_bytes(values.len, code_width)
+    if packed < plain && packed <= coded {
+        put_header(mut out, .Packed, tag, values, width, 0, least)
+        for w in mut words { w = w - least }
+        put_packed(words, width, mut out)
+    } else if coded < plain {
+        put_header(mut out, .Dict, tag, values, code_width, n, 0)
+        for i in 0..n { out.push_u64_le(dict[i]) }
+        for w in mut words { w = first_at_least(dict, w) }
+        put_packed(words, code_width, mut out)
+    } else {
+        put_header(mut out, .Plain, tag, values, 0, 0, 0)
+        for i in 0..words.len() { out.push_u64_le(words[i]) }
+    }
+}
+priv fn first_at_least(sorted: [u64], w: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = sorted.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < w { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@derive(Copy) priv struct Piece { from: u64, to: u64 }
+
+priv fn encode_strings(values: [lp.types.Value], tag: u8, nulls: bool, mut out: std.bytes.Bytes) fails { lp.types.Error } {
+    let bytes = std.bytes.Bytes.new()
+    let pieces: Vec<Piece> = Vec.with_capacity(values.len)
+    let order: Vec<u32> = Vec.with_capacity(values.len)
+    for i in 0..values.len {
+        let from = bytes.len()
+        if !(values[i] is .Null) {
+            put_bytes(values[i], mut bytes)?
+            order.push(i.to_u32())
+        }
+        pieces.push(Piece { from, to: bytes.len() })
+    }
+    if bytes.len() > 0xffff_ffff { fail .Invalid { why: "a page holds at most 4 GiB" } }
+    let all = bytes.view_of()
+    order.sort_by() { (a: u32, b: u32) -> std.Ordering => std.bytes.cmp(all[pieces[a.to_u64()].from..pieces[a.to_u64()].to], all[pieces[b.to_u64()].from..pieces[b.to_u64()].to]) }
+    // `dict` holds one row per distinct string, in order. A null row keeps code 0.
+    let dict: Vec<Piece> = []
+    let codes: Vec<u64> = Vec.filled<u64>(values.len, 0u64)
+    let distinct: u64 = 0
+    for i in 0..order.len() {
+        let p = pieces[order[i].to_u64()]
+        let fresh = if dict.is_empty() { true } else { let q = dict[dict.len() - 1]; !std.bytes.eq(all[q.from..q.to], all[p.from..p.to]) }
+        if fresh {
+            dict.push(p)
+            distinct += p.to - p.from
+        }
+        codes[order[i].to_u64()] = dict.len() - 1
+    }
+    let n = dict.len()
+    if n == 1 {
+        put_header(mut out, .Const, tag, values, 0, 0, 0)
+        out.push_bytes(all[dict[0].from..dict[0].to])
+        return
+    }
+    let width = bits_for(n - 1)
+    let plain = values.len * end_size(all.len) + all.len
+    let coded = n * end_size(distinct) + distinct + packed_bytes(values.len, width)
+    if coded < plain {
+        put_header(mut out, .Dict, tag, values, width, n, distinct)
+        put_packed(codes, width, mut out)
+        put_strings(all, dict, end_size(distinct), mut out)
+    } else {
+        put_header(mut out, .Plain, tag, values, 0, 0, all.len)
+        put_strings(all, pieces, end_size(all.len), mut out)
+    }
+}
+@inline priv fn end_size(total: u64) -> u64 { if total < 0x1_0000 { 2 } else { 4 } }
+priv fn put_strings(all: [u8], pieces: [Piece], size: u64, mut out: std.bytes.Bytes) {
+    let end: u64 = 0
+    for i in 0..pieces.len {
+        end += pieces[i].to - pieces[i].from
+        if size == 2 { out.push_u16_le(end.to_u16()) } else { out.push_u32_le(end.to_u32()) }
+    }
+    for i in 0..pieces.len { out.push_bytes(all[pieces[i].from..pieces[i].to]) }
+}
+
+/// A page whose sizes have been checked, so that every row's part lies inside it.
+priv struct Page {
+    encoding: Encoding, tag: u8, rows: u64, width: u64, count: u64, base: u64,
+    /// Empty when no row is null.
+    present: [u8],
+    codes: [u8],
+    /// Words, or end offsets, or the one string.
+    body: [u8],
+    strings: [u8],
+}
+
+priv fn open(b: [u8]) -> Page from { b } fails { lp.types.Error } {
+    if b.len < HEADER { fail corrupt("header") }
+    let encoding: Encoding = match b[0] { 0 => .Plain, 1 => .Packed, 2 => .Dict, 3 => .Const, _ => fail corrupt("encoding") }
+    let tag = b[1]
+    let rows = std.bytes.load_u16_le(b, 2).to_u64()
+    let width = b[4].to_u64()
+    let count = std.bytes.load_u16_le(b, 6).to_u64()
+    let base = std.bytes.load_u64_le(b, 8)
+    if tag > SPARSE || rows > PAGE_ROWS || b[5] > HAS_NULLS || count > rows { fail corrupt("header") }
+    if tag == NULL && encoding != .Const { fail corrupt("header") }
+    let bitmap = if b[5] == HAS_NULLS { (rows + 63) / 64 * 8 } else { 0u64 }
+    if b.len - HEADER < bitmap { fail corrupt("length") }
+    let present = b[HEADER..HEADER + bitmap]
+    let rest = b[HEADER + bitmap..]
+    let none = b[0..0]
+    let coded = encoding == .Packed || encoding == .Dict
+    if coded && (width == 0 || width > MAX_PACKED) { fail corrupt("width") }
+    let packed = if coded { packed_bytes(rows, width) } else { 0u64 }
+    if is_word(tag) {
+        let words = match encoding { .Plain => rows * 8, .Dict => count * 8, _ => 0u64 }
+        if rest.len != words + packed { fail corrupt("length") }
+        return Page { encoding, tag, rows, width, count, base, present, codes: rest[words..], body: rest[..words], strings: none }
+    }
+    match encoding {
+        .Const => Page { encoding, tag, rows, width, count, base, present, codes: none, body: none, strings: rest },
+        .Packed => fail corrupt("encoding"),
+        _ => {
+            // `base` is the length of the strings.
+            let ends = (if encoding == .Dict { count } else { rows }) * end_size(base)
+            if base > rest.len || rest.len != packed + ends + base { fail corrupt("length") }
+            Page { encoding, tag, rows, width, count, base, present, codes: rest[..packed], body: rest[packed..packed + ends], strings: rest[packed + ends..] }
+        },
+    }
+}
+
+@inline priv fn present(p: Page, r: u64) -> bool { p.present.len == 0 || (p.present[r >> 3] >> (r & 7).to_u8()) & 1 == 1 }
+@inline priv fn code(p: Page, r: u64) -> u64 fails { lp.types.Error } {
+    let c = unpack(p.codes, p.width, r)
+    if c >= p.count { fail corrupt("code") }
+    c
+}
+@inline priv fn end_at(p: Page, i: u64) -> u64 {
+    if end_size(p.base) == 2 { std.bytes.load_u16_le(p.body, i * 2).to_u64() } else { std.bytes.load_u32_le(p.body, i * 4).to_u64() }
+}
+priv fn string_at(p: Page, i: u64) -> [u8] from { p } fails { lp.types.Error } {
+    if p.encoding == .Const { return p.strings }
+    let from = if i == 0 { 0u64 } else { end_at(p, i - 1) }
+    let to = end_at(p, i)
+    if from > to || to > p.strings.len { fail corrupt("offsets") }
+    p.strings[from..to]
+}
+
+/// Numbers `lo..=hi`.
+@derive(Copy) priv struct Span { lo: u64, hi: u64 }
+@inline priv fn span(from: u64, to: u64) -> Option<Span> { if from < to { .Some(Span { lo: from, hi: to - 1 }) } else { .None } }
+
+/// The words that `op` accepts, when the words `lo..=hi` equal the argument. `Ne` gives those to leave out.
+priv fn word_range(op: lp.types.Cmp, lo: u64, hi: u64) -> Option<Span> {
+    match op {
+        .Eq | .Ne => .Some(Span { lo, hi }),
+        .Lt => if lo == 0 { .None } else { .Some(Span { lo: 0, hi: lo - 1 }) },
+        .Le => .Some(Span { lo: 0, hi }),
+        .Gt => if hi == std.u64.MAX { .None } else { .Some(Span { lo: hi + 1, hi: std.u64.MAX }) },
+        .Ge => .Some(Span { lo, hi: std.u64.MAX }),
+    }
+}
+/// `s` as distances from `base`.
+priv fn below_base(s: Span, base: u64) -> Option<Span> {
+    if s.hi < base { .None } else { .Some(Span { lo: std.num.max(s.lo, base) - base, hi: s.hi - base }) }
+}
+priv fn holds(op: lp.types.Cmp, o: std.Ordering) -> bool {
+    match op {
+        .Eq => o == .Equal, .Ne => o != .Equal, .Lt => o == .Less,
+        .Le => o != .Greater, .Gt => o == .Greater, .Ge => o != .Less,
+    }
+}
+
+/// How many dictionary words are below `w`, or with `past` how many are not above it.
+priv fn words_below(p: Page, w: u64, past: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = p.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = std.bytes.load_u64_le(p.body, mid * 8)
+        if x < w || (past && x == w) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+priv fn strings_below(p: Page, key: [u8], past: bool) -> u64 fails { lp.types.Error } {
+    let lo: u64 = 0
+    let hi = p.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let o = std.bytes.cmp(string_at(p, mid)?, key)
+        if o == .Less || (past && o == .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The rows of `at..at + 64` that exist and are not null, as bits.
+@inline priv fn live(p: Page, at: u64) -> u64 {
+    let n = p.rows - at
+    let there = if n >= 64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << n) - 1 }
+    if p.present.len == 0 { there } else { there & std.bytes.load_u64_le(p.present, at / 8) }
+}
+priv fn put_all(p: Page, first: u32, yes: bool, mut out: lp.rowset.RowSet) {
+    if !yes { return }
+    let at: u64 = 0
+    while at < p.rows {
+        out.or_bits(first + at.to_u32(), live(p, at))
+        at += 64
+    }
+}
+/// Sets the rows whose number in `nums` is in `s`, or with `not` those whose number is not.
+priv fn scan(p: Page, nums: [u8], width: u64, wanted: Option<Span>, not: bool, first: u32, mut out: lp.rowset.RowSet) {
+    let .Some(s) = wanted else {
+        put_all(p, first, not, mut out)
+        return
+    }
+    let flip = if not { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }
+    let at: u64 = 0
+    while at < p.rows {
+        let n = std.num.min(64u64, p.rows - at)
+        let hits = if width == 64 { hits_plain(nums, at, n, s) } else { hits_packed(nums, width, at, n, s) }
+        out.or_bits(first + at.to_u32(), (hits ^ flip) & live(p, at))
+        at += 64
+    }
+}
+@overflow(wrap) priv fn hits_plain(nums: [u8], at: u64, n: u64, s: Span) -> u64 {
+    let hits: u64 = 0
+    let wide = s.hi - s.lo
+    for i in 0..n { hits = hits | (if std.bytes.load_u64_le(nums, (at + i) * 8) - s.lo <= wide { 1u64 } else { 0u64 }) << i }
+    hits
+}
+@overflow(wrap) priv fn hits_packed(nums: [u8], width: u64, at: u64, n: u64, s: Span) -> u64 {
+    let hits: u64 = 0
+    let wide = s.hi - s.lo
+    for i in 0..n { hits = hits | (if unpack(nums, width, at + i) - s.lo <= wide { 1u64 } else { 0u64 }) << i }
+    hits
 }
