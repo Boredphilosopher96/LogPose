@@ -5,6 +5,8 @@
 namespace lp.unit
 
 priv const PAGE: u64 = 4096
+/// The checksum of file bytes. In Blood 0.0.22 this is several times as fast as `crc32c`, which uses tables.
+fn sum(d: [u8]) -> u32 { (std.hash.xxh64(d, 0) & 0xffff_ffff).to_u32() }
 priv const MAGIC: u64 = 0x3130_5449_4e55_504c
 priv const FOOT_BYTES: u64 = 64
 priv const PIECE_BYTES: u64 = 24
@@ -75,7 +77,7 @@ priv fn Sink.seal(mut s: Sink, all: bool) {
         let from = s.checks.len() * PAGE - s.base
         let left = s.buf.len() - from
         if left < PAGE && !(all && left > 0) { break }
-        s.checks.push(std.hash.crc32c(s.buf.view_range(from, from + std.num.min(left, PAGE))))
+        s.checks.push(sum(s.buf.view_range(from, from + std.num.min(left, PAGE))))
         if left <= PAGE { break }
     }
 }
@@ -116,7 +118,7 @@ fn Sink.finish(move s: Sink, id: lp.types.UnitId, rows: u32, key_width: u32, mov
     for c in s.checks { s.buf.push_u32_le(c) }
     let foot = Foot {
         id, rows, pieces: s.pieces.len().to_u32(), meta, table, body,
-        checks_crc: std.hash.crc32c(s.buf.view_range(from, s.buf.len())),
+        checks_crc: sum(s.buf.view_range(from, s.buf.len())),
     }
     foot.push(mut s.buf)
     let size = s.at()
@@ -137,11 +139,11 @@ fn Foot.push(f: Foot, mut out: std.bytes.Bytes) {
     out.push_u64_le(MAGIC); out.push_u64_le(f.id.n); out.push_u32_le(f.rows); out.push_u32_le(f.pieces)
     out.push_u64_le(f.meta); out.push_u64_le(f.table); out.push_u64_le(f.body); out.push_u32_le(f.checks_crc)
     out.resize(from + FOOT_BYTES - 4, 0u8)
-    out.push_u32_le(std.hash.crc32c(out.view_range(from, out.len())))
+    out.push_u32_le(sum(out.view_range(from, out.len())))
 }
 fn Foot.take(d: [u8], size: u64) -> Foot fails { lp.types.Error } {
     let r = Reader.new(d)
-    if d.len != FOOT_BYTES || r.word64()? != MAGIC || std.bytes.load_u32_le(d, FOOT_BYTES - 4) != std.hash.crc32c(d[0..FOOT_BYTES - 4]) { fail .Corrupt { at: "unit footer" } }
+    if d.len != FOOT_BYTES || r.word64()? != MAGIC || std.bytes.load_u32_le(d, FOOT_BYTES - 4) != sum(d[0..FOOT_BYTES - 4]) { fail .Corrupt { at: "unit footer" } }
     let f = Foot {
         id: lp.types.UnitId { n: r.word64()? }, rows: r.word32()?, pieces: r.word32()?,
         meta: r.word64()?, table: r.word64()?, body: r.word64()?, checks_crc: r.word32()?,
@@ -221,7 +223,7 @@ fn check_pages(d: [u8], at: u64, checks: [u32], id: lp.types.UnitId) fails { lp.
     while from < d.len {
         let to = std.num.min(from + PAGE, d.len)
         let page = (at + from) / PAGE
-        if page >= checks.len || std.hash.crc32c(d[from..to]) != checks[page] { fail .Corrupt { at: "unit ${id.n} byte ${at + from}" } }
+        if page >= checks.len || sum(d[from..to]) != checks[page] { fail .Corrupt { at: "unit ${id.n} byte ${at + from}" } }
         from = to
     }
 }
