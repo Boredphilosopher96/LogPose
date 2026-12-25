@@ -1,5 +1,378 @@
 /// Simulated disk for crash tests. After `crash`, each file holds its synced bytes plus a seeded
-/// choice of its unsynced sectors, and each directory its synced entries.
+/// choice of its unsynced sectors, and each directory its synced entries plus a seeded choice of
+/// its unsynced ones. It is meaner than a real file system: sectors of one write land in any order,
+/// and a name can land without its bytes or the bytes without their name. Like a journaling file
+/// system, it lands both sides of a rename together. Directories come only from `lock`.
 namespace lp.disk_sim
 
-@derive(Copy, Show) pub struct Faults { pub seed: u64, pub fail_sync_every: u32 = 0, pub tear: bool = true }
+/// The unit that lands whole or not at all.
+pub const SECTOR: u64 = 512
+priv const EIO: i32 = 5
+priv const EEXIST: i32 = 17
+priv const EFBIG: i32 = 27
+priv const ENOSPC: i32 = 28
+/// Larger files fail `EFBIG`, so a length read from damaged bytes can't exhaust memory.
+pub const MAX_FILE: u64 = 1 << 30
+
+/// `fail_sync_every` (files and directories counted together) and `fail_write_every` fail every nth
+/// call; 0 never does. With `tear` off, a file keeps the state after some whole number of its writes.
+@derive(Copy, Show) pub struct Faults { pub seed: u64, pub fail_sync_every: u32 = 0, pub tear: bool = true, pub fail_write_every: u32 = 0 }
+
+/// The test's hold on the machine under the simulated disk.
+pub shareable service Power {
+    /// Cuts the power now and restarts: unsynced changes land or vanish by `seed`, and every open
+    /// handle and lock is gone.
+    fn crash(seed: u64);
+    /// Power fails during the `at`th change counted from now (1 is the next one). That call and all
+    /// later ones fail `Io` until `crash`. 0 disarms.
+    fn cut(at: u64);
+    /// Changes so far: writes, syncs, truncates, creates, renames, removes and directory syncs.
+    fn changes() -> u64;
+    /// File syncs that succeeded.
+    fn syncs() -> u64;
+    /// Flips one bit of a stored byte, live and durable, as a failing medium does. Fails `Invalid` past
+    /// the end or while the file has unsynced changes.
+    fn flip(path: str, at: u64) fails { lp.types.Error };
+    fn faults(f: Faults);
+}
+
+priv enum Op { Data { at: u64, bytes: Vec<u8> }, Cut { len: u64 } }
+priv struct Inode { live: Vec<u8>, disk: Vec<u8>, ops: Vec<Op>, failed: bool }
+/// A directory change that no `sync_dir` has landed yet.
+priv enum Name { Bind { name: str, ino: u64 }, Unbind { name: str }, Move { from: str, to: str, ino: u64 } }
+/// How much of the unsynced work a power cut lands: none, all, any mixture, or nearly all.
+@derive(Copy) priv enum Mode { Old, New, Mixed, Mostly }
+priv struct Handle { ino: u64, path: str, locks: bool }
+
+priv struct State {
+    f: Faults, rng: u64,
+    inodes: Vec<Inode>, live: Map<str, u64>, disk: Map<str, u64>, names: Vec<Name>, handles: Vec<Option<Handle>>,
+    /// Directories, and those whose sync failed since the last crash.
+    dirs: Set<str>, bad_dirs: Set<str>,
+    changes: u64, syncs: u64, sync_calls: u64, write_calls: u64, cut_at: u64, dead: bool,
+}
+
+priv fn blank(f: Faults) -> State {
+    State {
+        f, rng: f.seed, inodes: [], live: Map.new(), disk: Map.new(), names: [], handles: [],
+        dirs: Set.new(), bad_dirs: Set.new(),
+        changes: 0, syncs: 0, sync_calls: 0, write_calls: 0, cut_at: 0, dead: false,
+    }
+}
+priv fn boxed(f: Faults) -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(blank(f)) }
+priv fn draw(mut s: State, n: u64) -> u64 {
+    s.rng = std.rand.splitmix_mix(s.rng.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    s.rng % n
+}
+priv fn io(code: i32, at: str) -> lp.types.Error { .Io { code, at: at.clone() } }
+
+/// Counts a change. Answers whether the power fails during it, in which case the caller leaves the
+/// change unsynced and fails.
+priv fn step(mut s: State, at: str) -> bool fails { lp.types.Error } {
+    alive(s, at)?
+    s.changes += 1
+    if s.changes == s.cut_at { s.dead = true }
+    s.dead
+}
+priv fn alive(s: State, at: str) fails { lp.types.Error } { if s.dead { fail io(EIO, at) } }
+
+priv fn resolve(s: State, f: lp.disk.File) -> u64 fails { lp.types.Error } {
+    alive(s, "file ${f.n}")?
+    if f.n.to_u64() < s.handles.len() {
+        if s.handles[f.n.to_u64()] is .Some(h) { return h.ino }
+    }
+    fail io(EIO, "closed file ${f.n}")
+}
+priv fn label(s: State, f: lp.disk.File) -> str {
+    if s.handles[f.n.to_u64()] is .Some(h) { h.path.clone() } else { "" }
+}
+
+priv fn put(mut v: Vec<u8>, at: u64, bytes: [u8]) {
+    let end = at + bytes.len
+    if v.len() < end { v.resize_u8(end, 0) }
+    let w = v.slice_mut(at, end)
+    for i in 0..bytes.len { w[i] = bytes[i] }
+}
+priv fn set_len(mut v: Vec<u8>, len: u64) {
+    v.resize_u8(len, 0)
+}
+priv fn apply(mut v: Vec<u8>, op: Op) { match op { .Data { at, bytes } => put(mut v, at, bytes), .Cut { len } => set_len(mut v, len) } }
+
+/// Picks what the platter holds of an inode's unsynced changes. The length is the one after some
+/// prefix of the changes, as a journal keeps it. Each changed sector independently holds its whole
+/// content after some prefix, except that a truncate which landed can't show the bytes it freed.
+priv fn settle(mut s: State, ino: u64) {
+    let ops = std.mem.take(mut s.inodes[ino].ops)
+    let n = ops.len()
+    if n == 0 { return }
+    let image = std.mem.take(mut s.inodes[ino].disk)
+    let sizes: Vec<u64> = [image.len()]
+    let peak = image.len()
+    for op in ops {
+        let last = sizes[sizes.len() - 1]
+        let next = match op { .Data { at, bytes } => std.num.max(last, at + bytes.len()), .Cut { len } => len }
+        peak = std.num.max(peak, next)
+        sizes.push(next)
+    }
+    let mode = [Mode.Old, Mode.New, Mode.Mixed, Mode.Mostly][draw(mut s, 4)]
+    let sized = if mode is .New { n } else { draw(mut s, n + 1) }
+    let sectors = (peak + SECTOR - 1) / SECTOR
+    let dirty = Vec.filled<bool>(sectors, !s.f.tear)
+    let lo = Vec.filled<u64>(sectors, 0)
+    let hi = Vec.filled<u64>(sectors, n)
+    for i in 0..n {
+        match ops[i] {
+            .Data { at, bytes } => for k in at / SECTOR..(at + bytes.len() + SECTOR - 1) / SECTOR { dirty[k] = true }
+            .Cut { len } => for k in len / SECTOR..sectors {
+                dirty[k] = true
+                if i < sized { lo[k] = i + 1 } else if k * SECTOR >= len { hi[k] = std.num.min(hi[k], i) }
+            }
+        }
+    }
+    let after: Vec<Vec<u64>> = Vec.new()
+    for _i in 0..n + 1 { after.push([]) }
+    for k in 0..sectors {
+        if dirty[k] {
+            let any = lo[k] + draw(mut s, hi[k] - lo[k] + 1)
+            let pick = match mode { .Old => lo[k], .New => hi[k], .Mixed => any, .Mostly => if draw(mut s, 16) == 0 { any } else { hi[k] } }
+            after[if s.f.tear { pick } else { sized }].push(k)
+        }
+    }
+    let out = image.clone()
+    out.resize_u8(peak, 0)
+    for i in 0..n + 1 {
+        for k in after[i] {
+            for at in k * SECTOR..std.num.min(peak, (k + 1) * SECTOR) { out[at] = if at < image.len() { image[at] } else { 0 } }
+        }
+        if i < n { apply(mut image, ops[i]) }
+    }
+    out.resize_u8(sizes[sized], 0)
+    s.inodes[ino].disk = move out
+}
+
+priv fn touches(n: Name, name: str) -> bool {
+    match n { .Bind { name: a, .. } => a == name, .Unbind { name: a } => a == name, .Move { from, to, .. } => from == name || to == name }
+}
+priv fn names_of(n: Name) -> Vec<str> {
+    match n { .Bind { name, .. } => [name.clone()], .Unbind { name } => [name.clone()], .Move { from, to, .. } => [from.clone(), to.clone()] }
+}
+priv fn land(mut disk: Map<str, u64>, n: Name) {
+    match n {
+        .Bind { name, ino } => disk.insert(name.clone(), ino)
+        .Unbind { name } => { let _ = disk.remove(name) }
+        .Move { from, to, ino } => { let _ = disk.remove(from); disk.insert(to.clone(), ino) }
+    }
+}
+/// One spelling per path; the working directory is "".
+priv fn norm(path: str) -> str { let p = std.path.normalize(path); if p == "." { "" } else { p } }
+priv fn parent(path: str) -> str { norm(std.path.parent(path) ?? "") }
+priv fn in_dir(s: State, dir: str) fails { lp.types.Error } {
+    alive(s, dir)?
+    if dir != "" && !s.dirs.contains(dir) { fail .NotFound }
+}
+
+/// Lands the pending changes chosen in `keep`, and any earlier one that shares a name with them, so
+/// a name never moves back in time.
+priv fn land_names(mut s: State, move keep: Vec<bool>) {
+    let names = std.mem.take(mut s.names)
+    let also: Set<str> = Set.new()
+    for k in 0..names.len() {
+        let i = names.len() - 1 - k
+        let of = names_of(names[i])
+        for n in of { if also.contains(n) { keep[i] = true } }
+        if keep[i] { for n in move of { let _ = also.insert(move n) } }
+    }
+    for i in 0..names.len() {
+        if keep[i] { land(mut s.disk, names[i]) } else { s.names.push(names[i].clone()) }
+    }
+}
+
+priv fn crash(mut s: State, seed: u64) {
+    s.rng = seed ^ s.f.seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    for i in 0..s.inodes.len() {
+        settle(mut s, i)
+        s.inodes[i].live = s.inodes[i].disk.clone()
+        s.inodes[i].failed = false
+    }
+    let odds = [0u64, 2, 1][draw(mut s, 3)]
+    let keep = Vec.new<bool>()
+    for _i in 0..s.names.len() { keep.push(draw(mut s, 2) < odds) }
+    land_names(mut s, move keep)
+    s.names.clear()
+    s.bad_dirs = Set.new()
+    s.live = s.disk.clone()
+    for h in mut s.handles { h = .None }
+    s.dead = false
+    s.cut_at = 0
+}
+
+priv fn opened(mut s: State, ino: u64, path: str, locks: bool) -> lp.disk.File {
+    s.handles.push(.Some(Handle { ino, path: path.clone(), locks }))
+    lp.disk.File { n: (s.handles.len() - 1).to_u32() }
+}
+priv fn create(mut s: State, path: str, locks: bool) -> lp.disk.File fails { lp.types.Error } {
+    in_dir(s, parent(path))?
+    if s.live.contains(path) { fail io(EEXIST, path) }
+    let cut = step(mut s, path)?
+    let ino = s.inodes.len()
+    s.inodes.push(Inode { live: [], disk: [], ops: [], failed: false })
+    s.live.insert(path.clone(), ino)
+    s.names.push(.Bind { name: path.clone(), ino })
+    if cut { fail io(EIO, path) }
+    opened(mut s, ino, path, locks)
+}
+priv fn find(s: State, path: str) -> u64 fails { lp.types.Error } {
+    alive(s, path)?
+    let .Some(ino) = s.live.lookup(path) else { fail .NotFound }
+    ino
+}
+
+/// Writes and truncates share one path: count, record, then fail if a fault or the power says so.
+priv fn change(mut s: State, f: lp.disk.File, move op: Op) fails { lp.types.Error } {
+    let ino = resolve(s, f)?
+    let at = label(s, f)
+    if s.inodes[ino].failed { fail io(EIO, at) }
+    let big = match op { .Data { at: from, bytes } => from > MAX_FILE || bytes.len() > MAX_FILE - from, .Cut { len } => len > MAX_FILE }
+    if big { fail io(EFBIG, at) }
+    let cut = step(mut s, at)?
+    let full = false
+    if op is .Data { .. } {
+        s.write_calls += 1
+        full = s.f.fail_write_every != 0 && s.write_calls % s.f.fail_write_every.to_u64() == 0
+    }
+    if full {
+        // A full disk takes a prefix.
+        if op is .Data { at: from, bytes } { op = .Data { at: from, bytes: bytes.view_of()[..bytes.len() / 2].to_vec() } }
+    }
+    // An empty write does not extend a file.
+    if !(op is .Data { bytes, .. } && bytes.is_empty()) {
+        apply(mut s.inodes[ino].live, op)
+        s.inodes[ino].ops.push(move op)
+    }
+    if cut { fail io(EIO, at) }
+    if full { fail io(ENOSPC, at) }
+}
+
+priv fn sync_fails(mut s: State) -> bool {
+    s.sync_calls += 1
+    s.f.fail_sync_every != 0 && s.sync_calls % s.f.fail_sync_every.to_u64() == 0
+}
+
+priv fn sync_dir(mut s: State, dir: str) fails { lp.types.Error } {
+    in_dir(s, dir)?
+    if s.bad_dirs.contains(dir) || step(mut s, dir)? { fail io(EIO, dir) }
+    let bad = sync_fails(mut s)
+    let keep = Vec.new<bool>()
+    for i in 0..s.names.len() {
+        let hit = false
+        for name in names_of(s.names[i]) { if parent(name) == dir { hit = true } }
+        keep.push(hit && !(bad && draw(mut s, 2) == 0))
+    }
+    land_names(mut s, move keep)
+    if bad { let _ = s.bad_dirs.insert(dir.clone()); fail io(EIO, dir) }
+}
+
+priv fn lock(mut s: State, dir: str) -> lp.disk.File fails { lp.types.Error } {
+    alive(s, dir)?
+    let path = std.path.join(dir, lp.disk.LOCK)
+    for h in s.handles { if h is .Some(k) && k.locks && k.path == path { fail .Busy } }
+    let up = dir.clone()
+    while up != "" && up != "/" { let _ = s.dirs.insert(up.clone()); up = parent(up) }
+    if s.live.lookup(path) is .Some(ino) { opened(mut s, ino, path, true) } else { create(mut s, path, true)? }
+}
+
+priv fn sync(mut s: State, f: lp.disk.File) fails { lp.types.Error } {
+    let ino = resolve(s, f)?
+    let at = label(s, f)
+    if s.inodes[ino].failed { fail io(EIO, at) }
+    if step(mut s, at)? { fail io(EIO, at) }
+    if sync_fails(mut s) {
+        // As Linux does: some pages reached the disk, and the rest are marked clean, so nothing will
+        // ever write them. Readers still see them until the power goes.
+        settle(mut s, ino)
+        s.inodes[ino].failed = true
+        fail io(EIO, at)
+    }
+    let ops = std.mem.take(mut s.inodes[ino].ops)
+    for op in ops { apply(mut s.inodes[ino].disk, op) }
+    s.syncs += 1
+}
+
+priv fn read(s: State, reads: [lp.disk.Read], mut out: std.bytes.Bytes) fails { lp.types.Error } {
+    let start = out.len()
+    errdefer out.truncate(start)
+    for r in reads {
+        let ino = resolve(s, r.file)?
+        let live = s.inodes[ino].live.view_of()
+        if r.at > live.len || r.len.to_u64() > live.len - r.at { fail .Corrupt { at: "${label(s, r.file)}:${r.at}: file ends early" } }
+        out.push_bytes(live[r.at..r.at + r.len.to_u64()])
+    }
+}
+
+/// A fresh, empty simulated disk per `provide`.
+pub layer Sim(f: Faults): lp.disk.Disk, Power {
+    let m: std.sync.Shared<std.sync.Mutex<State>> = boxed(f)
+    fn create(path: str) -> lp.disk.File fails { lp.types.Error } { m.with_mutex({ mut s => create(mut s, norm(path), false)? }) }
+    fn open(path: str) -> lp.disk.File fails { lp.types.Error } {
+        m.with_mutex({ mut s => let p = norm(path); let ino = find(s, p)?; opened(mut s, ino, p, false) })
+    }
+    fn close(file: lp.disk.File) {
+        m.with_mutex({ mut s => if file.n.to_u64() < s.handles.len() { s.handles[file.n.to_u64()] = .None } })
+    }
+    fn size(file: lp.disk.File) -> u64 fails { lp.types.Error } { m.with_mutex({ mut s => s.inodes[resolve(s, file)?].live.len() }) }
+    fn write_at(file: lp.disk.File, at: u64, bytes: [u8]) fails { lp.types.Error } {
+        m.with_mutex({ mut s => change(mut s, file, .Data { at, bytes: bytes.to_vec() })? })
+    }
+    fn read_many(reads: [lp.disk.Read], mut out: std.bytes.Bytes) fails { lp.types.Error } { m.with_mutex({ mut s => read(s, reads, mut out)? }) }
+    fn sync(file: lp.disk.File) fails { lp.types.Error } { m.with_mutex({ mut s => sync(mut s, file)? }) }
+    fn truncate(file: lp.disk.File, len: u64) fails { lp.types.Error } { m.with_mutex({ mut s => change(mut s, file, .Cut { len })? }) }
+    fn sync_dir(dir: str) fails { lp.types.Error } { m.with_mutex({ mut s => sync_dir(mut s, norm(dir))? }) }
+    fn rename(from: str, to: str) fails { lp.types.Error } {
+        let a = norm(from)
+        let b = norm(to)
+        m.with_mutex({ mut s =>
+            let ino = find(s, a)?
+            in_dir(s, parent(b))?
+            let cut = step(mut s, a)?
+            if a != b {
+                let _ = s.live.remove(a)
+                s.live.insert(b.clone(), ino)
+                s.names.push(.Move { from: a.clone(), to: b.clone(), ino })
+            }
+            if cut { fail io(EIO, a) }
+        })
+    }
+    fn remove(path: str) fails { lp.types.Error } {
+        let p = norm(path)
+        m.with_mutex({ mut s =>
+            let _ = find(s, p)?
+            let cut = step(mut s, p)?
+            let _ = s.live.remove(p)
+            s.names.push(.Unbind { name: p.clone() })
+            if cut { fail io(EIO, p) }
+        })
+    }
+    fn list(dir: str) -> Vec<str> fails { lp.types.Error } {
+        let d = norm(dir)
+        m.with_mutex({ mut s =>
+            in_dir(s, d)?
+            let out = [std.path.relative(d, p) for p in s.live.keys_view() if parent(p) == d]
+            out.sort()
+            out
+        })
+    }
+    fn lock(dir: str) -> lp.disk.File fails { lp.types.Error } { m.with_mutex({ mut s => lock(mut s, norm(dir))? }) }
+    fn crash(seed: u64) { m.with_mutex({ mut s => crash(mut s, seed) }) }
+    fn cut(at: u64) { m.with_mutex({ mut s => s.cut_at = if at == 0 { 0 } else { s.changes.saturating_add(at) } }) }
+    fn changes() -> u64 { m.with_mutex({ mut s => s.changes }) }
+    fn syncs() -> u64 { m.with_mutex({ mut s => s.syncs }) }
+    fn flip(path: str, at: u64) fails { lp.types.Error } {
+        m.with_mutex({ mut s =>
+            let ino = find(s, norm(path))?
+            if at >= s.inodes[ino].live.len() || !s.inodes[ino].ops.is_empty() { fail .Invalid { why: "flip needs a synced byte" } }
+            s.inodes[ino].live[at] = s.inodes[ino].live[at] ^ 1
+            if at < s.inodes[ino].disk.len() { s.inodes[ino].disk[at] = s.inodes[ino].disk[at] ^ 1 }
+        })
+    }
+    fn faults(f: Faults) { m.with_mutex({ mut s => s.f = f }) }
+}

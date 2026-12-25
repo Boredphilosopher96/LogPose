@@ -49,13 +49,16 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 ### types
 
-- Byte order of `encode_key` equals value order, for tuples too. `decode_key` inverts it. `-0.0` equals `0.0`; NaN is refused at validation.
+- Byte order of `encode_key` equals value order, for tuples of the same kinds. `decode_key` inverts it and accepts nothing else. `-0.0` equals `0.0`; NaN is refused at validation.
+- Only the `Scalar` kinds can be a key or an index term. The byte layout is in the comment on `encode_key`. `prefix_end` turns a string prefix into a range.
 - Proof: property test over random tuples, including empty strings, embedded zero bytes and integer limits.
 
 ### rowset
 
 - Bits past `rows` are zero after every operation, so `count` never needs a mask.
 - `Dead.with` changes only the pages it touches; an older `Dead` still reads the same.
+- `Dead` is linear: each version takes its own handle with `share` and gives it back with `release`.
+- `next` visits set rows in order; `or_bits` and `or_bytes` add rows a word at a time.
 - Proof: compare with a `Set<u32>` under random operations.
 
 ### kern, quant
@@ -74,10 +77,11 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 ### oindex, codec
 
+- `build` takes its terms as one buffer with end offsets, sorted by the caller. A row may be under many terms.
 - `select` equals a scan of the decoded values, for every operator and both layouts.
 - `estimate` always brackets the true count.
 - `walk` visits rows by (term, row), and `desc` is the exact reverse.
-- Null rows have no term. `Ne` and `Not` are complements over live rows and are applied by `Unit.select`, not here.
+- Null rows have no term, and `codec.select` never sets one, whatever the operator. `Ne` and `Not` are complements over live rows and are applied by `Unit.select`, not here.
 
 ### tindex
 
@@ -100,6 +104,8 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - Every byte goes through `Disk`, io_uring included, so the crash tests cover all of it.
 - Atomic orderings are written as literals. A variable ordering hid a race from the race detector.
 - `sync` is the only durability point. After a failed `sync` the file is never written again.
+- `lp.disk_sim` is meaner than a file system. Unsynced sectors land in any subset, a name can land without its bytes, and a failed `sync` drops some of them while readers still see them. Tests steer it with `lp.disk_sim.Power`: `cut(n)` stops the machine during the nth change, and `crash(seed)` restarts it.
+- Both disks refuse writes and syncs on a file whose `sync` failed.
 - `Wal.commit` is all or nothing. Replay returns exactly the acknowledged frames, plus possibly a whole last group whose acknowledgement was lost.
 - A frame whose checksum fails is a torn tail only if no whole frame follows it. Otherwise it is corruption.
 - Proof: `lp.disk_sim` with a crash after every write and sync, for thousands of seeds.
@@ -144,7 +150,7 @@ Work in one lane does not touch another lane's files.
 | H | Benchmarks against Milvus and Cassandra | now | one command reruns every comparison |
 | I | `tindex` | now | results equal the full scorer; ranked queries beat Milvus on the same text |
 
-Lane B lands `encode_key` and `RowSet` first, because D, E and F use them. The bodies here already work, slowly, for `RowSet` and the kernels.
+Lane B lands `encode_key` and `RowSet` first, because D, E and F use them. The kernels here already work, slowly.
 
 ## Targets for lane C and F
 

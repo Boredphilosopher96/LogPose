@@ -1,2 +1,2 @@
 /// Shared vocabulary: ids, schema, values, filters, batches, errors. No I/O.
-Package { name: "lp.types", caps: [] }
+Package { name: "lp.types", caps: [], test_deps: [Dep { name: "verify", source: .Blood }] }
