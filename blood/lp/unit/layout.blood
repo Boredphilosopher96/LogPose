@@ -237,19 +237,28 @@ fn Loaded.view(l: Loaded, u: Unit, i: u64) -> [u8] from { l, u } {
 fn Unit.load(u: Unit, wants: [Want], mut l: Loaded) needs { lp.disk.Disk } fails { lp.types.Error } {
     l.bytes.clear()
     l.got.clear()
-    let missing = false
+    // Page ranges to read. Wants that come in file order and share a page, or touch, become one range.
+    let ranges: Vec<(u64, u64)> = []
     let end: u64 = 0
     for w in wants {
         if w.mem != NOWHERE { l.got.push(Got { at: w.mem, len: w.len, held: true }); continue }
         let from = w.at / PAGE * PAGE
+        let to = std.num.min((w.at + w.len + PAGE - 1) / PAGE * PAGE, u.body)
+        let last = ranges.len()
+        if last > 0 && from >= ranges[last - 1].0 && from <= ranges[last - 1].1 {
+            let start = end - (ranges[last - 1].1 - ranges[last - 1].0)
+            l.got.push(Got { at: start + (w.at - ranges[last - 1].0), len: w.len, held: false })
+            if to > ranges[last - 1].1 { end += to - ranges[last - 1].1; ranges[last - 1].1 = to }
+            continue
+        }
         l.got.push(Got { at: end + (w.at - from), len: w.len, held: false })
-        end += page_end(w, u.body) - from
-        missing = true
+        ranges.push((from, to))
+        end += to - from
     }
-    if !missing { return }
+    if ranges.is_empty() { return }
     let .Some(file) = u.file else { fail .Invalid { why: "a unit without a file lacks a section" } }
     let reads: Vec<lp.disk.Read> = []
-    for w in wants { if w.mem == NOWHERE { push_reads(file, w.at / PAGE * PAGE, page_end(w, u.body), mut reads) } }
+    for r in ranges { push_reads(file, r.0, r.1, mut reads) }
     lp.disk.Disk.read_many(reads, mut l.bytes)?
     if l.bytes.len() != end { fail .Corrupt { at: "unit ${u.id.n} is cut short" } }
     let at: u64 = 0
@@ -258,7 +267,6 @@ fn Unit.load(u: Unit, wants: [Want], mut l: Loaded) needs { lp.disk.Disk } fails
         at += r.len.to_u64()
     }
 }
-priv fn page_end(w: Want, body: u64) -> u64 { std.num.min((w.at + w.len + PAGE - 1) / PAGE * PAGE, body) }
 /// A read holds its length in 32 bits, so a long range takes several.
 fn push_reads(file: lp.disk.File, from: u64, to: u64, mut out: Vec<lp.disk.Read>) {
     let at = from

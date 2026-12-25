@@ -6,6 +6,7 @@ struct Keys { priv bytes: std.bytes.Bytes, priv ends: Vec<u64> }
 fn Keys.new() -> Keys { Keys { bytes: std.bytes.Bytes.new(), ends: [] } }
 fn Keys.key(k: Keys, i: u64) -> [u8] from { k } { k.bytes.view_range(if i == 0 { 0 } else { k.ends[i - 1] }, k.ends[i]) }
 fn Keys.push(mut k: Keys, key: [u8]) { k.bytes.push_bytes(key); k.ends.push(k.bytes.len()) }
+fn Keys.clear(mut k: Keys) { k.bytes.clear(); k.ends.clear() }
 /// The length that every key has, or 0 when they differ.
 priv fn Keys.width(k: Keys) -> u32 {
     let n = k.ends.len()

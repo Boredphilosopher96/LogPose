@@ -1,0 +1,424 @@
+/// The unit against plain models: `matches` for filters, a sorted list of rows for merges, and the same
+/// questions asked of a unit in memory, wholly on disk, and partly loaded.
+namespace lp.unit.tests
+
+priv const KEY_A: lp.types.FieldId = lp.types.FieldId { n: 1 }
+priv const KEY_B: lp.types.FieldId = lp.types.FieldId { n: 2 }
+priv const WHOLE: lp.types.FieldId = lp.types.FieldId { n: 3 }
+priv const REAL: lp.types.FieldId = lp.types.FieldId { n: 4 }
+priv const TEXT: lp.types.FieldId = lp.types.FieldId { n: 5 }
+priv const FLAG: lp.types.FieldId = lp.types.FieldId { n: 6 }
+priv const INTS: lp.types.FieldId = lp.types.FieldId { n: 7 }
+priv const DOC: lp.types.FieldId = lp.types.FieldId { n: 8 }
+priv const PLAIN_REAL: lp.types.FieldId = lp.types.FieldId { n: 9 }
+priv const PLAIN_TEXT: lp.types.FieldId = lp.types.FieldId { n: 10 }
+priv const PLAIN_DOC: lp.types.FieldId = lp.types.FieldId { n: 11 }
+priv const BLOB: lp.types.FieldId = lp.types.FieldId { n: 12 }
+priv const WEIGHTS: lp.types.FieldId = lp.types.FieldId { n: 13 }
+priv const ABSENT: lp.types.FieldId = lp.types.FieldId { n: 99 }
+
+priv fn field(id: lp.types.FieldId, kind: lp.types.Kind, indexing: lp.types.Indexing) -> lp.types.Field {
+    lp.types.Field { id, name: "f${id.n}", kind, indexing }
+}
+priv fn schema() -> lp.types.Schema {
+    lp.types.Schema {
+        version: 1, key: [KEY_A, KEY_B],
+        fields: [
+            field(WHOLE, .I64, .Auto), field(KEY_A, .Str, .Auto), field(KEY_B, .I64, .None), field(REAL, .F64, .Auto),
+            field(TEXT, .Str, .Auto), field(FLAG, .Bool, .Auto), field(INTS, .List(.I64), .Auto), field(DOC, .Json, .Auto),
+            field(PLAIN_REAL, .F64, .None), field(PLAIN_TEXT, .Str, .None), field(PLAIN_DOC, .Json, .None),
+            field(BLOB, .Bytes, .Auto), field(WEIGHTS, .Sparse, .Auto),
+        ],
+    }
+}
+priv fn plan() -> lp.unit.Plan { lp.unit.Plan { schema: schema(), specs: [] } }
+
+/// A small xorshift, so one seed names one run.
+struct Dice { priv s: u64 }
+priv fn Dice.new(seed: u64) -> Dice { Dice { s: std.hash.mix64(seed + 0x9e37_79b9_7f4a_7c15) | 1 } }
+@overflow(wrap) priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.s = d.s ^ (d.s << 13); d.s = d.s ^ (d.s >> 7); d.s = d.s ^ (d.s << 17)
+    std.hash.mix64(d.s) % n
+}
+
+priv fn whole(mut d: Dice) -> i64 {
+    match d.roll(12) {
+        0 => std.i64.MIN, 1 => std.i64.MAX, 2 => 9007199254740993, 3 => 9007199254740992, 4 => -9007199254740993, 5 => std.i64.MAX - 600,
+        _ => d.roll(9).to_i64() - 4,
+    }
+}
+priv fn real(mut d: Dice) -> f64 {
+    match d.roll(12) {
+        0 => -0.0, 1 => 9007199254740992.0, 2 => 9223372036854775808.0, 3 => -9223372036854775808.0, 4 => 1.0e300, 5 => 0.5, 6 => -1.5,
+        _ => d.roll(9).to_f64() - 4.0,
+    }
+}
+priv fn word(mut d: Dice) -> str {
+    let all: [str; 9] = ["", "a", "ab", "abc", "b", "a\u{0}", "a\u{0}b", "\u{10ffff}", "a long string that does not fit inline"]
+    all[d.roll(9)].clone()
+}
+priv fn json(mut d: Dice, depth: u64) -> str {
+    match d.roll(if depth == 0 { 6 } else { 10 }) {
+        0 => "null", 1 => if d.roll(2) == 0 { "true" } else { "false" }, 2 => "${whole(mut d)}", 3 => "2.5", 4 => "\"ab\"", 5 => "\"a\\u0000b\"",
+        6 => { let a = json(mut d, depth - 1); let b = json(mut d, depth - 1); "[$a, $b]" },
+        7 => if d.roll(2) == 0 { "{}" } else { "[]" },
+        _ => {
+            let a = json(mut d, depth - 1)
+            let b = json(mut d, depth - 1)
+            let c = json(mut d, depth - 1)
+"{\"a\": $a, \"b\": $b, \"a.b\": $c}"
+        },
+    }
+}
+
+priv fn maybe(mut d: Dice, move v: lp.types.Value) -> lp.types.Value { if d.roll(6) == 0 { .Null } else { v } }
+/// A row in schema order. `n` keeps keys apart.
+priv fn a_row(mut d: Dice, n: i64) -> Vec<lp.types.Value> {
+    let items: Vec<lp.types.Value> = []
+    for _i in 0..d.roll(4) { items.push(maybe(mut d, .I64(whole(mut d)))) }
+    let dims: Vec<u32> = []
+    let weights: Vec<f32> = []
+    for i in 0..d.roll(3) { dims.push(i.to_u32() * 7 + 1); weights.push(1.5) }
+    let row: Vec<lp.types.Value> = []
+    row.push(maybe(mut d, .I64(whole(mut d))))
+    row.push(.Str(if n % 3 == 0 { "" } else if n % 3 == 1 { "a" } else { "a\u{0}" }))
+    row.push(.I64(n))
+    row.push(maybe(mut d, .F64(real(mut d))))
+    row.push(maybe(mut d, .Str(word(mut d))))
+    row.push(maybe(mut d, .Bool(d.roll(2) == 0)))
+    row.push(maybe(mut d, .List(items)))
+    row.push(maybe(mut d, .Json(json(mut d, 2))))
+    row.push(maybe(mut d, .F64(real(mut d))))
+    row.push(maybe(mut d, .Str(word(mut d))))
+    row.push(maybe(mut d, .Json(json(mut d, 2))))
+    row.push(maybe(mut d, .Bytes([1, 0, 255])))
+    row.push(maybe(mut d, .Sparse { dims, weights }))
+    row
+}
+priv fn number(mut d: Dice) -> lp.types.Value {
+    match d.roll(12) { 0 => .Null, 1 => .F64(std.f64.NAN), 2 | 3 | 4 | 5 => .F64(real(mut d)), _ => .I64(whole(mut d)) }
+}
+priv fn any_value(mut d: Dice) -> lp.types.Value {
+    match d.roll(4) { 0 => .Str(word(mut d)), 1 => .Bool(d.roll(2) == 0), _ => number(mut d) }
+}
+priv fn any_cmp(mut d: Dice) -> lp.types.Cmp { let all: [lp.types.Cmp; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]; all[d.roll(6)] }
+priv fn any_path(mut d: Dice) -> str { let all: [str; 6] = ["", "a", "b", "a.b", "a.a", "nothing"]; all[d.roll(6)].clone() }
+/// Every kind of filter, on indexed, unindexed and absent fields.
+priv fn a_filter(mut d: Dice, depth: u64) -> lp.types.Filter {
+    let doc = if d.roll(2) == 0 { DOC } else { PLAIN_DOC }
+    let text = if d.roll(2) == 0 { TEXT } else { PLAIN_TEXT }
+    match d.roll(if depth == 0 { 13 } else { 19 }) {
+        0 => .True,
+        1 => .Compare { field: WHOLE, path: "", op: any_cmp(mut d), value: number(mut d) },
+        2 => .Compare { field: if d.roll(2) == 0 { REAL } else { PLAIN_REAL }, path: "", op: any_cmp(mut d), value: number(mut d) },
+        3 => .Compare { field: text, path: "", op: any_cmp(mut d), value: .Str(word(mut d)) },
+        4 => .Compare { field: FLAG, path: "", op: any_cmp(mut d), value: .Bool(d.roll(2) == 0) },
+        5 | 6 => .Compare { field: doc, path: any_path(mut d), op: any_cmp(mut d), value: any_value(mut d) },
+        7 => .In { field: doc, path: any_path(mut d), values: [any_value(mut d), any_value(mut d)] },
+        8 => .In { field: if d.roll(2) == 0 { WHOLE } else { PLAIN_REAL }, path: "", values: [number(mut d), number(mut d), number(mut d)] },
+        9 => .Contains { field: INTS, value: number(mut d) },
+        10 => .Prefix { field: text, path: "", prefix: word(mut d) },
+        11 => .Prefix { field: doc, path: any_path(mut d), prefix: word(mut d) },
+        12 => {
+            let all: [lp.types.FieldId; 11] = [WHOLE, KEY_A, REAL, TEXT, INTS, DOC, PLAIN_DOC, PLAIN_TEXT, BLOB, WEIGHTS, ABSENT]
+            let at = all[d.roll(11)]
+            .IsNull { field: at, path: if at == DOC || at == PLAIN_DOC { any_path(mut d) } else { "" } }
+        },
+        13 => .Compare { field: ABSENT, path: "", op: any_cmp(mut d), value: number(mut d) },
+        14 | 15 => .And([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
+        16 | 17 => .Or([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
+        _ => .Not(Box.new(a_filter(mut d, depth - 1))),
+    }
+}
+
+/// Exact equality of stored values, bit for bit.
+priv fn same(a: lp.types.Value, b: lp.types.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool(x) => if b is .Bool(y) { x == y } else { false },
+        .I64(x) => if b is .I64(y) { x == y } else { false },
+        .Time(x) => if b is .Time(y) { x == y } else { false },
+        .F64(x) => if b is .F64(y) { x.to_bits() == y.to_bits() } else { false },
+        .Str(x) => if b is .Str(y) { x == y } else { false },
+        .Json(x) => if b is .Json(y) { x == y } else { false },
+        .Bytes(x) => if b is .Bytes(y) { x == y } else { false },
+        .Vector(x) => if b is .Vector(y) { x == y } else { false },
+        .Sparse { dims, weights } => if b is .Sparse { dims: e, weights: w } { dims == e && weights == w } else { false },
+        .List(x) => if b is .List(y) { all_same(x, y) } else { false },
+    }
+}
+priv fn all_same(x: [lp.types.Value], y: [lp.types.Value]) -> bool {
+    if x.len != y.len { return false }
+    for i in 0..x.len { if !same(x[i], y[i]) { return false } }
+    true
+}
+priv fn key_of(row: [lp.types.Value]) -> Vec<u8> fails { lp.types.Error } {
+    let b = std.bytes.Bytes.new()
+    lp.types.encode_key([row[1].clone(), row[2].clone()], mut b)?
+    b.into_vec()
+}
+priv fn all_fields() -> Vec<lp.types.FieldId> { schema().fields.map() { f => f.id } }
+priv fn everyone(u: lp.unit.Unit) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let rows: Vec<u32> = Vec.from_fn(u.rows().to_u64()) { i => i.to_u32() }
+    u.fetch(rows, all_fields())?
+}
+priv fn made(mut d: Dice, id: u64, rows: u64, first: i64) -> lp.unit.Unit fails { lp.types.Error } {
+    let input: Vec<Vec<lp.types.Value>> = Vec.from_fn(rows) { i => a_row(mut d, first + ((i * 7919) % (rows * 2 + 1)).to_i64()) }
+    lp.unit.build(plan(), lp.types.UnitId { n: id }, input)?
+}
+priv fn holds_model(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], f: lp.types.Filter) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let got = u.select(f)?
+    let s = schema()
+    for r in 0..u.rows() { assert got.has(r) == lp.unit.matches(s, rows[r.to_u64()], f)? }
+    let e = u.estimate(f)
+    assert e.0 <= got.count() && got.count() <= e.1
+}
+
+test "select equals matching every row, and estimate brackets it" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let d = Dice.new(seed)
+        for round in 0u64..6 {
+            let u = made(mut d, round, if round == 0 { 0 } else if round == 5 { 2500 } else { 1 + d.roll(300) }, 0)?
+            let rows = everyone(u)?
+            for _i in 0u64..(if round == 5 { 30 } else { 120 }) { holds_model(u, rows, a_filter(mut d, 2))? }
+        }
+    }
+}
+
+test "a file answers like memory, whatever is loaded" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let d = Dice.new(seed)
+        let u = made(mut d, 7, 1 + d.roll(2500), 0)?
+        let rows = everyone(u)?
+        lp.disk.Disk.close(u.persist("d/u")?)
+        for load in 0u64..3 {
+            let v = lp.unit.Unit.open(plan(), "d/u") { kind, _len => load == 0 || (load == 1 && kind != .Blocks && kind != .KeyOrder) }?
+            assert v.id() == u.id() && v.rows() == u.rows() && v.bytes() == u.bytes()
+            assert v.file() is .Some(_) && v.memory() <= u.memory() + u.bytes() / 256
+            let back = everyone(v)?
+            for r in 0..rows.len() { assert all_same(rows[r], back[r]) }
+            for _i in 0u64..15 { holds_model(v, rows, a_filter(mut d, 2))? }
+            check_keys(v, rows, mut d)?
+        }
+    }
+}
+
+priv fn check_keys(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], mut d: Dice) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let keys: Vec<Vec<u8>> = []
+    for r in rows { keys.push(key_of(r)?) }
+    for i in 1..keys.len() { assert std.bytes.cmp(keys[i - 1], keys[i]) is .Less }
+    let seen: Vec<bool> = Vec.filled<bool>(rows.len, false)
+    u.each_hash() { hash, row =>
+        assert !seen[row.to_u64()] && hash == lp.keymap.hash(keys[row.to_u64()])
+        seen[row.to_u64()] = true
+    }?
+    for s in seen { assert s }
+    for _i in 0u64..20 {
+        let r = d.roll(rows.len)
+        assert u.find_key(lp.keymap.hash(keys[r]), keys[r])? == .Some(r.to_u32())
+        assert u.key_is(r.to_u32(), keys[r])?
+        assert !u.key_is(((r + 1) % (rows.len + 1)).to_u32(), keys[r])?
+        let other = key_of([.Null, .Str("a"), .I64(d.roll(6000).to_i64() - 100)])?
+        let want: Option<u32> = .None
+        let after: u64 = 0
+        for k in 0..keys.len() { if keys[k] == other { want = .Some(k.to_u32()) }; if std.bytes.cmp(keys[k], other) is .Less { after = k + 1 } }
+        assert u.find_key(lp.keymap.hash(other), other)? == want
+        let at = after
+        let stop = after + 40
+        u.keys_from(other) { key, row => assert row.to_u64() == at && std.bytes.eq(key, keys[at]); at += 1; at < stop }?
+        assert at == std.num.min(stop, keys.len())
+    }
+}
+test "keys are found by hash, by row and in order" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let d = Dice.new(seed)
+        let u = made(mut d, 7, 1 + d.roll(3000), 0)?
+        check_keys(u, everyone(u)?, mut d)?
+    }
+}
+
+test "walk visits rows by term, both ways, from any term" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let d = Dice.new(seed)
+        let u = made(mut d, 7, 1 + d.roll(1500), 0)?
+        let keep = lp.rowset.RowSet.empty(u.rows())
+        for r in 0..u.rows() { if d.roll(3) > 0 { keep.set(r) } }
+        let cases: [(lp.types.FieldId, str); 7] = [(WHOLE, ""), (REAL, ""), (TEXT, ""), (PLAIN_REAL, ""), (PLAIN_TEXT, ""), (DOC, "a"), (PLAIN_DOC, "a.b")]
+        for c in cases {
+            let terms: Vec<Vec<u8>> = []
+            let rows: Vec<u32> = []
+            u.walk(c.0, c.1, [], false, keep) { t, r => terms.push(t.to_vec()); rows.push(r); true }?
+            let hit = lp.rowset.RowSet.empty(u.rows())
+            for i in 0..rows.len() {
+                assert keep.has(rows[i])
+                hit.set(rows[i])
+                if i > 0 { let o = std.bytes.cmp(terms[i - 1], terms[i]); assert o is .Less || (o is .Equal && rows[i - 1] < rows[i]) }
+            }
+            if c.1.is_empty() {
+                let want = u.select(.Not(Box.new(.IsNull { field: c.0, path: "" })))?
+                want.and_with(keep)
+                assert hit.words() == want.words() && rows.len() == want.count().to_u64()
+            }
+            let n = rows.len()
+            u.walk(c.0, c.1, [], true, keep) { t, r => n -= 1; assert rows[n] == r && std.bytes.eq(terms[n], t); true }?
+            assert n == 0
+            if rows.is_empty() { continue }
+            let from = terms[d.roll(terms.len())].clone()
+            let up: u64 = 0
+            u.walk(c.0, c.1, from, false, keep) { t, _r => assert !(std.bytes.cmp(t, from) is .Less); up += 1; true }?
+            let down: u64 = 0
+            u.walk(c.0, c.1, from, true, keep) { t, _r => assert !(std.bytes.cmp(t, from) is .Greater); down += 1; true }?
+            let equal: u64 = 0
+            for t in terms { if t == from { equal += 1 } }
+            assert up + down == rows.len() + equal
+        }
+    }
+}
+
+test "merge keeps exactly the live rows, in memory and through a file" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let d = Dice.new(seed)
+        let count = d.roll(5)
+        let units: Vec<lp.unit.Unit> = []
+        let live: Vec<lp.rowset.RowSet> = []
+        // The model: every live row with its key, and where it came from.
+        let model: Vec<(Vec<u8>, Vec<lp.types.Value>)> = []
+        let source: Vec<Vec<Option<Vec<u8>>>> = []
+        for i in 0..count {
+            // Units overlap in keys, as after updates. A key stays live only in the last unit that has it.
+            let u = made(mut d, i, d.roll(if i == 0 { 4000 } else { 900 }), 0)?
+            let rows = everyone(u)?
+            let set = lp.rowset.RowSet.empty(u.rows())
+            let places: Vec<Option<Vec<u8>>> = []
+            for r in 0..u.rows() {
+                if d.roll(4) == 0 { places.push(.None); continue }
+                let key = key_of(rows[r.to_u64()])?
+                let taken = false
+                for m in model { if m.0 == key { taken = true; break } }
+                if taken { places.push(.None); continue }
+                set.set(r)
+                places.push(.Some(key.clone()))
+                model.push((key, rows[r.to_u64()].clone()))
+            }
+            source.push(places)
+            live.push(set)
+            if d.roll(2) == 0 {
+                lp.disk.Disk.close(u.persist("d/in$i")?)
+                units.push(lp.unit.Unit.open(plan(), "d/in$i") { kind, _len => kind == .Index }?)
+            } else { units.push(move u) }
+        }
+        model.sort_by() { a, b => std.bytes.cmp(a.0, b.0) }
+        let inputs = shared(move units)
+        let done = try check_merge(mut d, inputs, live, model, source)
+        inputs.drain_with() { move u => u.release() }
+        if done is .Err(e) { fail e }
+    }
+}
+priv fn shared(move units: Vec<lp.unit.Unit>) -> Vec<std.sync.Shared<lp.unit.Unit>> {
+    let out: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
+    for u in move units { out.push_linear(std.sync.Shared.new(move u)) }
+    out
+}
+priv fn merged(id: lp.types.UnitId, inputs: [std.sync.Shared<lp.unit.Unit>], live: [lp.rowset.RowSet], path: Option<str>) -> lp.unit.Merged
+    needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let none: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
+    let m = try lp.unit.merge(plan(), id, inputs, live, none, path)
+    none.drain_with() { move r => r.release() }
+    match m { .Ok(done) => done, .Err(e) => fail e }
+}
+priv fn check_merge(mut d: Dice, inputs: [std.sync.Shared<lp.unit.Unit>], live: [lp.rowset.RowSet], model: [(Vec<u8>, Vec<lp.types.Value>)], source: [Vec<Option<Vec<u8>>>])
+    needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let id = lp.types.UnitId { n: 77 }
+    let m = merged(id, inputs, live, .None)?
+    assert m.unit.id() == id && m.unit.rows().to_u64() == model.len
+    let got = everyone(m.unit)?
+    for r in 0..model.len { assert all_same(got[r], model[r].1) }
+    assert m.to.len() == inputs.len
+    for i in 0..inputs.len {
+        assert m.to[i].len() == source[i].len()
+        for r in 0..source[i].len() {
+            match source[i][r] { .None => assert m.to[i][r] == lp.unit.DROPPED, .Some(key) => assert model[m.to[i][r].to_u64()].0 == key }
+        }
+    }
+    for _i in 0u64..10 { holds_model(m.unit, got, a_filter(mut d, 2))? }
+
+    // The same merge written through a file has the bytes that persisting the first one writes, and
+    // the bytes of a fresh build from the same rows.
+    let through = merged(id, inputs, live, .Some("d/through"))?
+    assert through.to == m.to && through.unit.bytes() == m.unit.bytes()
+    lp.disk.Disk.close(m.unit.persist("d/after")?)
+    lp.disk.Disk.close(lp.unit.build(plan(), id, got)?.persist("d/fresh")?)
+    let bytes = contents("d/after")?
+    assert bytes == contents("d/through")? && bytes == contents("d/fresh")?
+    let again = everyone(through.unit)?
+    for r in 0..got.len() { assert all_same(got[r], again[r]) }
+}
+priv fn contents(path: str) -> Vec<u8> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let f = lp.disk.Disk.open(path)?
+    let b = std.bytes.Bytes.new()
+    lp.disk.Disk.read_many([lp.disk.Read { file: f, at: 0, len: lp.disk.Disk.size(f)?.to_u32() }], mut b)?
+    lp.disk.Disk.close(f)
+    b.into_vec()
+}
+
+test "a damaged byte is always reported" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let d = Dice.new(seed)
+        let u = made(mut d, 7, 1 + d.roll(400), 0)?
+        lp.disk.Disk.close(u.persist("d/u")?)
+        let good = contents("d/u")?
+        for i in 0u64..60 {
+            let bad = good.clone()
+            if i % 10 == 9 { bad.truncate(d.roll(good.len())) } else {
+                let at = d.roll(good.len())
+                bad[at] = bad[at] ^ (1u8 << d.roll(8).to_u8())
+            }
+            let f = lp.disk.Disk.create("d/bad$i")?
+            lp.disk.Disk.write_at(f, 0, bad)?
+            lp.disk.Disk.close(f)
+            // Loading every section reads every byte of the body.
+            let caught = try { let v = lp.unit.Unit.open(plan(), "d/bad$i") { _k, _l => true }?; let _ = v.rows(); false }
+                catch { lp.types.Error.Corrupt { .. } => true, _ => false }
+            assert caught
+        }
+    }
+}
+
+test "bad input is refused" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let d = Dice.new(1)
+        let id = lp.types.UnitId { n: 1 }
+        let row = a_row(mut d, 5)
+        assert refused(try lp.unit.build(plan(), id, [row.clone(), row.clone()]))
+        assert refused(try lp.unit.build(plan(), id, [[lp.types.Value.Null]]))
+        let u = lp.unit.build(plan(), id, [row])?
+        let wrong: Vec<lp.types.Filter> = [
+            .Compare { field: WHOLE, path: "", op: .Eq, value: .Str("a") },
+            .Compare { field: PLAIN_TEXT, path: "", op: .Eq, value: .I64(1) },
+            .Compare { field: WHOLE, path: "a", op: .Eq, value: .I64(1) },
+            .Compare { field: INTS, path: "", op: .Eq, value: .I64(1) },
+            .Contains { field: WHOLE, value: .I64(1) },
+            .Prefix { field: WHOLE, path: "", prefix: "a" },
+            .Match { field: TEXT, words: "a", all: true },
+        ]
+        let values = everyone(u)?
+        for f in wrong {
+            assert try { let _ = u.select(f)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
+            assert try { let _ = lp.unit.matches(schema(), values[0], f)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
+        }
+        let twice: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
+        let first = std.sync.Shared.new(move u)
+        twice.push_linear(first.share())
+        twice.push_linear(move first)
+        let all = [lp.rowset.RowSet.full(1), lp.rowset.RowSet.full(1)]
+        let result = try merged(id, twice, all, .None)
+        twice.drain_with() { move x => x.release() }
+        assert if result is .Err(e) { e is .Invalid { .. } } else { false }
+    }
+}
+priv fn refused(r: Result<lp.unit.Unit, lp.types.Error>) -> bool { if r is .Err(e) { e is .Invalid { .. } } else { false } }
