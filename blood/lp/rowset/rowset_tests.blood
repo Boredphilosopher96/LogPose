@@ -1,17 +1,165 @@
+/// `RowSet` and `Dead` against `Set<u32>`, under random operations.
 namespace lp.rowset.tests
 
-test "range counts and block masks agree with single-row reads" (seed: u64) {
-    let rows = 200u32 + (seed * 37).to_u32()
+/// Sizes around the places where a word or a page ends.
+priv fn pick_rows(mut t: std.Tape) -> u32 {
+    match t.pick(4) {
+        0 => t.pick(4).to_u32(),
+        1 => (62 + t.pick(5)).to_u32(),
+        2 => (126 + t.pick(200)).to_u32(),
+        _ => (65534 + t.pick(5)).to_u32() * (1 + t.pick(2)).to_u32(),
+    }
+}
+/// A row below `rows`, often next to a word or page boundary.
+priv fn pick_row(mut t: std.Tape, rows: u32) -> u32 {
+    let n = rows.to_u64()
+    let r = match t.pick(4) { 0 => t.pick(4), 1 => n - 1 - t.pick(std.num.min(n, 4)), 2 => 62 + t.pick(5), _ => t.pick(n) }
+    std.num.min(r, n - 1).to_u32()
+}
+
+/// Every read of `s` agrees with `model`, and no bit past the end is set.
+priv fn same(s: lp.rowset.RowSet, model: std.Set<u32>) -> bool {
+    let rows = s.rows()
+    if s.count().to_u64() != model.len() { return false }
+    let seen: u64 = 0
+    let at = s.next(0)
+    while at < rows {
+        if !model.contains(at) || !s.has(at) { return false }
+        seen += 1
+        at = s.next(at + 1)
+    }
+    let bits: u64 = 0
+    let words = s.words()
+    for i in 0..words.len { bits += words[i].popcount() }
+    seen == model.len() && bits == seen && words.len == (rows.to_u64() + 63) / 64
+}
+
+priv fn random_set(mut t: std.Tape, rows: u32, mut model: std.Set<u32>) -> lp.rowset.RowSet {
     let s = lp.rowset.RowSet.empty(rows)
-    for r in 0..rows { if (r.to_u64() * (seed + 3)) % 5 < 2 { lp.rowset.RowSet.set(mut s, r) } }
-    let n = 0u32
-    for r in 40..rows { if lp.rowset.RowSet.has(s, r) { n += 1 } }
-    assert lp.rowset.RowSet.count_range(s, 40, rows) == n
-    for from in 0..rows {
-        let m = lp.rowset.RowSet.mask32(s, from)
-        for i in 0..32u32 {
-            let want = from + i < rows && lp.rowset.RowSet.has(s, from + i)
-            assert (((m >> i) & 1) == 1) == want
+    for i in 0..t.pick(4) {
+        if t.bool() {
+            let row = pick_row(mut t, rows)
+            s.set(row)
+            model.insert(row)
+        } else {
+            let a = pick_row(mut t, rows)
+            let b = std.num.min(rows, a + t.pick(200).to_u32())
+            s.set_range(a, b)
+            for r in a..b { model.insert(r) }
         }
     }
+    s
+}
+
+test "random operations agree with a set of row numbers" {
+    verify.property(seed: 3, trials: 3000) { mut t =>
+        let rows = pick_rows(mut t)
+        if rows == 0 { return same(lp.rowset.RowSet.full(0), std.Set.new()) }
+        let model: std.Set<u32> = std.Set.new()
+        let s = random_set(mut t, rows, mut model)
+        for step in 0..1 + t.pick(5) {
+            let om: std.Set<u32> = std.Set.new()
+            let o = random_set(mut t, rows, mut om)
+            let next: std.Set<u32> = std.Set.new()
+            match t.pick(5) {
+                0 => {
+                    s.and_with(o)
+                    for r in model.items_view() { if om.contains(r) { next.insert(r) } }
+                },
+                1 => {
+                    s.minus(o)
+                    for r in model.items_view() { if !om.contains(r) { next.insert(r) } }
+                },
+                2 => {
+                    s.or_with(o)
+                    for r in model.items_view() { next.insert(r) }
+                    for r in om.items_view() { next.insert(r) }
+                },
+                3 => {
+                    let from = pick_row(mut t, rows)
+                    let bits = t.draw<u64>()
+                    s.or_bits(from, bits)
+                    for r in model.items_view() { next.insert(r) }
+                    for i in 0..64u32 { if (bits >> i.to_u64()) & 1 == 1 && from + i < rows { next.insert(from + i) } }
+                },
+                _ => {
+                    let bytes = std.bytes.Bytes.new()
+                    for r in model.items_view() { next.insert(r) }
+                    for w in 0..o.words().len {
+                        // Bits past the end are often set here, and must be dropped.
+                        let bits = if w % 64 < 2 || w + 1 == o.words().len { t.draw<u64>() } else { 0u64 }
+                        bytes.push_u64_le(bits)
+                        for i in 0..64u64 { if (bits >> i) & 1 == 1 && w * 64 + i < rows.to_u64() { next.insert((w * 64 + i).to_u32()) } }
+                    }
+                    s.or_bytes(bytes)
+                },
+            }
+            model = next
+            if !same(s, model) { return false }
+        }
+        let a = pick_row(mut t, rows)
+        let b = a + t.pick((rows - a).to_u64() + 1).to_u32()
+        let n = 0u32
+        for r in a..b { if model.contains(r) { n += 1 } }
+        s.count_range(a, b) == n
+    }
+}
+
+test "block masks agree with single-row reads" (seed: u64) {
+    let rows = 200u32 + (seed * 37).to_u32()
+    let s = lp.rowset.RowSet.empty(rows)
+    for r in 0..rows { if (r.to_u64() * (seed + 3)) % 5 < 2 { s.set(r) } }
+    for from in 0..rows {
+        let m = s.mask32(from)
+        for i in 0..32u32 { assert (((m >> i) & 1) == 1) == (from + i < rows && s.has(from + i)) }
+    }
+    s.clear()
+    assert s.count() == 0
+}
+
+priv fn same_dead(d: lp.rowset.Dead, model: std.Set<u32>) -> bool {
+    let live = lp.rowset.RowSet.full(d.rows())
+    live.minus_dead(d)
+    let good = d.count().to_u64() == model.len() && live.count() == d.rows() - d.count()
+    for r in model.items_view() { good = good && d.has(r) && !live.has(r) }
+    good
+}
+
+test "an older dead set still reads the same after newer ones are made" {
+    verify.property(seed: 4, trials: 1000) { mut t =>
+        let rows = pick_rows(mut t)
+        let old = lp.rowset.Dead.none(rows)
+        let old_model: std.Set<u32> = std.Set.new()
+        let good = same_dead(old, old_model)
+        for step in 0..if rows == 0 { 0 } else { t.pick(4) } {
+            let batch: Vec<u32> = []
+            for i in 0..t.pick(6) { batch.push(pick_row(mut t, rows)) }
+            let model = old_model.clone()
+            for r in batch { model.insert(r) }
+            let new = old.with(batch)
+            good = good && same_dead(new, model) && same_dead(old, old_model)
+            old.release()
+            old = new.share()
+            new.release()
+            old_model = model
+        }
+        old.release()
+        good
+    }
+}
+
+@budget(max_heap_allocs: 0) priv fn hot_reads(mut s: lp.rowset.RowSet, o: lp.rowset.RowSet) -> u32 {
+    s.clear()
+    s.set_range(3, 900)
+    s.and_with(o)
+    s.minus(o)
+    s.or_with(o)
+    s.or_bits(70, 0xffu64)
+    s.count() + s.count_range(5, 700) + s.next(5) + (s.mask32(40) & 1)
+}
+
+test "set operations do not allocate" {
+    let s = lp.rowset.RowSet.empty(1000)
+    let o = lp.rowset.RowSet.full(1000)
+    assert hot_reads(mut s, o) > 0
 }

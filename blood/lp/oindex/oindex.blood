@@ -4,8 +4,11 @@
 /// plus two partial ones. JSON terms are `path 0x00 kind value`; list fields file a row under each item.
 namespace lp.oindex
 
-/// Appends an index section. `terms[i]` belongs to `rows[i]`; pairs are sorted by term, then row.
-pub fn build(terms: Vec<Vec<u8>>, rows: [u32], unit_rows: u32, mut out: std.bytes.Bytes) { let _ = terms.len(); let _ = rows.len; out.push_u32_le(unit_rows) }
+/// Appends an index section. Pair `i` is the term `terms[ends[i - 1]..ends[i]]` (from 0 for the first)
+/// and `rows[i]`. The caller sorts the pairs by term, then row. No pairs, an empty term, and a row under
+/// many terms are all allowed; a repeated pair is stored once. The flat buffer saves a merge one
+/// allocation per term.
+pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std.bytes.Bytes) requires ends.len == rows.len { let _ = terms.len; let _ = rows.len; out.push_u32_le(unit_rows) }
 
 @derive(Copy) pub enum Bound { Open, At { incl: bool } }
 /// Half-line or interval over term bytes. An `Open` side ignores its bytes.

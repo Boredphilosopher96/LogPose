@@ -2,44 +2,176 @@
 /// `RowSet`, so they combine with word-wide AND/OR and the vector scan reads them 32 rows at a time.
 namespace lp.rowset
 
-/// Dense bitset over `0..rows`. Bits at or past `rows` are always zero.
+/// Dense bitset over `0..rows`. Bits at or past `rows` are always zero, so counts need no mask.
 pub struct RowSet { priv rows: u32, priv words: Vec<u64> }
 
-pub fn RowSet.empty(rows: u32) -> RowSet { RowSet { rows, words: Vec.filled<u64>((rows.to_u64() + 63) / 64, 0u64) } }
+pub fn RowSet.empty(rows: u32) -> RowSet { RowSet { rows, words: Vec.filled<u64>(words_for(rows), 0u64) } }
 pub fn RowSet.full(rows: u32) -> RowSet { let s = RowSet.empty(rows); RowSet.set_range(mut s, 0, rows); s }
 pub fn RowSet.rows(s: RowSet) -> u32 { s.rows }
 pub fn RowSet.words(s: RowSet) -> [u64] from { s } { s.words.view_of() }
-pub fn RowSet.set(mut s: RowSet, row: u32) requires row < s.rows {
+/// Removes every row and keeps the memory, so one scratch set can serve many queries.
+pub fn RowSet.clear(mut s: RowSet) { let words = s.words.view_of_mut(); words.fill(0u64) }
+@inline pub fn RowSet.set(mut s: RowSet, row: u32) requires row < s.rows {
     let w = (row >> 6).to_u64()
     s.words[w] = s.words[w] | (1u64 << (row & 63).to_u64())
 }
 pub fn RowSet.set_range(mut s: RowSet, from: u32, to: u32) requires from <= to && to <= s.rows {
-    for r in from..to { RowSet.set(mut s, r) }
+    if from == to { return }
+    let first = (from >> 6).to_u64()
+    let last = ((to - 1) >> 6).to_u64()
+    let head = ONES << (from & 63).to_u64()
+    let tail = ONES >> (63 - ((to - 1) & 63).to_u64())
+    if first == last {
+        s.words[first] = s.words[first] | (head & tail)
+        return
+    }
+    s.words[first] = s.words[first] | head
+    s.words[last] = s.words[last] | tail
+    let middle = s.words.slice_mut(first + 1, last)
+    middle.fill(ONES)
 }
-pub fn RowSet.has(s: RowSet, row: u32) -> bool requires row < s.rows {
+@inline pub fn RowSet.has(s: RowSet, row: u32) -> bool requires row < s.rows {
     (s.words[(row >> 6).to_u64()] >> (row & 63).to_u64()) & 1u64 == 1u64
+}
+/// The first row in the set at or after `from`, or `rows()` if there is none. To visit every row,
+/// call it again with one more than its result.
+@inline pub fn RowSet.next(s: RowSet, from: u32) -> u32 requires from <= s.rows {
+    if from == s.rows { return s.rows }
+    let w = (from >> 6).to_u64()
+    let bits = s.words[w] & (ONES << (from & 63).to_u64())
+    while bits == 0 {
+        w += 1
+        if w == s.words.len() { return s.rows }
+        bits = s.words[w]
+    }
+    (w * 64 + bits.trailing_zeros()).to_u32()
 }
 /// Bit `i` says whether row `from + i` is set, for the 32 rows from `from`. Rows past the end read as
 /// zero. `from` needs no alignment: a cluster starts at any row, and its code blocks count from there.
-pub fn RowSet.mask32(s: RowSet, from: u32) -> u32 requires from < s.rows {
+@inline pub fn RowSet.mask32(s: RowSet, from: u32) -> u32 requires from < s.rows {
     let w = (from >> 6).to_u64()
     let sh = (from & 63).to_u64()
     let lo = s.words[w] >> sh
     let hi = if sh > 32 && w + 1 < s.words.len() { s.words[w + 1] << (64 - sh) } else { 0u64 }
     ((lo | hi) & 0xffff_ffffu64).to_u32()
 }
+/// Adds row `from + i` for every bit `i` of `bits`. The write side of `mask32`, 64 rows at a time:
+/// a column scan compares 64 values and stores the answer with one call. Bits past the end are dropped.
+@inline pub fn RowSet.or_bits(mut s: RowSet, from: u32, bits: u64) requires from < s.rows {
+    let w = (from >> 6).to_u64()
+    let sh = (from & 63).to_u64()
+    let last = s.words.len() - 1
+    s.words[w] = s.words[w] | (bits << sh)
+    if w == last { s.words[w] = s.words[w] & end_mask(s.rows) }
+    else if sh != 0 {
+        s.words[w + 1] = s.words[w + 1] | (bits >> (64 - sh))
+        if w + 1 == last { s.words[last] = s.words[last] & end_mask(s.rows) }
+    }
+}
+/// Adds the rows of a bitmap stored as little-endian words, one bit per row from row 0. The bytes may
+/// come from a file: bits past the end are dropped.
+pub fn RowSet.or_bytes(mut s: RowSet, bytes: [u8]) requires bytes.len == s.words.len() * 8 {
+    let n = s.words.len()
+    if n == 0 { return }
+    let words = s.words.view_of_mut()
+    for i in 0..n { words[i] = words[i] | std.bytes.load_u64_le(bytes, i * 8) }
+    words[n - 1] = words[n - 1] & end_mask(s.rows)
+}
 pub fn RowSet.and_with(mut s: RowSet, o: RowSet) requires s.rows == o.rows { for i in 0..s.words.len() { s.words[i] = s.words[i] & o.words[i] } }
 pub fn RowSet.or_with(mut s: RowSet, o: RowSet) requires s.rows == o.rows { for i in 0..s.words.len() { s.words[i] = s.words[i] | o.words[i] } }
 pub fn RowSet.minus(mut s: RowSet, o: RowSet) requires s.rows == o.rows { for i in 0..s.words.len() { s.words[i] = s.words[i] & ~o.words[i] } }
-pub fn RowSet.count(s: RowSet) -> u32 { RowSet.count_range(s, 0, s.rows) }
+pub fn RowSet.count(s: RowSet) -> u32 { ones(s.words) }
 /// How many rows of `from..to` are set. Gives the exact number of matches in a cluster.
 pub fn RowSet.count_range(s: RowSet, from: u32, to: u32) -> u32 requires from <= to && to <= s.rows {
-    let n = 0u32
-    for r in from..to { if RowSet.has(s, r) { n += 1 } }
-    n
+    if from == to { return 0 }
+    let first = (from >> 6).to_u64()
+    let last = ((to - 1) >> 6).to_u64()
+    let head = ONES << (from & 63).to_u64()
+    let tail = ONES >> (63 - ((to - 1) & 63).to_u64())
+    if first == last { return (s.words[first] & head & tail).popcount().to_u32() }
+    (s.words[first] & head).popcount().to_u32() + ones(s.words[first + 1..last]) + (s.words[last] & tail).popcount().to_u32()
+}
+/// Removes the rows in `d`.
+pub fn RowSet.minus_dead(mut s: RowSet, d: Dead) requires s.rows == d.rows {
+    let words = s.words.view_of_mut()
+    for p in 0..d.pages.len() {
+        d.pages[p].with() { page =>
+            let base = p * PAGE_WORDS
+            for i in 0..page.words.len() { words[base + i] = words[base + i] & ~page.words[i] }
+        }
+    }
+}
+
+priv const ONES: u64 = 0xffff_ffff_ffff_ffff
+priv const PAGE_WORDS: u64 = 1024
+
+@inline priv fn words_for(rows: u32) -> u64 { (rows.to_u64() + 63) / 64 }
+/// The bits that the last word may use. `rows` is not zero.
+@inline priv fn end_mask(rows: u32) -> u64 { ONES >> ((64 - (rows.to_u64() & 63)) & 63) }
+@overflow(wrap) priv fn ones(words: [u64]) -> u32 {
+    let n: u64 = 0
+    for i in 0..words.len { n += words[i].popcount() }
+    n.to_u32()
 }
 
 /// Rows of a unit that were replaced or deleted. Immutable: `with` copies only the 8 KiB pages it
 /// changes and shares the rest, so publishing a small group over a large unit stays cheap.
 pub linear struct Dead { priv rows: u32, priv count: u32, priv pages: Vec<std.sync.Shared<DeadPage>> }
 pub struct DeadPage { priv words: Vec<u64> }
+
+/// No dead rows. All whole pages are one shared page of zeros, so this costs 8 KiB at most twice.
+pub fn Dead.none(rows: u32) -> Dead {
+    let n = words_for(rows)
+    let pages: Vec<std.sync.Shared<DeadPage>> = Vec.new_linear()
+    let whole = n / PAGE_WORDS
+    if whole > 0 {
+        pages.push_linear(std.sync.Shared.new(DeadPage { words: Vec.filled<u64>(PAGE_WORDS, 0u64) }))
+        for i in 1..whole { let zero = pages[0].share(); pages.push_linear(move zero) }
+    }
+    if n % PAGE_WORDS != 0 { pages.push_linear(std.sync.Shared.new(DeadPage { words: Vec.filled<u64>(n % PAGE_WORDS, 0u64) })) }
+    Dead { rows, count: 0, pages: move pages }
+}
+pub fn Dead.rows(d: Dead) -> u32 { d.rows }
+pub fn Dead.count(d: Dead) -> u32 { d.count }
+pub fn Dead.has(d: Dead, row: u32) -> bool requires row < d.rows {
+    let w = (row >> 6).to_u64()
+    d.pages[w / PAGE_WORDS].with() { page => (page.words[w % PAGE_WORDS] >> (row & 63).to_u64()) & 1 == 1 }
+}
+/// Another handle to the same rows, for the next version of a collection.
+pub fn Dead.share(d: Dead) -> Dead {
+    let pages: Vec<std.sync.Shared<DeadPage>> = Vec.new_linear()
+    for i in 0..d.pages.len() { let p = d.pages[i].share(); pages.push_linear(move p) }
+    Dead { rows: d.rows, count: d.count, pages: move pages }
+}
+/// `d` and also `rows`, which may be in any order, repeat, or be dead already. `d` does not change.
+/// Every row must be below `d.rows()`.
+pub fn Dead.with(d: Dead, rows: [u32]) -> Dead {
+    let fresh: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(d.pages.len(), [])
+    let count = d.count
+    for i in 0..rows.len {
+        let row = rows[i]
+        assert row < d.rows
+        let w = (row >> 6).to_u64()
+        let p = w / PAGE_WORDS
+        if fresh[p].is_empty() { fresh[p] = d.pages[p].with() { page => page.words.clone() } }
+        let bit = 1u64 << (row & 63).to_u64()
+        let old = fresh[p][w % PAGE_WORDS]
+        if old & bit == 0 {
+            fresh[p][w % PAGE_WORDS] = old | bit
+            count += 1
+        }
+    }
+    let pages: Vec<std.sync.Shared<DeadPage>> = Vec.new_linear()
+    let p: u64 = 0
+    for words in move fresh {
+        let page = if words.is_empty() { d.pages[p].share() } else { std.sync.Shared.new(DeadPage { words }) }
+        pages.push_linear(move page)
+        p += 1
+    }
+    Dead { rows: d.rows, count, pages: move pages }
+}
+/// Gives the handle back. A page is freed with the last handle that uses it.
+pub fn Dead.release(move d: Dead) {
+    let Dead { pages, .. } = move d
+    pages.drain_with() { move p => p.release() }
+}
