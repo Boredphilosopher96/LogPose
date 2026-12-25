@@ -31,6 +31,7 @@ pub layer Engine.Model: Engine {
     fn write(id: u32, move b: lp.types.Batch) fails { lp.types.Error } {
         tables.with { mut ts => let i = model_at(ts, id)?; model_write(mut ts[i], b)? }
     }
+    fn get_cached(_id: u32, _key: [lp.types.Value], _fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } { fail .Busy }
     fn get(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } {
         tables.with { ts =>
             let i = model_at(ts, id)?

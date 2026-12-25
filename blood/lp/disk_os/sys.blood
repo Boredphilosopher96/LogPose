@@ -13,6 +13,7 @@ pub shareable extern service Sys {
     fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     fn close(fd: i32) -> i32 = "close";
     fn pread(fd: i32, addr: u64, len: u64, off: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn preadv2(fd: i32, @ptr iov: [u8], n: i32, off: i64, flags: i32) -> i64 fails { std.os.Errno } = "preadv2";
     fn pwrite_at(fd: i32, addr: u64, len: u64, off: i64) -> i64 fails { std.os.Errno } = "pwrite";
     fn pwrite(fd: i32, bytes: [u8], off: i64) -> i64 fails { std.os.Errno } = "pwrite";
     fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync";

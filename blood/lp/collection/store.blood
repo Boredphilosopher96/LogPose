@@ -61,19 +61,18 @@ pub fn Store.pin(s: Store) -> std.sync.Shared<Version> { s.now.with() { mut v =>
 pub struct Found { pub version: std.sync.Shared<Version>, pub spot: Spot }
 /// The row for an encoded key, as of some moment during the call.
 pub fn Store.find(s: Store, key: [u8]) -> Option<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
-    let hash = lp.keymap.hash(key)
     for _i in 0..3 {
-        if s.try_find(hash, key)? is .Some(found) { return move found }
+        if s.try_find(key)? is .Some(found) { return move found }
     }
     // The place belongs to a commit or merge that is being installed. After it, the map and the version agree.
     s.turn()
-    let last = try s.try_find(hash, key)
+    let last = try s.try_find(key)
     s.pass()
     match move last { .Ok(.Some(found)) => move found, .Ok(.None) => fail bad("key map"), .Err(e) => fail e }
 }
-/// `.None` if the key map and the version were not of the same moment.
-fn Store.try_find(s: Store, hash: u64, key: [u8]) -> Option<Option<Found>> needs { lp.disk.Disk } fails { lp.types.Error } {
-    let near = nearby(s.keys, hash)
+/// As `find`, but `.None` rather than wait if a commit or merge is just being installed.
+pub fn Store.try_find(s: Store, key: [u8]) -> Option<Option<Found>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let near = nearby(s.keys, lp.keymap.hash(key))
     if near.is_empty() { return .Some(.None) }
     let v = s.pin()
     match look(v, near, key) {

@@ -113,6 +113,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 | 3 times the memory, Zipf 0.99 | 53,000/s | 65,000/s |
 | Fits, with writes and merges running, 16 clients | 22,000/s | 41,000/s |
 
+- A reactor never waits for a read or a commit. It answers a get whose row is in memory or in the page cache (`Disk.read_cached`, `Engine.get_cached`) and gives everything else to a worker. Handing over cost more than the get itself: 82,000/s before and 162,000/s after, with 2 CPUs and 64 clients. Doing the misses on the reactor too would halve gets from the disk, because one read then holds up every connection. The last user of a file that a merge replaced removes it, and that is, rarely, a reactor.
 - Proof: `lp.disk_os` answers random calls as `lp.disk_sim` does, and the log survives a power cut in `lp.disk_sim` during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
 
 ### unit

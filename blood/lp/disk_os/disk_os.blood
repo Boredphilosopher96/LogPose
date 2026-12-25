@@ -25,6 +25,7 @@ priv const AT_EMPTY_PATH: i32 = 0x1000
 priv const STATX_INO: u32 = 0x100
 /// A call whose reads are all this long at most goes through the page cache.
 priv const SMALL: u32 = 65536
+priv const RWF_NOWAIT: i32 = 8
 /// POSIX_FADV_RANDOM: the kernel reads no more than it is asked for.
 priv const ADVICE: i32 = 1
 priv const SEEK_END: i32 = 2
@@ -180,6 +181,24 @@ priv fn read_small(t: Table, mut l: Lane, reads: [lp.disk.Read], mut out: std.by
     }
     run(mut l, OP_READ)?
 }
+/// False where a byte is not in the page cache.
+priv fn read_cached(t: Table, reads: [lp.disk.Read], mut out: std.bytes.Bytes) -> bool needs { Sys } fails { Fault } {
+    let iov = [0u8; 16]
+    for r in reads {
+        if r.len > SMALL || r.at > MAX { return false }
+        let f = t.get(r.file)?
+        let len = r.len.to_u64()
+        let at = out.len()
+        out.resize(at + len, 0)
+        // Copying nothing returns the address of the bytes.
+        std.bytes.store_u64_le_slice(mut iov, 0, Sys.load(mut out.slice_mut(at, at + len), 0, 0))
+        std.bytes.store_u64_le_slice(mut iov, 8, len)
+        let got = Sys.preadv2(f.plain, iov, 1, r.at.to_i64(), RWF_NOWAIT) catch { std.os.Errno { .. } => return false }
+        // The end of the file, or of what is cached. An empty read may be past the end, which `read_many` tells.
+        if len == 0 || got.to_u64() != len { return false }
+    }
+    true
+}
 priv fn read_many(t: Table, mut l: Lane, reads: [lp.disk.Read], mut out: std.bytes.Bytes) needs { Sys } fails { Fault } {
     if reads.all({ r => r.len <= SMALL }) { return read_small(t, mut l, reads, mut out)? }
     for r in reads {
@@ -319,6 +338,12 @@ pub layer Os(lanes: u32): lp.disk.Disk needs { Sys, std.sys.Fs } fails { lp.type
     fn read_many(reads: [lp.disk.Read], mut out: std.bytes.Bytes) fails { lp.types.Error } {
         let was = out.len()
         leased(pool, { mut l => try read_many(t, mut l, reads, mut out) }) catch { e => { out.truncate(was); fail t.explain(e) } }
+    }
+    fn read_cached(reads: [lp.disk.Read], mut out: std.bytes.Bytes) -> bool fails { lp.types.Error } {
+        let was = out.len()
+        let hit = read_cached(t, reads, mut out) catch { e => { out.truncate(was); fail t.explain(e) } }
+        if !hit { out.truncate(was) }
+        hit
     }
     fn sync(file: lp.disk.File) fails { lp.types.Error } { sync(t, file) catch { e => fail t.explain(e) } }
     fn truncate(file: lp.disk.File, len: u64) fails { lp.types.Error } { truncate(t, file, len) catch { e => fail t.explain(e) } }

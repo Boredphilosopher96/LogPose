@@ -13,6 +13,8 @@ pub shareable service Engine {
     /// Returns once the writes are durable and every later read sees them. They apply together or not at all.
     fn write(id: u32, move b: lp.types.Batch) fails { lp.types.Error };
     fn get(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error };
+    /// As `get`, but fails `Busy` where it would wait for the disk or for a commit, so an event loop can call it.
+    fn get_cached(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error };
     fn query(id: u32, q: lp.query.Query) -> lp.query.Page fails { lp.types.Error };
     fn count(id: u32, f: lp.types.Filter) -> u64 fails { lp.types.Error };
     fn stats(id: u32) -> lp.collection.Stats fails { lp.types.Error };

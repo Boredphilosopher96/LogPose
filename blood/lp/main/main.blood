@@ -15,7 +15,7 @@ priv struct Args {
     memory: u64,
 }
 
-/// Each thread that reads needs one: the workers, the reactor and the background tasks.
+/// How many threads may wait for the disk at once: the workers of two reactors and the background tasks.
 priv const LANES: u32 = 72
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs } {
