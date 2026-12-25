@@ -2,11 +2,12 @@
 
 LogPose is a database for vectors and ordinary data together, written in [Blood](https://github.com/anomalyco/blood). It aims to be faster than Milvus, Cassandra and other NoSQL databases, with proper indexes on every field and not only on vectors.
 
-**Status:** early. `blood/` holds the interfaces, and most bodies are stubs or slow reference versions. There is no server to run yet.
+**Status:** early. One server stores, indexes and searches collections, and keeps them through a crash. There is no replication and no authentication yet, and the comparison with other databases is still to be measured.
 
 ## Layout
 
 - `blood/`: the engine, one package per module under `blood/lp/`
+- `blood/HTTP.md`: the API
 - `blood/CONTRACTS.md`: what each module owns, its invariants, how each is proved, and the build order. Start here.
 
 ## Build and test
@@ -23,6 +24,17 @@ blood pkg fetch
 blood lint
 blood test
 ```
+
+## Run
+
+```bash
+BLOOD_CPU=native blood build lp.main.main -o logpose
+ulimit -n 65536 # each data file holds two descriptors
+./logpose --dir data
+curl localhost:7700/health
+```
+
+It needs Linux with io_uring.
 
 ## License
 

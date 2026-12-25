@@ -1,0 +1,13 @@
+/// The engine over HTTP: JSON to and from engine types, routes, limits.
+Package {
+    name: "lp.server"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_deps: [Dep { name: "lp.disk" }, Dep { name: "lp.disk_sim" }, Dep { name: "lp.wal" }]
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.query" }
+        Dep { name: "lp.collection" }
+        Dep { name: "lp.engine" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

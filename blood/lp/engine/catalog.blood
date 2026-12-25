@@ -1,0 +1,67 @@
+/// Which collections exist: one small file, replaced whole on every change.
+namespace lp.engine
+
+priv const CATALOG: str = "catalog"
+
+/// `gone` holds the ids whose directories no collection uses: dropped ones, and one whose creation was
+/// cut short. Their files are deleted before the id leaves the list. An id is never used twice, so
+/// log frames of a dropped collection can't reach another. `log` is a position the log had reached: where
+/// to open it when no collection says.
+@derive(Eq, Show) struct Catalog { next: u32, log: lp.wal.Lsn, gone: Vec<u32>, named: Vec<Named> }
+@derive(Eq, Show) struct Named { id: u32, name: str }
+
+fn taken(name: str) -> lp.types.Error { .Invalid { why: "there is already a collection '$name'" } }
+/// Names go into URLs, so they hold only letters, digits, `_` and `-`.
+fn check_name(name: str) fails { lp.types.Error } {
+    let b: [u8] = name
+    let ok = b.len > 0 && b.len <= 128 && b[0] != '-' && b[0] != '_'
+    for c in b {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { ok = false }
+    }
+    if !ok { fail .Invalid { why: "a collection name has 1 to 128 letters, digits, '_' and '-', and starts with a letter or digit" } }
+}
+
+fn Catalog.save(c: Catalog, dir: str) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(c.next)
+    out.push_u64_le(c.log.n)
+    out.push_u32_le(c.gone.len().to_u32())
+    for id in c.gone { out.push_u32_le(id) }
+    out.push_u32_le(c.named.len().to_u32())
+    for n in c.named { out.push_u32_le(n.id); out.push_u32_le(n.name.len().to_u32()); out.push_str(n.name) }
+    out.push_u64_le(std.hash.xxh64(out, 0))
+    let temp = std.path.join(dir, "catalog.new")
+    lp.disk.Disk.remove(temp) catch { lp.types.Error.NotFound => {}, e => fail e }
+    let file = lp.disk.Disk.create(temp)?
+    defer lp.disk.Disk.close(file)
+    lp.disk.Disk.write_at(file, 0, out)?
+    lp.disk.Disk.sync(file)?
+    lp.disk.Disk.rename(temp, std.path.join(dir, CATALOG))?
+    lp.disk.Disk.sync_dir(dir)?
+}
+
+/// An empty catalog if there is none yet. Syncs the directory first: after a crash of the process alone,
+/// the file may be a change that a power cut could still take back.
+fn Catalog.load(dir: str) -> Catalog needs { lp.disk.Disk } fails { lp.types.Error } {
+    lp.disk.Disk.sync_dir(dir)?
+    let path = std.path.join(dir, CATALOG)
+    let file = lp.disk.Disk.open(path) catch { lp.types.Error.NotFound => return Catalog { next: 0, log: lp.wal.Lsn { n: 0 }, gone: [], named: [] }, e => fail e }
+    defer lp.disk.Disk.close(file)
+    let bytes = std.bytes.Bytes.new()
+    lp.disk.Disk.read_many([lp.disk.Read { file, at: 0, len: lp.disk.Disk.size(file)?.to_u32() }], mut bytes)?
+    parse_catalog(bytes) ?? fail .Corrupt { at: path }
+}
+priv fn parse_catalog(bytes: [u8]) -> Option<Catalog> {
+    if bytes.len < 8 { return .None }
+    let body = bytes[..bytes.len - 8]
+    if std.bytes.load_u64_le(bytes, body.len) != std.hash.xxh64(body, 0) { return .None }
+    let r = std.bytes.Reader.new(body)
+    let c = Catalog { next: r.u32_le()?, log: lp.wal.Lsn { n: r.u64_le()? }, gone: [], named: [] }
+    for _i in 0u32..r.u32_le()? { c.gone.push(r.u32_le()?) }
+    for _i in 0u32..r.u32_le()? {
+        let id = r.u32_le()?
+        let len = r.u32_le()?.to_u64()
+        c.named.push(Named { id, name: std.text.from_utf8(r.take(len)?.to_vec()) ?? return .None })
+    }
+    .Some(c)
+}
