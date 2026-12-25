@@ -1,8 +1,9 @@
 /// Model of one key while a committer, a merge and a reader interleave. It fixes the order of steps
-/// that `Collection` must follow:
+/// that `Store` follows:
 ///   commit:  make the group durable, move the key map, publish the version, acknowledge
 ///   merge:   build from a pinned version; install with deaths since the pin applied and a forward from
-///            the input; repoint the key map; drop the forward
+///            the input; repoint the key map; drop the forward. A small merge repoints first, and then
+///            publishes without a forward, all in one turn
 ///   read:    read the key map, then pin a version, then resolve; retry only when the pinned version lacks the place
 /// The property is strict: a get never returns anything older than what a scan could already see.
 /// Commit, install and repoint all run on the committer. The build and readers run anywhere.
@@ -10,11 +11,11 @@ namespace lp.collection.protocol_tests
 
 priv const MERGED: u8 = 4
 @derive(Eq, Copy) priv enum Bug { None, PublishBeforeMap, InstallIgnoresDeaths, ReadRetriesDead, DropForwardEarly }
-@derive(Eq, Ord, Hash, Copy) priv enum Act { Commit1, Commit2, Build, Install, Repoint, DropForward, Start, Pin }
+@derive(Eq, Ord, Hash, Copy) priv enum Act { Commit1, Commit2, Build, Install, Repoint, DropForward, SmallRepoint, SmallInstall, Start, Pin }
 /// Write `w` stores value `w` at place `w`. The merge copies one place to `MERGED`. 0 is "absent".
 @derive(Eq, Ord, Hash, Copy) priv struct St {
     priv live: u8, priv units: u8, priv map: u8, priv next: u8, priv publishing: bool, priv acked: u8,
-    priv src: u8, priv copied: u8, priv stage: u8, priv fwd: bool,
+    priv src: u8, priv copied: u8, priv stage: u8, priv fwd: bool, priv merging: bool,
     priv reading: bool, priv r_place: u8, priv r_min: u8, priv r_bad: bool, priv lost: bool,
 }
 @derive(Copy) priv struct M { priv bug: Bug }
@@ -27,7 +28,7 @@ priv fn go(m: M, s: St, a: Act) -> Option<St> {
     let n = s
     match a {
         .Commit1 => {
-            if s.publishing || s.next > 3 { return .None }
+            if s.publishing || s.merging || s.next > 3 { return .None }
             // The committer finds the old row through the map; it must be the live one.
             if follow(s, s.map) != s.live { n.lost = true }
             n.publishing = true
@@ -43,9 +44,19 @@ priv fn go(m: M, s: St, a: Act) -> Option<St> {
             n.src = s.live; n.copied = s.live; n.stage = 1
         },
         .Install => {
-            if s.stage != 1 || s.publishing { return .None }
+            if s.stage != 1 || s.publishing || s.merging { return .None }
             if s.live == s.src || m.bug is .InstallIgnoresDeaths { n.live = MERGED }
             n.units = (s.units & ~bit(s.src)) | bit(MERGED); n.fwd = !(m.bug is .DropForwardEarly); n.stage = 2
+        },
+        .SmallRepoint => {
+            if s.stage != 1 || s.publishing || s.merging { return .None }
+            if s.map == s.src { n.map = MERGED }
+            n.merging = true
+        },
+        .SmallInstall => {
+            if !s.merging { return .None }
+            if s.live == s.src { n.live = MERGED }
+            n.units = (s.units & ~bit(s.src)) | bit(MERGED); n.merging = false; n.stage = 4
         },
         .Repoint => {
             if s.stage != 2 || s.publishing { return .None }
@@ -73,12 +84,12 @@ priv fn go(m: M, s: St, a: Act) -> Option<St> {
 
 impl verify.Model<St, Act> for M {
     fn init(_m: Self, mut out: Vec<St>) {
-        out.push(St { live: 0, units: 0, map: 0, next: 1, publishing: false, acked: 0, src: 0, copied: 0, stage: 0, fwd: false,
+        out.push(St { live: 0, units: 0, map: 0, next: 1, publishing: false, acked: 0, src: 0, copied: 0, stage: 0, fwd: false, merging: false,
             reading: false, r_place: 0, r_min: 0, r_bad: false, lost: false })
     }
     fn actions(m: Self, s: St, mut out: Vec<Act>) {
-        let all: [Act; 8] = [.Commit1, .Commit2, .Build, .Install, .Repoint, .DropForward, .Start, .Pin]
-        for i in 0..8 { if go(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+        let all: [Act; 10] = [.Commit1, .Commit2, .Build, .Install, .Repoint, .DropForward, .SmallRepoint, .SmallInstall, .Start, .Pin]
+        for i in 0..10 { if go(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
     }
     fn step(m: Self, s: St, a: Act) -> Option<St> { go(m, s, a) }
     fn check(_m: Self, s: St, mut broken: Vec<verify.FailureId>) {

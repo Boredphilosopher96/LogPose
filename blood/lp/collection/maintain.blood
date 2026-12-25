@@ -1,0 +1,220 @@
+/// Merges, flushes and the choice between them. All of it runs on the caller's task and takes a turn in
+/// the line of writers only to install a result.
+namespace lp.collection
+
+priv const PAGE: u64 = 4096
+priv const MAX_INPUTS: u64 = 16
+
+/// Persists every row committed so far, and moves the checkpoint to the end of the log. A collection
+/// that is not written to needs this too, or its checkpoint would keep the log from being trimmed.
+pub fn Store.flush(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    let upto = s.advance()
+    s.memory_work.with() { mut _w =>
+        while s.unflushed_before(upto) { s.flush_some()? }
+        if s.checkpoint() < upto { s.save()? }
+    }
+}
+/// Notes that everything this collection has in the log is applied. That takes a turn: outside one, a
+/// frame may be in the log and not applied yet.
+fn Store.advance(s: Store) -> lp.wal.Lsn needs { lp.disk.Disk, lp.wal.Log } {
+    s.turn()
+    let end = lp.wal.Log.next()
+    s.lead.with() { mut c => c.logged = end }
+    let v = s.pin()
+    let next = v.with() { v => v.next([], []) }
+    next.logged = end
+    s.publish(move next)
+    unpin(move v)
+    s.pass()
+    end
+}
+/// Runs the most valuable merge or flush, if any is due. Returns false when nothing is.
+/// Call it from as many tasks as you like: at most two find work.
+pub fn Store.maintain(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    // Flushes and small merges first: they keep writers from waiting.
+    let tended = s.memory_work.try_with() { mut _w => s.tend_memory()? }
+    if tended ?? false { return true }
+    s.file_work.try_with() { mut _w => s.merge_due(true)? } ?? false
+}
+fn Store.tend_memory(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    let bytes = v.with() { v =>
+        let n = 0u64
+        for p in v.parts { p.unit.with() { u => if u.file() is .None { n += u.bytes() } } }
+        n
+    }
+    unpin(move v)
+    if bytes >= s.o.flush_bytes { s.flush_some()?; return true }
+    s.merge_due(false)?
+}
+fn Store.merge_due(s: Store, files: bool) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    let pick = v.with() { v => choose(v, s.o, files) }
+    if pick.is_empty() { unpin(move v); return false }
+    s.replace(move v, pick, files)?
+    true
+}
+fn Store.unflushed_before(s: Store, l: lp.wal.Lsn) -> bool needs { lp.disk.Disk } {
+    let v = s.pin()
+    defer unpin(move v)
+    v.with() { v =>
+        let any = false
+        for p in v.parts { any = any || (p.since < l && !p.in_file()) }
+        any
+    }
+}
+/// Writes units in memory to one file, oldest first, as many as fit.
+fn Store.flush_some(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    let pick = v.with() { v =>
+        let out: Vec<u64> = []
+        let rows = 0u64
+        for i in 0..v.parts.len() {
+            if v.parts[i].in_file() { continue }
+            rows += v.parts[i].alive()
+            if out.is_empty() || rows <= s.o.max_unit_rows.to_u64() { out.push(i) }
+        }
+        out
+    }
+    if pick.is_empty() { unpin(move v); return }
+    s.replace(move v, pick, true)?
+}
+
+fn Part.alive(p: Part) -> u64 { (p.dead.rows() - p.dead.count()).to_u64() }
+/// The bytes a merge would keep.
+fn Part.weight(p: Part) -> u64 { p.unit.with() { u => u.bytes() } * p.alive() / std.num.max(p.dead.rows().to_u64(), 1) }
+
+/// The units to merge next, among those in files or those in memory. Units are tiered by size, each tier
+/// `fanout` times the one before, and a tier is due when it holds `fanout` units. Every row is then
+/// rewritten once per tier. A unit that is mostly dead is due alone.
+priv fn choose(v: Version, o: Options, files: bool) -> Vec<u64> {
+    let tiers: Vec<Vec<u64>> = []
+    let limit = o.max_unit_rows.to_u64()
+    for i in 0..v.parts.len() {
+        if v.parts[i].in_file() != files || settling(v, v.parts[i].id()) { continue }
+        if files && v.parts[i].dead.count().to_u64() * 2 > v.parts[i].dead.rows().to_u64() { return [i] }
+        if v.parts[i].alive() * 2 > limit { continue }
+        let t = 0u64
+        let w = v.parts[i].weight() / PAGE
+        while w > 0 { w = w / o.fanout.to_u64(); t += 1 }
+        while tiers.len() <= t { tiers.push([]) }
+        tiers[t].push(i)
+    }
+    for tier in tiers {
+        if tier.len() < o.fanout.to_u64() { continue }
+        let out: Vec<u64> = []
+        let rows = 0u64
+        for i in tier {
+            rows += v.parts[i].alive()
+            if out.len() < MAX_INPUTS && rows <= limit { out.push(i) }
+        }
+        if out.len() >= 2 { return out }
+    }
+    []
+}
+/// Whether the key map still names places from before the merge that made `id`.
+priv fn settling(v: Version, id: lp.types.UnitId) -> bool {
+    let any = false
+    for m in v.moved { any = any || m.with() { m => m.to == id } }
+    any
+}
+
+/// Merges `pick` of `v` and installs the result. `v` keeps the inputs' files until a manifest without
+/// them is durable.
+fn Store.replace(s: Store, move v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk } fails { lp.types.Error } {
+    match try s.merge(v, pick, file) {
+        .Ok(_) => (),
+        .Err(e) => { unpin(move v); fail e },
+    }
+    s.keep(move v)
+    if file { s.save()? }
+}
+fn Store.merge(s: Store, v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let id = s.next_unit()
+    let inputs: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
+    defer inputs.drain_with() { move u => u.release() }
+    let routers = v.with() { v => share_all(v.routers) }
+    defer routers.drain_with() { move r => r.release() }
+    let ids: Vec<lp.types.UnitId> = []
+    let live: Vec<lp.rowset.RowSet> = []
+    let since = lp.wal.Lsn { n: std.u64.MAX }
+    v.with() { v =>
+        for i in 0..pick.len {
+            let p: view Part = v.parts[pick[i]]
+            inputs.push_linear(p.unit.share())
+            ids.push(p.id())
+            live.push(p.live())
+            if p.since < since { since = p.since }
+        }
+    }
+    let path = unit_path(s.dir, id)
+    let merged = lp.unit.merge(v.with() { v => plan_of(v.schema) }, id, inputs, live, routers, if file { .Some(path.clone()) } else { .None }) catch {
+        e => { if file { let _ = try lp.disk.Disk.remove(path) }; fail e }
+    }
+    let lp.unit.Merged { unit, to } = move merged
+
+    // For the key map: each new row's hash and the place it came from.
+    let rows = unit.rows().to_u64()
+    let from = Vec.filled<lp.types.Loc>(rows, lp.types.Loc { unit: id, row: 0 })
+    for i in 0..to.len() {
+        for r in 0..to[i].len() { if to[i][r] != lp.unit.DROPPED { from[to[i][r].to_u64()] = lp.types.Loc { unit: ids[i], row: r.to_u32() } } }
+    }
+    let hashes = Vec.filled<u64>(rows, 0)
+    match try unit.each_hash({ hash, row => hashes[row.to_u64()] = hash }) {
+        .Ok(_) => (),
+        .Err(e) => { drop_unit(s.dir, unit, true); fail e },
+    }
+
+    // From here nothing fails.
+    let slice = s.o.slice_rows.to_u64()
+    let small = rows <= slice
+    s.turn()
+    let now = s.pin()
+    let died: Vec<u32> = []
+    now.with() { now => for i in 0..ids.len() { died_since(now, ids[i], live[i], to[i], mut died) } }
+    let none = lp.rowset.Dead.none(unit.rows())
+    let dead = none.with(died)
+    none.release()
+    let next = now.with() { now => now.next([], ids) }
+    if small { s.repoint(id, hashes, from, 0, rows) }
+    if rows > 0 && dead.count() < dead.rows() {
+        next.parts.push_linear(Part { unit: std.sync.Shared.new(move unit), dead: move dead, since })
+        if !small { for i in 0..ids.len() { next.moved.push_linear(std.sync.Shared.new(Moved { from: ids[i], to: id, rows: std.mem.replace(mut to[i], []) })) } }
+    } else {
+        dead.release()
+        drop_unit(s.dir, unit, true)
+    }
+    s.publish(move next)
+    unpin(move now)
+    s.pass()
+    if small { return }
+
+    // A large merge moves the key map in slices, so commits wait at most for one.
+    let at = 0u64
+    while at < rows {
+        let end = std.num.min(at + slice, rows)
+        s.turn()
+        s.repoint(id, hashes, from, at, end)
+        s.pass()
+        at = end
+    }
+    s.turn()
+    let last = s.pin()
+    let settled = last.with() { v => v.next([], []) }
+    let moved = std.mem.replace(mut settled.moved, Vec.new_linear())
+    moved.drain_with() { move m => if m.with({ m => m.to == id }) { m.release() } else { settled.moved.push_linear(move m) } }
+    s.publish(move settled)
+    unpin(move last)
+    s.pass()
+}
+/// The new rows of those that were live at the merge's start and are not in `now`.
+priv fn died_since(now: Version, id: lp.types.UnitId, live: lp.rowset.RowSet, to: [u32], mut out: Vec<u32>) {
+    let gone = live.clone()
+    for p in now.parts { if p.id() == id { gone.minus(p.live()) } }
+    let r = gone.next(0)
+    while r < gone.rows() { out.push(to[r.to_u64()]); r = gone.next(r + 1) }
+}
+/// Points keys that still name their old place at the new one. A key written since is left alone.
+fn Store.repoint(s: Store, id: lp.types.UnitId, hashes: [u64], from: [lp.types.Loc], at: u64, end: u64) {
+    for r in at..end { let _ = s.keys.move_to(hashes[r], .Some(from[r]), lp.types.Loc { unit: id, row: r.to_u32() }) }
+}

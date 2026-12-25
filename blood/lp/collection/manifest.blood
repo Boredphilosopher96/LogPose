@@ -1,0 +1,258 @@
+/// The manifest, and everything that depends on it: creating, opening, replaying and closing.
+///
+///   magic | generation u32 | collection u32 | seq u64 | checkpoint u64 | schema | routers u16, each
+///   length and bytes | units u32, each id u64, rows u32, dead u32, dead rows u32.. | xxh64 of all before
+///
+/// It is written beside the old one, synced and renamed over it. `checkpoint` is where replay starts: every
+/// row logged before it is in a named unit, and every death before it is in the lists. Replaying a frame
+/// whose effect is already here changes nothing, because the frames after it are replayed too and the
+/// last write of a key wins.
+namespace lp.collection
+
+priv const MAGIC: u64 = 0x31304d504c
+priv const NAME: str = "MANIFEST"
+
+/// What is known about the manifest on disk. `kept` holds versions whose files it may still name.
+priv struct Saved {
+    priv generation: u32, priv checkpoint: lp.wal.Lsn,
+    priv kept: Vec<std.sync.Shared<Version>>,
+}
+priv struct Manifest {
+    priv generation: u32, priv id: u32, priv seq: lp.types.Seq, priv checkpoint: lp.wal.Lsn, priv schema: lp.types.Schema,
+    priv routers: Vec<lp.router.Router>, priv units: Vec<Listed>,
+}
+priv struct Listed { priv id: lp.types.UnitId, priv rows: u32, priv dead: Vec<u32> }
+
+/// Makes a collection. It is durable on return and takes writes at once.
+pub fn Store.create(dir: str, id: u32, move schema: lp.types.Schema, o: Options) -> Store needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    check_schema(schema)?
+    check_options(o)?
+    let lock = lp.disk.Disk.lock(dir)?
+    errdefer lp.disk.Disk.close(lock)
+    let routers: Vec<lp.router.Router> = []
+    for f in schema.fields { if f.kind is .Vector { dim, metric } { routers.push(lp.router.Router.new(dim, metric)) } }
+    let m = Manifest { generation: 0, id, seq: lp.types.Seq { n: 0 }, checkpoint: lp.wal.Lsn { n: 0 }, schema, routers: move routers, units: [] }
+    let s = assemble(dir, move m, o, lock, Vec.new_linear(), lp.keymap.KeyMap.new())
+    match try s.start() { .Ok(_) => s, .Err(e) => { s.shut(false); fail e } }
+}
+/// Opens a collection from its manifest. Hand `replay` every log frame from `checkpoint` on, then `start`.
+pub fn Store.open(dir: str, id: u32, o: Options) -> Store needs { lp.disk.Disk } fails { lp.types.Error } {
+    check_options(o)?
+    let lock = lp.disk.Disk.lock(dir)?
+    errdefer lp.disk.Disk.close(lock)
+    let m = take_manifest(read_file("$dir/$NAME")?)?
+    if m.id != id { fail .Corrupt { at: "$dir belongs to collection ${m.id}" } }
+    let keys = lp.keymap.KeyMap.new()
+    let parts: Vec<Part> = Vec.new_linear()
+    match try open_units(dir, m, keys, mut parts) {
+        .Ok(_) => assemble(dir, move m, o, lock, move parts, move keys),
+        .Err(e) => {
+            keys.close()
+            parts.drain_with() { move p => drop_part(dir, move p, false) }
+            fail e
+        },
+    }
+}
+priv fn open_units(dir: str, m: Manifest, keys: lp.keymap.KeyMap, mut parts: Vec<Part>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let plan = plan_of(m.schema)
+    for l in m.units {
+        let u = lp.unit.Unit.open(plan, unit_path(dir, l.id)) { kind, _bytes => !(kind is .Blocks) }?
+        let none = lp.rowset.Dead.none(u.rows())
+        let dead = if u.rows() == l.rows { none.with(l.dead) } else { none.share() }
+        none.release()
+        let fine = u.id() == l.id && u.rows() == l.rows
+        let read = try u.each_hash() { hash, row => if !dead.has(row) { let _ = keys.move_to(hash, .None, lp.types.Loc { unit: l.id, row }) } }
+        parts.push_linear(Part { unit: std.sync.Shared.new(move u), dead: move dead })
+        if !fine { fail .Corrupt { at: "$dir: unit ${l.id.n} is not the one the manifest names" } }
+        given(move read)?
+    }
+}
+priv fn check_options(o: Options) fails { lp.types.Error } {
+    if o.fanout < 2 || o.max_unit_rows == 0 || o.max_unit_rows >= lp.keymap.MAX_ROWS || o.flush_bytes == 0 || o.slice_rows == 0 { fail invalid("options out of range") }
+}
+priv fn assemble(dir: str, move m: Manifest, o: Options, lock: lp.disk.File, move parts: Vec<Part>, move keys: lp.keymap.KeyMap) -> Store {
+    let Manifest { generation, id, seq, checkpoint, schema, routers, .. } = move m
+    let shared: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
+    for r in move routers { shared.push_linear(std.sync.Shared.new(r)) }
+    let v = Version { seq, schema, routers: move shared, parts: move parts, moved: Vec.new_linear(), dir: dir.clone(), logged: checkpoint }
+    // Unit ids carry the generation, so no id from before a crash is given again.
+    let g = generation + 1
+    Store {
+        dir: dir.clone(), id, o, lock, keys: move keys,
+        now: std.sync.Mutex.new(std.sync.Shared.new(move v)),
+        line: std.sync.Mutex.new(Line { waiting: Vec.new_linear(), led: false }),
+        lead: std.sync.Mutex.new(Lead { replayed: [], replayed_bytes: 0, replayed_to: checkpoint, seq, logged: checkpoint }),
+        units: std.sync.Atomic.new(g.to_u64() << 32),
+        memory_work: std.sync.Mutex.new(()), file_work: std.sync.Mutex.new(()),
+        saved: std.sync.Mutex.new(Saved { generation: g, checkpoint, kept: Vec.new_linear() }),
+    }
+}
+
+/// Where replay starts. The log may be cut below the minimum over all collections.
+pub fn Store.checkpoint(s: Store) -> lp.wal.Lsn { s.saved.with() { mut k => k.checkpoint } }
+/// Takes one frame of this collection, in log order. Skips what the manifest covers.
+pub fn Store.replay(s: Store, at: lp.wal.Lsn, f: lp.wal.Frame) needs { lp.disk.Disk } fails { lp.types.Error } {
+    if at < s.checkpoint() { return }
+    s.lead.with() { mut c =>
+        s.take_frame(f.body, mut c.replayed)?
+        if f.seq > c.seq { c.seq = f.seq }
+        c.replayed_to = at
+        c.replayed_bytes += f.body.len()
+        if c.replayed.len() >= GROUP_OPS || c.replayed_bytes >= GROUP_BYTES { s.apply_replayed(mut c)? }
+    }
+}
+fn Store.take_frame(s: Store, body: [u8], mut out: Vec<Op>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = std.bytes.Reader.new(body)
+    let v = s.pin()
+    defer unpin(move v)
+    given(v.with() { v => try take_writes(mut r, v.schema, mut out) })?
+}
+fn Store.apply_replayed(s: Store, mut c: Lead) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let ops = std.mem.replace(mut c.replayed, [])
+    c.replayed_bytes = 0
+    let v = s.pin()
+    defer unpin(move v)
+    let staged = s.stage(v, move ops)?
+    // The last frame's own position: replaying it once more would be harmless.
+    c.logged = c.replayed_to
+    s.install(v, move staged, c.seq, c.logged)
+}
+/// Ends replay. Nothing but `pin`, `find` and `checkpoint` may be called before it.
+pub fn Store.start(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    s.lead.with() { mut c => s.apply_replayed(mut c)? }
+    let _ = s.advance()
+    // The new generation must be durable before a file is named after it. And only a manifest that this
+    // process wrote is sure to survive a power cut: one that a killed process renamed may give way to
+    // the one before, whose files must still be there.
+    s.save()?
+    s.sweep()?
+}
+
+/// Frees everything. All pins must have been given back and all calls have returned. Rows that no
+/// `flush` persisted come back from the log.
+pub fn Store.close(move s: Store) needs { lp.disk.Disk } { s.shut(false) }
+fn Store.shut(move s: Store, delete: bool) needs { lp.disk.Disk } {
+    let Store { lock, keys, now, line, lead, memory_work, file_work, saved, .. } = move s
+    let Saved { kept, .. } = std.sync.Mutex.into_inner(move saved)
+    kept.drain_with() { move v => drop_version(move v, delete) }
+    drop_version(std.sync.Mutex.into_inner(move now), delete)
+    let Line { waiting, .. } = std.sync.Mutex.into_inner(move line)
+    waiting.drain_with() { move t => { let Ticket { seat, .. } = move t; leave(move seat) } }
+    let _ = std.sync.Mutex.into_inner(move lead)
+    std.sync.Mutex.into_inner(move memory_work)
+    std.sync.Mutex.into_inner(move file_work)
+    keys.close()
+    lp.disk.Disk.close(lock)
+}
+
+/// Holds a version until the next manifest is durable.
+fn Store.keep(s: Store, move v: std.sync.Shared<Version>) { s.saved.with() { mut k => k.kept.push_linear(move v) } }
+/// Writes a manifest for the current version, and then lets go of files that only the old one named.
+fn Store.save(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } {
+    s.saved.with() { mut k =>
+        let v = s.pin()
+        let (bytes, checkpoint) = encoded(v, k.generation, s.id)
+        unpin(move v)
+        // After a failure either manifest may be the one on disk, so everything kept stays.
+        s.swap(bytes)?
+        k.checkpoint = checkpoint
+        // Everything kept so far left the version before the pin above.
+        std.mem.replace(mut k.kept, Vec.new_linear()).drain_with() { move v => unpin(move v) }
+    }
+}
+fn Store.swap(s: Store, bytes: [u8]) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let fresh = "${s.dir}/$NAME.new"
+    // The names of new units must be durable before a manifest that needs them can be.
+    lp.disk.Disk.sync_dir(s.dir)?
+    let _ = try lp.disk.Disk.remove(fresh)
+    let f = lp.disk.Disk.create(fresh)?
+    let written = try write_all(f, bytes)
+    lp.disk.Disk.close(f)
+    given(move written)?
+    lp.disk.Disk.rename(fresh, "${s.dir}/$NAME")?
+    lp.disk.Disk.sync_dir(s.dir)?
+}
+priv fn write_all(f: lp.disk.File, bytes: [u8]) needs { lp.disk.Disk } fails { lp.types.Error } {
+    lp.disk.Disk.write_at(f, 0, bytes)?
+    lp.disk.Disk.sync(f)?
+}
+priv fn read_file(path: str) -> std.bytes.Bytes needs { lp.disk.Disk } fails { lp.types.Error } {
+    let f = lp.disk.Disk.open(path)?
+    defer lp.disk.Disk.close(f)
+    let out = std.bytes.Bytes.new()
+    let size = lp.disk.Disk.size(f)?
+    if size >= 1u64 << 31 { fail .Corrupt { at: path.clone() } }
+    lp.disk.Disk.read_many([lp.disk.Read { file: f, at: 0, len: size.to_u32() }], mut out)?
+    out
+}
+/// Removes the files of units that are not in the version.
+fn Store.sweep(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    let named = v.with() { v => [unit_name(p.id()) for p in v.parts if p.in_file()] }
+    unpin(move v)
+    for name in lp.disk.Disk.list(s.dir)? {
+        if name.ends_with(".unit") && !named.contains(name) { lp.disk.Disk.remove("${s.dir}/$name")? }
+    }
+}
+
+priv fn encoded(v: std.sync.Shared<Version>, generation: u32, id: u32) -> (std.bytes.Bytes, lp.wal.Lsn) {
+    let bytes = std.bytes.Bytes.new()
+    let checkpoint = v.with() { v => put_manifest(v, generation, id, mut bytes) }
+    (move bytes, checkpoint)
+}
+/// Encodes `v` and returns its checkpoint.
+priv fn put_manifest(v: Version, generation: u32, id: u32, mut out: std.bytes.Bytes) -> lp.wal.Lsn {
+    let checkpoint = v.logged
+    let units = 0u32
+    for p in v.parts { if p.in_file() { units += 1 } else if p.since < checkpoint { checkpoint = p.since } }
+    out.push_u64_le(MAGIC)
+    out.push_u32_le(generation)
+    out.push_u32_le(id)
+    out.push_u64_le(v.seq.n)
+    out.push_u64_le(checkpoint.n)
+    put_schema(v.schema, mut out)
+    out.push_u16_le(v.routers.len().to_u16())
+    for r in v.routers {
+        let b = std.bytes.Bytes.new()
+        r.with() { r => r.encode(mut b) }
+        put_bytes(b, mut out)
+    }
+    out.push_u32_le(units)
+    for p in v.parts {
+        if !p.in_file() { continue }
+        out.push_u64_le(p.id().n)
+        out.push_u32_le(p.dead.rows())
+        out.push_u32_le(p.dead.count())
+        let dead = lp.rowset.RowSet.full(p.dead.rows())
+        dead.minus(p.live())
+        let r = dead.next(0)
+        while r < dead.rows() { out.push_u32_le(r); r = dead.next(r + 1) }
+    }
+    out.push_u64_le(std.hash.xxh64(out, 0))
+    checkpoint
+}
+priv fn take_manifest(bytes: [u8]) -> Manifest fails { lp.types.Error } {
+    if bytes.len < 16 || std.hash.xxh64(bytes[0..bytes.len - 8], 0) != std.bytes.load_u64_le(bytes, bytes.len - 8) { fail bad("manifest checksum") }
+    let r = std.bytes.Reader.new(bytes[0..bytes.len - 8])
+    if take_u64(mut r)? != MAGIC { fail bad("manifest version") }
+    let generation = take_u32(mut r)?
+    let id = take_u32(mut r)?
+    let seq = lp.types.Seq { n: take_u64(mut r)? }
+    let checkpoint = lp.wal.Lsn { n: take_u64(mut r)? }
+    let schema = take_schema(mut r)?
+    let routers: Vec<lp.router.Router> = []
+    for _i in 0..take_u16(mut r)? { routers.push(lp.router.Router.decode(take_bytes(mut r)?)?) }
+    let units: Vec<Listed> = []
+    for _i in 0..take_u32(mut r)? {
+        let id = lp.types.UnitId { n: take_u64(mut r)? }
+        let rows = take_u32(mut r)?
+        let dead: Vec<u32> = []
+        for _j in 0..take_u32(mut r)? {
+            let row = take_u32(mut r)?
+            if row >= rows { fail bad("manifest dead rows") }
+            dead.push(row)
+        }
+        units.push(Listed { id, rows, dead: move dead })
+    }
+    Manifest { generation, id, seq, checkpoint, schema: move schema, routers: move routers, units: move units }
+}

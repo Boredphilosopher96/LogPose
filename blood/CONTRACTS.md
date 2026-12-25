@@ -22,7 +22,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 | Node | One cluster in the router |
 | Dead rows | Rows of a unit that were later replaced or deleted |
 | Key map | Primary key to the row's current place |
-| Committer | The one task per collection that applies writes and installs merges |
+| Committer | Whoever holds a collection's turn: it applies writes or installs a merge |
 
 ## Invariants and proofs
 
@@ -119,11 +119,17 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 ### collection
 
 - Commit order: log is durable, key map moves, version is published, writer is acknowledged.
-- Merge order: build from a pinned version; on the committer, apply deaths that happened since the pin and publish with `moved`; repoint the key map in slices of 4,096 between commits; drop `moved`.
+- The committer is whichever writer holds the turn. It takes everything that queued behind it as one group, and one frame. Merges take turns too, so nothing else changes the key map or the version.
+- Merge order: build from a pinned version; in a turn, apply deaths that happened since the pin and publish with `moved`; repoint the key map in slices of 4,096, each in its own turn; drop `moved`. A merge of at most one slice does it all in one turn, and then the key map moves first and nothing is `moved`.
+- A read takes places from the key map first and pins second. `Version.spot` follows `moved`. If the version lacks a place, the read starts again.
+- Give a pin back with `unpin`: the last holder of a unit closes its file and deletes it.
 - Each key has at most one live row in a version.
 - A manifest names only files that are synced along with their directory. A checkpoint covers a log position only when every row before it is in a named file.
-- Files are deleted when no manifest names them and the last version holding them is released.
-- Proof: `protocol_tests.blood` checks every interleaving of the first two. Add a crash test that compares recovery with a model after each simulated power cut.
+- A merge keeps its own pin of the inputs until a manifest without them is durable, so a file outlives every manifest that may still name it. `start` writes a manifest before it removes leftovers, because one that a killed process renamed may not survive a power cut.
+- `flush` and `start` move the checkpoint to the end of the log, in a turn. So an idle collection does not hold the log back.
+- Unit ids start with a generation that `start` makes durable, so no id is used twice.
+- `Unknown` from the log ends writes until the engine is opened again. `Busy` means that merges and flushes are behind.
+- Proof: `protocol_tests` checks every interleaving of a commit, a merge and a read. `store_tests` compares the store with a model across power cuts and kills at every change, failed syncs, and concurrent writers, readers and merges.
 
 ### query
 

@@ -2,12 +2,14 @@
 Package {
     name: "lp.collection"
     caps: []
-    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "lp.disk_sim" }]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "lp.types" }
         Dep { name: "lp.rowset" }
         Dep { name: "lp.wal" }
         Dep { name: "lp.router" }
+        Dep { name: "lp.quant" }
         Dep { name: "lp.keymap" }
         Dep { name: "lp.unit" }
         Dep { name: "lp.disk" }

@@ -8,7 +8,7 @@
 /// between 10.3 and 12.9 bytes a key, where doubling would swing up to 20.6.
 namespace lp.keymap
 
-pub linear struct KeyMap { priv stripes: Vec<std.sync.Mutex<Stripe>> }
+pub struct KeyMap { priv stripes: Vec<std.sync.Mutex<Stripe>> }
 
 /// Open addressing over groups of 16. `used` counts full and deleted slots. The low 40 bits of a slot
 /// are `row | unit index << 24`, where the index points into `units`, because a unit id needs 64 bits.

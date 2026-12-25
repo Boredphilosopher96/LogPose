@@ -116,7 +116,7 @@ priv const PAGE_WORDS: u64 = 1024
 
 /// Rows of a unit that were replaced or deleted. Immutable: `with` copies only the 8 KiB pages it
 /// changes and shares the rest, so publishing a small group over a large unit stays cheap.
-pub linear struct Dead { priv rows: u32, priv count: u32, priv pages: Vec<std.sync.Shared<DeadPage>> }
+pub struct Dead { priv rows: u32, priv count: u32, priv pages: Vec<std.sync.Shared<DeadPage>> }
 pub struct DeadPage { priv words: Vec<u64> }
 
 /// No dead rows. All whole pages are one shared page of zeros, so this costs 8 KiB at most twice.
