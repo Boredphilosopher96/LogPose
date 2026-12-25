@@ -79,7 +79,7 @@ priv fn sized(metric: lp.types.Metric, v: [f32], mut out: Vec<f32>) {
 pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) needs { lp.kern.Ahead } requires vectors.len % r.dim.to_u64() == 0 {
     let n = r.dim.to_u64()
     let q = r.blank.clone()
-    let few = lp.quant.TopK.new(8)
+    let few = lp.quant.TopK.new(FEW)
     let v: Vec<f32> = []
     let moved = Vec.filled<f32>(n, 0.0)
     let origin = Vec.filled<f32>(n, 0.0)
@@ -91,7 +91,7 @@ pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) n
         few.clear()
         rank(r, q, mut few)
         let found = r.nearest(v, moved, few)
-        let count: u64 = 8
+        let count: u64 = FEW.to_u64()
         while !found.1 && count < r.leaves.len() {
             count = 8 * count
             let more = lp.quant.TopK.new(std.num.min(count, r.leaves.len()).to_u32())
@@ -102,22 +102,25 @@ pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) n
     }
 }
 
+priv const FEW: u32 = 8
+
 /// The leaf in `pool` nearest to `v`, and whether every leaf outside is farther. `moved` is `v` less `middle`.
 priv fn Router.nearest(r: Router, v: [f32], moved: [f32], pool: lp.quant.TopK) -> (u32, bool) {
+    // A nearer leaf than one at `best` lies within `size + sqrt(best)` of `middle`. The estimate of its
+    // distance has a standard error of a sixteenth of `2 * size * that / sqrt(dim)`. This allows four.
+    let size = lp.kern.dot(moved, moved).sqrt()
+    let four = 0.5 * size / r.dim.to_f32().sqrt()
     let best = std.f32.INFINITY
     let id = r.leaves[0]
-    for h in pool.hits() {
+    for h in pool.sorted() {
+        if h.dist > best + four * (size + best.sqrt()) { return (id, true) }
         let d = lp.kern.l2(v, r.centroid(lp.types.NodeId { n: h.row }))
         if d < best || (d == best && h.row < id) {
             best = d
             id = h.row
         }
     }
-    // A nearer leaf lies within `size + sqrt(best)` of `middle`. An estimate of its distance has a standard
-    // error of a sixteenth of `2 * size * that / sqrt(dim)`, and this allows five.
-    let size = lp.kern.dot(moved, moved).sqrt()
-    let room = 0.6 * size * (size + best.sqrt()) / r.dim.to_f32().sqrt()
-    (id, pool.bound() > best + room)
+    (id, false)
 }
 
 pub fn Router.centroid(r: Router, id: lp.types.NodeId) -> [f32] from { r } {
