@@ -30,6 +30,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 - Byte order of `encode_key` equals value order, for tuples of the same kinds. Different tuples have different bytes. `-0.0` equals `0.0`; NaN is refused at validation.
 - Only the `Scalar` kinds can be a key or an index term. The byte layout is in the comment on `encode_key`. `prefix_end` turns a string prefix into a range.
+- A vector field has at most `MAX_DIM` dimensions. Validation refuses a vector whose squared length is not finite, so distances never overflow.
 - Proof: property test over random tuples, including empty strings, embedded zero bytes and integer limits.
 
 ### rowset
@@ -55,6 +56,9 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 - Ids are never reused, and a split keeps every other node unchanged.
 - `walk` yields each leaf once, in ascending key order.
+- An infinite `beta` puts every key at minus infinity, so a scan never stops early and is exact.
+- `ROOT` is a leaf, and a step of `walk`, until its first split.
+- To split many nodes, `cluster` each on its own, in parallel if wanted, and `grow` once. A sample without two distinct vectors leaves its node a leaf.
 - For any vector, each older router's assigned node is a leaf of the newer router or an ancestor of leaves there.
 - Proof: random split sequences against a plain array model.
 

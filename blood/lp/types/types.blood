@@ -15,6 +15,8 @@ pub const ROOT: NodeId = NodeId { n: 0u32 }
 @derive(Copy, Eq, Hash, Show) pub struct Loc { pub unit: UnitId, pub row: u32 }
 
 @derive(Copy, Eq, Show) pub enum Metric { L2, Cosine, Dot }
+/// The widest vector field. Beyond it the lookup tables of `lp.quant` have too few steps.
+pub const MAX_DIM: u32 = 16384
 
 @derive(Copy, Eq, Show) pub enum Kind {
     Bool, I64, F64, Time, Str, Bytes, Json,

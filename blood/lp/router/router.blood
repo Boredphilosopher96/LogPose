@@ -1,35 +1,389 @@
 /// The centroid tree. One per vector field and collection, immutable, replaced as a whole. All units
 /// share it, so a query routes once however many units there are, and merges copy unchanged clusters.
+///
+/// Distances to leaves come from 8-bit copies of the centroids: a pass over 2,000 leaves of 768
+/// dimensions reads 1.5 MB instead of 6 MB, which fits in a core's own cache.
 namespace lp.router
 
 /// `radius` is the mean distance of the node's rows to its centroid.
 @derive(Copy, Show) pub struct Node { pub id: lp.types.NodeId, pub parent: lp.types.NodeId, pub leaf: bool, pub radius: f32 }
-pub struct Router { priv dim: u32, priv metric: lp.types.Metric, priv nodes: Vec<Node>, priv centroids: Vec<f32> }
+
+/// What a leaf needs for a distance, besides its 8-bit centroid. That copy holds `centroid - middle` in
+/// steps of `step`, so data far from the origin loses no precision.
+@derive(Copy) priv struct Leaf {
+    priv id: u32,
+    /// The sum of the 8-bit centroid's numbers.
+    priv sum: i32,
+    priv step: f32,
+    /// `|centroid - middle|^2`, and `middle . (centroid - middle)`.
+    priv square: f32, priv across: f32,
+}
+
+/// Node `i` has id `i`. `middle` is the mean of the leaves.
+pub struct Router {
+    priv dim: u32, priv metric: lp.types.Metric, priv nodes: Vec<Node>, priv centroids: Vec<f32>,
+    priv leaves: Vec<Leaf>, priv small: Vec<i8>, priv middle: Vec<f32>,
+}
 
 /// Only `ROOT`, whose centroid is the origin.
-pub fn Router.new(dim: u32, metric: lp.types.Metric) -> Router { Router { dim, metric, nodes: [], centroids: [] } }
-/// The nearest leaf of each vector.
-pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) { let _ = vectors.len; let _ = r.dim; out.push(lp.types.ROOT) }
-pub fn Router.centroid(r: Router, id: lp.types.NodeId) -> [f32] from { r } { let _ = id; r.centroids.view_of() }
-/// `id`'s ancestors up to and including `ROOT`. A unit written before a split still files rows under them.
-pub fn Router.ancestors(r: Router, id: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) { let _ = r.dim; if id != lp.types.ROOT { out.push(lp.types.ROOT) } }
+pub fn Router.new(dim: u32, metric: lp.types.Metric) -> Router requires dim > 0 && dim <= lp.types.MAX_DIM {
+    indexed(dim, metric, [Node { id: lp.types.ROOT, parent: lp.types.ROOT, leaf: true, radius: 0.0 }], Vec.filled(dim.to_u64(), 0.0))
+}
 
-/// Leaves in the order a query should visit them: ascending `dist(q, centroid) - beta * radius`.
-pub struct Walk { priv keys: Vec<f32>, priv ids: Vec<lp.types.NodeId>, priv at: u64 }
+/// Builds the 8-bit leaves from the nodes.
+priv fn indexed(dim: u32, metric: lp.types.Metric, move nodes: Vec<Node>, move centroids: Vec<f32>) -> Router {
+    let n = dim.to_u64()
+    let middle = Vec.filled<f32>(n, 0.0)
+    let count: u64 = 0
+    for node in nodes {
+        if !node.leaf { continue }
+        count += 1
+        let at = node.id.n.to_u64() * n
+        for i in 0..n { middle[i] = middle[i] + centroids[at + i] }
+    }
+    for x in mut middle { x = x / count.to_f32() }
+    let leaves = Vec.with_capacity<Leaf>(count)
+    let small = Vec.with_capacity<i8>(count * n)
+    for node in nodes {
+        if !node.leaf { continue }
+        let c = centroids.view_of()[node.id.n.to_u64() * n..(node.id.n.to_u64() + 1) * n]
+        let widest = 0.0f32
+        let across = 0.0f32
+        for i in 0..n {
+            widest = std.f32.max(widest, (c[i] - middle[i]).abs())
+            across += middle[i] * (c[i] - middle[i])
+        }
+        let sum: i32 = 0
+        for i in 0..n {
+            let x = nearest(if widest > 0.0 { (c[i] - middle[i]) / widest * 127.0 } else { 0.0 })
+            sum += x
+            small.push(x.to_i8())
+        }
+        leaves.push(Leaf { id: node.id.n, sum, step: widest / 127.0, square: lp.kern.l2(c, middle), across })
+    }
+    Router { dim, metric, nodes, centroids, leaves, small, middle }
+}
+
+@inline
+priv fn nearest(x: f32) -> i32 { (x + if x < 0.0 { -0.5f32 } else { 0.5f32 }).to_i32() }
+
+/// A vector ready to be compared with the leaves: `code` holds `v - middle` in steps, plus 128.
+priv struct Probe { priv v: Vec<f32>, priv code: Vec<u8>, priv step: f32, priv square: f32 }
+priv fn probe(r: Router) -> Probe {
+    Probe { v: Vec.with_capacity(r.dim.to_u64()), code: Vec.with_capacity(r.dim.to_u64()), step: 0.0, square: 0.0 }
+}
+priv fn point(r: Router, v: [f32], mut p: Probe) {
+    p.v.clear()
+    let size = if r.metric is .Cosine { lp.kern.dot(v, v).sqrt() } else { 1.0 }
+    let by = if size > 0.0 { 1.0 / size } else { 0.0 }
+    let widest = 0.0f32
+    for i in 0..v.len {
+        let x = v[i] * by
+        p.v.push(x)
+        widest = std.f32.max(widest, (x - r.middle[i]).abs())
+    }
+    p.step = widest / 127.0
+    p.square = lp.kern.l2(p.v, r.middle)
+    // Divided first: `127 / widest` is infinite for the tiniest vectors.
+    let by = if widest > 0.0 { widest } else { 1.0 }
+    p.code.clear()
+    for i in 0..v.len { p.code.push((nearest((p.v[i] - r.middle[i]) / by * 127.0) + 128).to_u8()) }
+}
+
+/// `(v - middle) . (centroid - middle)` for leaf `i`, rounded.
+@inline
+priv fn rough(r: Router, p: Probe, i: u64) -> f32 {
+    let n = r.dim.to_u64()
+    let sum = lp.kern.dot_u8i8(p.code, r.small.view_of()[i * n..(i + 1) * n])
+    p.step * r.leaves[i].step * (sum - 128 * r.leaves[i].sum).to_f32()
+}
+
+/// The nearest leaf of each vector, by L2 distance (between unit vectors for cosine). Leaves are screened
+/// by 8-bit distances, so a vector ruled by one huge coordinate may get a near one instead.
+pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) requires vectors.len % r.dim.to_u64() == 0 {
+    let n = r.dim.to_u64()
+    let p = probe(r)
+    let dists = Vec.filled<f32>(r.leaves.len(), 0.0)
+    for k in 0..vectors.len / n {
+        if r.leaves.len() == 1 {
+            out.push(lp.types.NodeId { n: r.leaves[0].id })
+            continue
+        }
+        point(r, vectors[k * n..(k + 1) * n], mut p)
+        let least = std.f32.INFINITY
+        for i in 0..r.leaves.len() {
+            // Two standard errors of the rounding on each side, so a leaf that may be nearest stays in.
+            let leaf = r.leaves[i]
+            let noise = 4.0 * ((p.step * p.step * leaf.square + leaf.step * leaf.step * p.square) / 12.0).sqrt()
+            let d = p.square + leaf.square - 2.0 * rough(r, p, i)
+            dists[i] = d - noise
+            least = std.f32.min(least, d + noise)
+        }
+        let best = std.f32.INFINITY
+        let id = r.leaves[0].id
+        for i in 0..r.leaves.len() {
+            if !(dists[i] <= least) { continue }
+            let d = lp.kern.l2(p.v, Router.centroid(r, lp.types.NodeId { n: r.leaves[i].id }))
+            if d < best {
+                best = d
+                id = r.leaves[i].id
+            }
+        }
+        out.push(lp.types.NodeId { n: id })
+    }
+}
+
+pub fn Router.centroid(r: Router, id: lp.types.NodeId) -> [f32] from { r } {
+    let n = r.dim.to_u64()
+    r.centroids.view_of()[id.n.to_u64() * n..(id.n.to_u64() + 1) * n]
+}
+/// Every node, in id order.
+pub fn Router.nodes(r: Router) -> [Node] from { r } { r.nodes.view_of() }
+
+/// `id`'s ancestors up to and including `ROOT`. A unit written before a split still files rows under them.
+pub fn Router.ancestors(r: Router, id: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) {
+    let at = id
+    while at != lp.types.ROOT {
+        at = r.nodes[at.n.to_u64()].parent
+        out.push(at)
+    }
+}
+
+/// Leaves in the order a query should visit them: ascending `dist(q, centroid) - beta * radius`, on the
+/// scale of `lp.quant.Hit.dist`. A heap, so a query that stops early sorts only what it visits.
+pub struct Walk { priv heap: Vec<Step> }
 @derive(Copy, Show) pub struct Step { pub id: lp.types.NodeId, pub key: f32 }
-pub fn Router.walk(r: Router, q: [f32], beta: f32) -> Walk { let _ = r.dim; let _ = q.len; let _ = beta; Walk { keys: [], ids: [], at: 0 } }
+
+/// An infinite `beta` puts every key at minus infinity: a scan that uses it never stops early and is
+/// exact. `ROOT` is a leaf, and so a step, until its first split.
+pub fn Router.walk(r: Router, q: [f32], beta: f32) -> Walk requires q.len == r.dim.to_u64() && beta >= 0.0 {
+    let p = probe(r)
+    point(r, q, mut p)
+    let size = lp.kern.dot(p.v, p.v).sqrt()
+    let shift = lp.kern.dot(p.v, r.middle)
+    let heap = Vec.with_capacity<Step>(r.leaves.len())
+    for i in 0..r.leaves.len() {
+        let leaf = r.leaves[i]
+        let slack = beta * r.nodes[leaf.id.to_u64()].radius
+        let key = if beta.is_infinite() {
+            std.f32.NEG_INFINITY
+        } else {
+            match r.metric {
+                .Dot => 0.0 - (rough(r, p, i) + leaf.across + shift) - slack * size
+                .L2 => signed_square(std.f32.max(0.0, p.square + leaf.square - 2.0 * rough(r, p, i)).sqrt() - slack)
+                .Cosine => 0.5 * signed_square(std.f32.max(0.0, p.square + leaf.square - 2.0 * rough(r, p, i)).sqrt() - slack)
+            }
+        }
+        heap.push(Step { id: lp.types.NodeId { n: leaf.id }, key })
+    }
+    let i = heap.len() / 2
+    while i > 0 {
+        i -= 1
+        sink(mut heap, i)
+    }
+    Walk { heap }
+}
+
+@inline
+priv fn signed_square(x: f32) -> f32 { x * x.abs() }
+@inline
+priv fn before(a: Step, b: Step) -> bool { if a.key != b.key { a.key < b.key } else { a.id.n < b.id.n } }
+
+/// Moves the step at `i` down to its place in a heap with the least key first.
+priv fn sink(mut heap: Vec<Step>, from: u64) {
+    let i = from
+    let s = heap[i]
+    loop {
+        let c = 2 * i + 1
+        if c >= heap.len() { break }
+        if c + 1 < heap.len() && before(heap[c + 1], heap[c]) { c += 1 }
+        if !before(heap[c], s) { break }
+        heap[i] = heap[c]
+        i = c
+    }
+    heap[i] = s
+}
+
 /// The scan stops at the first step whose `key` is past the current k-th distance.
 pub fn Walk.next(mut w: Walk) -> Option<Step> {
-    if w.at >= w.ids.len() { return .None }
-    let s = Step { id: w.ids[w.at], key: w.keys[w.at] }
-    w.at += 1
-    .Some(s)
+    if w.heap.len() == 0 { return .None }
+    let first = w.heap[0]
+    let last = w.heap.len() - 1
+    w.heap[0] = w.heap[last]
+    w.heap.truncate(last)
+    if last > 0 { sink(mut w.heap, 0) }
+    .Some(first)
 }
 
-/// A router where `id` gained `fanout` children found by k-means over `sample`. Other nodes keep
-/// their ids and centroids.
-pub fn Router.split(r: Router, id: lp.types.NodeId, sample: [f32], fanout: u32, seed: u64) -> Router requires fanout >= 2 {
-    let _ = id; let _ = sample.len; let _ = seed; Router { dim: r.dim, metric: r.metric, nodes: r.nodes.clone(), centroids: r.centroids.clone() }
+/// Children found for one leaf. Finding them needs no router, so many leaves can be split at once and
+/// installed together.
+pub struct Split { pub id: lp.types.NodeId, priv centroids: Vec<f32>, priv radii: Vec<f32> }
+
+/// Finds up to `fanout` children of `id` by k-means over `sample`, rows of that node. 128 rows per child
+/// are enough. Fewer children come back when the sample holds fewer distinct vectors.
+pub fn cluster(dim: u32, metric: lp.types.Metric, id: lp.types.NodeId, sample: [f32], fanout: u32, seed: u64) -> Split
+    requires fanout >= 2 && dim > 0 && dim <= lp.types.MAX_DIM && sample.len % dim.to_u64() == 0
+{
+    let n = dim.to_u64()
+    let rows = sample.len / n
+    let xs = sample.to_vec()
+    if metric is .Cosine {
+        for i in 0..rows {
+            let size = lp.kern.dot(xs.view_of()[i * n..(i + 1) * n], xs.view_of()[i * n..(i + 1) * n]).sqrt()
+            if size > 0.0 { for j in i * n..(i + 1) * n { xs[j] = xs[j] / size } }
+        }
+    }
+    let dists = Vec.filled<f32>(rows, std.f32.INFINITY)
+    let owner = Vec.filled<u32>(rows, 0)
+    let centers = seeds(xs, n, fanout.to_u64(), seed, mut dists, mut owner)
+    let k = centers.len() / n
+    for _round in 0..ROUNDS {
+        // `dists` and `owner` describe `centers`. Move each centre to the mean of its rows.
+        let counts = Vec.filled<u32>(k, 0)
+        let sums = Vec.filled<f32>(k * n, 0.0)
+        for i in 0..rows {
+            let c = owner[i].to_u64()
+            counts[c] = counts[c] + 1
+            for j in 0..n { sums[c * n + j] = sums[c * n + j] + xs[i * n + j] }
+        }
+        for c in 0..k {
+            // A child that lost all its rows keeps its centre.
+            if counts[c] == 0 { continue }
+            for j in c * n..(c + 1) * n { centers[j] = sums[j] / counts[c].to_f32() }
+        }
+        let moved: u64 = 0
+        for i in 0..rows {
+            let x = xs.view_of()[i * n..(i + 1) * n]
+            let best = std.f32.INFINITY
+            let at: u32 = 0
+            for c in 0..k {
+                let d = lp.kern.l2(x, centers.view_of()[c * n..(c + 1) * n])
+                if d < best {
+                    best = d
+                    at = c.to_u32()
+                }
+            }
+            if owner[i] != at { moved += 1 }
+            owner[i] = at
+            dists[i] = best
+        }
+        if moved * 200 <= rows { break }
+    }
+    let radii = Vec.filled<f32>(k, 0.0)
+    let counts = Vec.filled<u32>(k, 0)
+    let total = 0.0f32
+    for i in 0..rows {
+        let c = owner[i].to_u64()
+        radii[c] = radii[c] + dists[i].sqrt()
+        counts[c] = counts[c] + 1
+        total += dists[i].sqrt()
+    }
+    // A child seen through a few rows looks tighter than it is. Half the average is the least.
+    let floor = if rows > 0 { 0.5 * total / rows.to_f32() } else { 0.0 }
+    for c in 0..k { radii[c] = std.f32.max(floor, radii[c] / std.num.max(counts[c], 1).to_f32()) }
+    Split { id, centroids: centers, radii }
 }
-pub fn Router.encode(r: Router, mut out: std.bytes.Bytes) { out.push_u32_le(r.dim) }
-pub fn Router.decode(bytes: [u8]) -> Router fails { lp.types.Error } { let _ = bytes.len; fail .Invalid { why: "todo" } }
+
+/// The most k-means rounds. It ends sooner once under 0.5% of the rows change owner.
+priv const ROUNDS: u64 = 10
+
+/// First centres: rows drawn with odds in proportion to their squared distance from the centres so far
+/// (k-means++). Leaves each row's nearest centre in `owner` and the distance in `dists`.
+priv fn seeds(xs: [f32], n: u64, fanout: u64, seed: u64, mut dists: [f32], mut owner: [u32]) -> Vec<f32> {
+    let rows = dists.len
+    let out: Vec<f32> = []
+    if rows == 0 { return out }
+    let r = std.rand.seeded(seed)
+    let pick = r.below(rows)
+    for c in 0..fanout {
+        for x in xs[pick * n..(pick + 1) * n] { out.push(x) }
+        let total = 0.0f64
+        for i in 0..rows {
+            let d = lp.kern.l2(xs[i * n..(i + 1) * n], out.view_of()[c * n..(c + 1) * n])
+            if d < dists[i] {
+                dists[i] = d
+                owner[i] = c.to_u32()
+            }
+            total += dists[i].to_f64()
+        }
+        if total == 0.0 { break }
+        let left = r.unit() * total
+        // Rounding can leave a remainder past the last row, so the last candidate stands.
+        for i in 0..rows {
+            if dists[i] == 0.0 { continue }
+            pick = i
+            left -= dists[i].to_f64()
+            if left < 0.0 { break }
+        }
+    }
+    out
+}
+
+/// A router with every split installed. Children get the next free ids, in order. Other nodes keep their
+/// ids and centroids. A split that found fewer than two children leaves its node a leaf.
+pub fn Router.grow(r: Router, splits: [Split]) -> Router {
+    let n = r.dim.to_u64()
+    let nodes = r.nodes.clone()
+    let centroids = r.centroids.clone()
+    for s in splits {
+        assert nodes[s.id.n.to_u64()].leaf && s.centroids.len() == s.radii.len() * n
+        if s.radii.len() < 2 { continue }
+        nodes[s.id.n.to_u64()].leaf = false
+        for radius in s.radii {
+            nodes.push(Node { id: lp.types.NodeId { n: nodes.len().to_u32() }, parent: s.id, leaf: true, radius })
+        }
+        for x in s.centroids { centroids.push(x) }
+    }
+    indexed(r.dim, r.metric, move nodes, move centroids)
+}
+
+priv const MAGIC: u32 = 0x3152_504c
+
+/// Bytes, little-endian: magic, dim, metric, node count; then per node its parent and radius; then the
+/// centroids. The rest follows from these. The file that holds them has the checksum.
+pub fn Router.encode(r: Router, mut out: std.bytes.Bytes) {
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(r.dim)
+    out.push_u32_le(match r.metric { .L2 => 0, .Cosine => 1, .Dot => 2 })
+    out.push_u32_le(r.nodes.len().to_u32())
+    for node in r.nodes {
+        out.push_u32_le(node.parent.n)
+        out.push_u32_le(node.radius.to_bits())
+    }
+    for x in r.centroids { out.push_u32_le(x.to_bits()) }
+}
+
+pub fn Router.decode(bytes: [u8]) -> Router fails { lp.types.Error } {
+    if bytes.len < 16 || std.bytes.load_u32_le(bytes, 0) != MAGIC { fail corrupt("header") }
+    let dim = std.bytes.load_u32_le(bytes, 4)
+    let metric: lp.types.Metric = match std.bytes.load_u32_le(bytes, 8) {
+        0 => .L2
+        1 => .Cosine
+        2 => .Dot
+        _ => fail corrupt("metric")
+    }
+    let count = std.bytes.load_u32_le(bytes, 12).to_u64()
+    // Both factors are below 2^32, so only the product with 4 could overflow.
+    let floats = count * dim.to_u64()
+    if dim == 0 || dim > lp.types.MAX_DIM || count == 0 || floats > bytes.len || bytes.len != 16 + 8 * count + 4 * floats { fail corrupt("length") }
+    let nodes = Vec.with_capacity<Node>(count)
+    for i in 0..count {
+        let parent = std.bytes.load_u32_le(bytes, 16 + 8 * i)
+        let radius = std.f32.from_bits(std.bytes.load_u32_le(bytes, 20 + 8 * i))
+        if (i > 0 && parent.to_u64() >= i) || (i == 0 && parent != 0) || !radius.is_finite() || radius < 0.0 { fail corrupt("node") }
+        nodes.push(Node { id: lp.types.NodeId { n: i.to_u32() }, parent: lp.types.NodeId { n: parent }, leaf: true, radius })
+        if i > 0 { nodes[parent.to_u64()].leaf = false }
+    }
+    let centroids = Vec.with_capacity<f32>(floats)
+    for i in 0..floats {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, 16 + 8 * count + 4 * i))
+        centroids.push(x)
+    }
+    for i in 0..count {
+        let c = centroids.view_of()[i * dim.to_u64()..(i + 1) * dim.to_u64()]
+        if !lp.kern.dot(c, c).is_finite() { fail corrupt("centroid") }
+    }
+    indexed(dim, metric, move nodes, move centroids)
+}
+
+priv fn corrupt(what: str) -> lp.types.Error { .Corrupt { at: "router $what" } }

@@ -335,13 +335,13 @@ test "cosine is right for long and short vectors" {
 
 test "the widest vectors work" {
     let r = std.rand.seeded(1)
-    let s = Spec { dim: MAX_DIM, metric: .Cosine, seed: 1 }
-    let zero = Vec.filled<f32>(MAX_DIM.to_u64(), 0.0)
-    let v = cloud(mut r, MAX_DIM, 32, [])
+    let s = Spec { dim: lp.types.MAX_DIM, metric: .Cosine, seed: 1 }
+    let zero = Vec.filled<f32>(lp.types.MAX_DIM.to_u64(), 0.0)
+    let v = cloud(mut r, lp.types.MAX_DIM, 32, [])
     let near = std.bytes.Bytes.new()
     let ext = std.bytes.Bytes.new()
     encode(s, zero, v, mut near, mut ext)
-    let q = Query.new(s, row_of(v, MAX_DIM.to_u64(), 5))
+    let q = Query.new(s, row_of(v, lp.types.MAX_DIM.to_u64(), 5))
     Query.aim(mut q, zero)
     let top = TopK.new(1)
     let _ = scan_block(q, near, ext, 0xffff_ffff, 0, 0, mut top)
