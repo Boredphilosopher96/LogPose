@@ -1,0 +1,402 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Limits every server runs under, and the client's own CPUs. Keeping them
+// apart stops the load generator from taking time from the server.
+type limits struct {
+	ServerCPUs string `json:"server_cpus"`
+	ClientCPUs string `json:"client_cpus"`
+	MemoryMB   int    `json:"server_memory_mb"`
+}
+
+// HNSW build parameters, the same for every graph index.
+const (
+	hnswM     = 16
+	hnswBuild = 200
+)
+
+// spec says how to start one system in Docker and how to talk to it.
+type spec struct {
+	image   string
+	dataDir string // where the container keeps its data
+	// args returns extra docker flags, then the image's command.
+	args    func(d Durability, memoryMB int, scratch string) (flags, command []string, err error)
+	docs    func(s *server, d Durability) DocStore    // nil if not supported
+	vectors func(s *server, d Durability) VectorStore // nil if not supported
+	// log matches the files the write-ahead log lives in.
+	log *regexp.Regexp
+	// notes explain settings a reader needs to judge the numbers.
+	notes []string
+}
+
+var systems = map[string]spec{
+	"cassandra": {
+		image: "cassandra:5.0", dataDir: "/var/lib/cassandra", args: cassandraArgs,
+		log:     regexp.MustCompile("commitlog"),
+		docs:    func(s *server, _ Durability) DocStore { return &cassandra{server: s} },
+		vectors: func(s *server, _ Durability) VectorStore { return &cassandraVectors{cassandra{server: s}} },
+		notes: []string{
+			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes. The heap is 40% of the memory limit.",
+			"The official image runs Java 17, where Cassandra's vector library falls back to scalar distance code. It needs Java 20 or later for SIMD.",
+			"fsync is commitlog_sync: batch. default is commitlog_sync: periodic, which can lose up to 10 s of acknowledged writes on power loss.",
+			"Vector recall is tuned through LIMIT, because Cassandra 5.0 has no beam width setting.",
+		},
+	},
+	"scylladb": {
+		image: "scylladb/scylla:2025.4", dataDir: "/var/lib/scylla", args: scyllaArgs,
+		log:  regexp.MustCompile("commitlog"),
+		docs: func(s *server, _ Durability) DocStore { return &cassandra{server: s, scylla: true} },
+		notes: []string{
+			"Runs in developer mode because the disk is ext4. ScyllaDB recommends XFS, so its writes may be faster in production.",
+			"Has equality indexes only, and no vector search in the self-hosted image.",
+		},
+	},
+	"mongodb": {
+		image: "mongo:8.0", dataDir: "/data/db", args: mongoArgs,
+		log:  regexp.MustCompile("journal"),
+		docs: func(_ *server, d Durability) DocStore { return &mongoDB{durability: d} },
+		notes: []string{
+			"fsync is write concern j: true. default is w: 1 without waiting for the journal.",
+			"Community edition has no vector index.",
+		},
+	},
+	"milvus": {
+		image: "milvusdb/milvus:v2.6.24", dataDir: "/var/lib/milvus", args: milvusArgs,
+		log:     regexp.MustCompile("/wp/|rdb_data"),
+		docs:    func(*server, Durability) DocStore { return &milvus{} },
+		vectors: func(*server, Durability) VectorStore { return &milvus{indexType: "HNSW"} },
+		notes: []string{
+			"Standalone, embedded etcd, local storage. Reads use Bounded consistency, its default, and Strong where the workload needs read-your-writes.",
+			"fsync uses the Woodpecker log on local disk. default uses the log a standalone server picks for itself, RocksMQ, which does not sync before it acknowledges.",
+		},
+	},
+}
+
+func init() {
+	for name, indexType := range map[string]string{"milvus-sq8": "HNSW_SQ", "milvus-rabitq": "IVF_RABITQ"} {
+		s := systems["milvus"]
+		s.docs = nil
+		s.vectors = func(*server, Durability) VectorStore { return &milvus{indexType: indexType} }
+		systems[name] = s
+	}
+}
+
+func cassandraArgs(d Durability, memoryMB int, _ string) ([]string, []string, error) {
+	edits := `set -e
+cd /etc/cassandra
+sed -i -e '/^storage_compatibility_mode:/d' -e '/^compaction_throughput:/d' -e 's/inherits: skiplist/inherits: trie/' cassandra.yaml
+printf 'storage_compatibility_mode: NONE\ncompaction_throughput: 0MiB/s\nsstable:\n  selected_format: bti\n' >> cassandra.yaml
+`
+	if d == Fsync {
+		edits += "sed -i -e '/^commitlog_sync_period:/d' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' cassandra.yaml\n"
+	}
+	return []string{
+		"-e", fmt.Sprintf("MAX_HEAP_SIZE=%dM", memoryMB*4/10), "-e", fmt.Sprintf("HEAP_NEWSIZE=%dM", memoryMB/10),
+		"-e", "JVM_EXTRA_OPTS=-Dcassandra.sai.vector.allow_custom_parameters=true",
+		"-e", "CASSANDRA_LISTEN_ADDRESS=127.0.0.1", "-e", "CASSANDRA_BROADCAST_ADDRESS=127.0.0.1",
+		"-e", "CASSANDRA_RPC_ADDRESS=127.0.0.1",
+		"--entrypoint", "bash",
+	}, []string{"-c", edits + "exec docker-entrypoint.sh cassandra -f"}, nil
+}
+
+func scyllaArgs(d Durability, memoryMB int, _ string) ([]string, []string, error) {
+	edits := "set -e\n"
+	if d == Fsync {
+		edits += `sed -i -e '/^commitlog_sync_period_in_ms:/d' -e 's/^commitlog_sync:.*/commitlog_sync: batch\ncommitlog_sync_batch_window_in_ms: 1/' /etc/scylla/scylla.yaml
+`
+	}
+	return []string{"--user", "root", "--entrypoint", "bash"}, []string{"-c", edits +
+		fmt.Sprintf("exec /docker-entrypoint.py --smp 2 --memory %dM ", memoryMB*8/10) +
+		"--overprovisioned 1 --io-setup 0 --disable-version-check " +
+		"--listen-address 127.0.0.1 --rpc-address 127.0.0.1 --broadcast-address 127.0.0.1 --broadcast-rpc-address 127.0.0.1 --seeds 127.0.0.1"}, nil
+}
+
+func mongoArgs(Durability, int, string) ([]string, []string, error) {
+	return nil, []string{"mongod", "--bind_ip", "127.0.0.1"}, nil
+}
+
+func milvusArgs(d Durability, _ int, scratch string) ([]string, []string, error) {
+	user := "# no overrides\n"
+	if d == Fsync {
+		user = "mq:\n  type: woodpecker\nwoodpecker:\n  storage:\n    type: local\n"
+	}
+	etcd := "listen-client-urls: http://127.0.0.1:2379\nadvertise-client-urls: http://127.0.0.1:2379\n" +
+		"quota-backend-bytes: 4294967296\nauto-compaction-mode: revision\nauto-compaction-retention: '1000'\n"
+	flags := []string{
+		"--security-opt", "seccomp:unconfined",
+		"-e", "ETCD_USE_EMBED=true", "-e", "ETCD_DATA_DIR=/var/lib/milvus/etcd",
+		"-e", "ETCD_CONFIG_PATH=/milvus/configs/embedEtcd.yaml",
+		"-e", "COMMON_STORAGETYPE=local", "-e", "DEPLOY_MODE=STANDALONE",
+	}
+	for name, content := range map[string]string{"user.yaml": user, "embedEtcd.yaml": etcd} {
+		path := filepath.Join(scratch, name)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			return nil, nil, err
+		}
+		flags = append(flags, "-v", path+":/milvus/configs/"+name)
+	}
+	return flags, []string{"milvus", "run", "standalone"}, nil
+}
+
+// server is one running container.
+type server struct {
+	container string
+	dir       string
+	cgroup    string
+}
+
+func docker(ctx context.Context, args ...string) (string, error) {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("docker %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// startServer runs a system on an empty data directory. Host networking keeps
+// Docker's userland proxy out of the request path.
+func startServer(ctx context.Context, name string, d Durability, lim limits, workDir string) (*server, error) {
+	sp := systems[name]
+	s := &server{container: "yardstick-" + name, dir: filepath.Join(workDir, "run", name)}
+	s.stop()
+	data, scratch := filepath.Join(s.dir, "data"), filepath.Join(s.dir, "config")
+	for _, dir := range []string{data, scratch} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	flags, command, err := sp.args(d, lim.MemoryMB, scratch)
+	if err != nil {
+		return nil, err
+	}
+	memory := fmt.Sprintf("%dm", lim.MemoryMB)
+	args := []string{"run", "-d", "--name", s.container, "--network", "host",
+		"--cpuset-cpus", lim.ServerCPUs, "--memory", memory, "--memory-swap", memory,
+		"-v", data + ":" + sp.dataDir}
+	args = append(append(append(args, flags...), sp.image), command...)
+	id, err := docker(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	if s.cgroup, err = findCgroup(id); err != nil {
+		s.stop()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *server) stop() {
+	_, _ = docker(context.Background(), "rm", "-f", s.container)
+	_ = os.RemoveAll(s.dir)
+}
+
+func (s *server) exec(ctx context.Context, command ...string) (string, error) {
+	return docker(ctx, append([]string{"exec", s.container}, command...)...)
+}
+
+// findCgroup locates the container's CPU accounting directory under cgroup v1
+// or v2.
+func findCgroup(id string) (string, error) {
+	for _, pattern := range []string{
+		"/sys/fs/cgroup/cpuacct/docker/" + id, "/sys/fs/cgroup/cpu,cpuacct/docker/" + id,
+		"/sys/fs/cgroup/docker/" + id, "/sys/fs/cgroup/system.slice/docker-" + id + ".scope",
+	} {
+		if _, err := os.Stat(pattern); err == nil {
+			return pattern, nil
+		}
+	}
+	return "", errors.New("cannot find the container's cgroup")
+}
+
+// cpuTime is the CPU time the container has used so far.
+func (s *server) cpuTime() time.Duration {
+	if raw, err := os.ReadFile(filepath.Join(s.cgroup, "cpuacct.usage")); err == nil {
+		ns, _ := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		return time.Duration(ns)
+	}
+	raw, _ := os.ReadFile(filepath.Join(s.cgroup, "cpu.stat"))
+	var usec int64
+	_, _ = fmt.Sscanf(string(raw), "usage_usec %d", &usec)
+	return time.Duration(usec) * time.Microsecond
+}
+
+func (s *server) pids() []string {
+	raw, _ := os.ReadFile(filepath.Join(s.cgroup, "cgroup.procs"))
+	return strings.Fields(string(raw))
+}
+
+// Footprint is what the server holds after a phase.
+type Footprint struct {
+	RSSBytes  int64 `json:"rss_bytes"`
+	DiskBytes int64 `json:"disk_bytes"`
+}
+
+func (s *server) footprint(ctx context.Context) Footprint {
+	var f Footprint
+	for _, pid := range s.pids() {
+		raw, _ := os.ReadFile("/proc/" + pid + "/status")
+		if m := regexp.MustCompile(`VmRSS:\s+(\d+) kB`).FindSubmatch(raw); m != nil {
+			kb, _ := strconv.ParseInt(string(m[1]), 10, 64)
+			f.RSSBytes += kb << 10
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "du", "-sB1", filepath.Join(s.dir, "data")).Output(); err == nil {
+		_, _ = fmt.Sscan(string(out), &f.DiskBytes)
+	}
+	return f
+}
+
+// DurabilityCheck is evidence for what an acknowledgement means: what the
+// server synced while a client sent writes one at a time.
+type DurabilityCheck struct {
+	Writes int `json:"writes"`
+	// LogSyncs counts sync system calls on the write-ahead log.
+	LogSyncs int `json:"log_syncs"`
+	// SyncOpenLogs counts log files held open with O_SYNC or O_DSYNC, where
+	// every write is a sync and no system call shows it.
+	SyncOpenLogs int `json:"sync_open_logs"`
+	// Evidence says what those counts show.
+	Evidence string `json:"evidence"`
+}
+
+// checkDurability traces the server while write runs n times in sequence. It
+// cannot see a sync that finishes after the acknowledgement it belongs to, so
+// it catches a system that skips syncs, not one that acknowledges early.
+func (s *server) checkDurability(log *regexp.Regexp, n int, write func(i int) error) (DurabilityCheck, error) {
+	check := DurabilityCheck{Writes: n}
+	trace := filepath.Join(s.dir, "strace.txt")
+	args := []string{"-f", "-y", "-qq", "-o", trace, "-e", "trace=fsync,fdatasync,sync_file_range,msync"}
+	for _, pid := range s.pids() {
+		args = append(args, "-p", pid)
+	}
+	tracer := exec.Command("strace", args...)
+	if err := tracer.Start(); err != nil {
+		return check, fmt.Errorf("strace: %w", err)
+	}
+	time.Sleep(3 * time.Second) // attaching to every thread takes a moment
+	var err error
+	for i := 0; i < n && err == nil; i++ {
+		err = write(i)
+	}
+	_ = tracer.Process.Signal(os.Interrupt)
+	_ = tracer.Wait()
+	if err != nil {
+		return check, err
+	}
+	raw, err := os.ReadFile(trace)
+	if err != nil {
+		return check, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		// An interrupted call prints twice; only its first line has the file.
+		if strings.Contains(line, "sync") && log.MatchString(line) {
+			check.LogSyncs++
+		}
+	}
+	const syncFlags = 0o4010000 // O_SYNC | O_DSYNC
+	flagsPattern := regexp.MustCompile(`flags:\s+(\d+)`)
+	for _, pid := range s.pids() {
+		files, _ := filepath.Glob("/proc/" + pid + "/fd/*")
+		for _, file := range files {
+			target, _ := os.Readlink(file)
+			if !log.MatchString(target) {
+				continue
+			}
+			info, _ := os.ReadFile("/proc/" + pid + "/fdinfo/" + filepath.Base(file))
+			if m := flagsPattern.FindSubmatch(info); m != nil {
+				if flags, _ := strconv.ParseInt(string(m[1]), 8, 64); flags&syncFlags != 0 {
+					check.SyncOpenLogs++
+				}
+			}
+		}
+	}
+	switch {
+	case check.LogSyncs >= n:
+		check.Evidence = "the log was synced at least once per write"
+	case check.SyncOpenLogs > 0:
+		check.Evidence = "the log is open with O_DSYNC, so its writes are durable; whether they precede the acknowledgement rests on the configuration"
+	default:
+		check.Evidence = "writes were acknowledged without a log sync each"
+	}
+	return check, nil
+}
+
+// Machine describes the host, so results from different hosts are not mixed.
+type Machine struct {
+	CPU           string  `json:"cpu"`
+	CPUs          int     `json:"cpus"`
+	MemoryBytes   int64   `json:"memory_bytes"`
+	Kernel        string  `json:"kernel"`
+	Filesystem    string  `json:"filesystem"`
+	FdatasyncP50  float64 `json:"fdatasync_4k_p50_ms"`
+	FdatasyncP99  float64 `json:"fdatasync_4k_p99_ms"`
+	LoadAvgBefore string  `json:"load_average_before"`
+}
+
+func describeMachine(cpus int, workDir string) (Machine, error) {
+	m := Machine{CPUs: cpus}
+	grab := func(path, pattern string) string {
+		raw, _ := os.ReadFile(path)
+		if g := regexp.MustCompile(pattern).FindSubmatch(raw); g != nil {
+			return string(g[1])
+		}
+		return ""
+	}
+	m.CPU = grab("/proc/cpuinfo", `model name\s+: (.*)`)
+	kb, _ := strconv.ParseInt(grab("/proc/meminfo", `MemTotal:\s+(\d+)`), 10, 64)
+	m.MemoryBytes = kb << 10
+	m.Kernel = grab("/proc/sys/kernel/osrelease", `(.*)`)
+	m.LoadAvgBefore = grab("/proc/loadavg", `(\S+ \S+ \S+)`)
+	if out, err := exec.Command("stat", "-f", "-c", "%T", workDir).Output(); err == nil {
+		m.Filesystem = strings.TrimSpace(string(out))
+	}
+	f, err := os.CreateTemp(workDir, "sync")
+	if err != nil {
+		return m, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	var took []time.Duration
+	block := make([]byte, 4096)
+	for range 1000 {
+		start := time.Now()
+		if _, err := f.Write(block); err != nil {
+			return m, err
+		}
+		if err := fdatasync(f); err != nil {
+			return m, err
+		}
+		took = append(took, time.Since(start))
+	}
+	s := summarize(took)
+	m.FdatasyncP50, m.FdatasyncP99 = s.P50, s.P99
+	return m, nil
+}
+
+func writeJSON(path string, value any) error {
+	raw, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(raw, '\n'), 0o644)
+}
