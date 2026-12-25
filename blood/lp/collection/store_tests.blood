@@ -68,7 +68,7 @@ priv fn filed(v: Version, router: u64, field: lp.types.FieldId, q: [f32]) -> boo
     let fine = true
     for p in v.parts {
         let left = p.live()
-        left.minus(given(p.unit.with() { u => try u.select(.IsNull { field, path: "" }) })?)
+        left.minus(given(p.unit.with() { u => try u.select(.IsNull { field, path: "" }, p.live()) })?)
         let seen = lp.rowset.RowSet.empty(p.dead.rows())
         for i in 0..nodes.len() {
             query.aim(nodes[i])
