@@ -31,45 +31,47 @@ priv fn drop_queue(move q: std.sync.Shared<std.sync.Mutex<Queue>>) {
     std.sync.Shared.release_mutex_with(move q, { move x => let Queue { ended, .. } = move x; std.sync.Shared.release(move ended) })
 }
 
+priv fn commit(w: std.sync.Shared<std.sync.Mutex<Wal>>, q: std.sync.Shared<std.sync.Mutex<Queue>>, frames: [Frame]) -> Lsn needs { lp.disk.Disk } fails { lp.types.Error } {
+    let (mine, first, ended) = q.with_mutex({ mut s =>
+        add(mut s.buf, frames)?
+        s.callers += 1
+        (s.group, s.callers == 1, s.ended.share())
+    })
+    if first {
+        w.with_mutex({ mut file =>
+            let (buf, unread) = q.with_mutex({ mut s =>
+                s.group += 1
+                std.sync.Shared.release(std.mem.replace(mut s.ended, gate()))
+                let next = std.mem.take(mut s.spare)
+                (std.mem.replace(mut s.buf, move next), std.mem.replace(mut s.callers, 0))
+            })
+            let result = try write(mut file, mut buf)
+            buf.clear()
+            q.with_mutex({ mut s =>
+                s.spare = move buf
+                s.done.push(Outcome { group: mine, result: move result, unread })
+            })
+        })
+        ended.with({ l => l.count_down() })
+    } else { ended.with({ l => l.wait() }) }
+    std.sync.Shared.release(move ended)
+    let got = q.with_mutex({ mut s =>
+        let i = s.done.find_index({ d => d.group == mine }) ?? s.done.len()
+        let result = s.done[i].result.clone()
+        s.done[i].unread -= 1
+        if s.done[i].unread == 0 { let _ = s.done.try_remove(i) }
+        result
+    })
+    match move got { .Ok(l) => l, .Err(e) => fail e }
+}
+
 /// Shares `wal`, and closes it when the scope ends.
 pub layer Log.Grouped(move wal: Wal): Log needs { lp.disk.Disk } {
     let w: std.sync.Shared<std.sync.Mutex<Wal>> = boxed_wal(move wal)
     defer shut(move w)
     let q: std.sync.Shared<std.sync.Mutex<Queue>> = boxed_queue()
     defer drop_queue(move q)
-    fn commit(frames: [Frame]) -> Lsn fails { lp.types.Error } {
-        let (mine, first, ended) = q.with_mutex({ mut s =>
-            add(mut s.buf, frames)?
-            s.callers += 1
-            (s.group, s.callers == 1, s.ended.share())
-        })
-        if first {
-            w.with_mutex({ mut file =>
-                let (buf, unread) = q.with_mutex({ mut s =>
-                    s.group += 1
-                    std.sync.Shared.release(std.mem.replace(mut s.ended, gate()))
-                    let next = std.mem.take(mut s.spare)
-                    (std.mem.replace(mut s.buf, move next), std.mem.replace(mut s.callers, 0))
-                })
-                let result = try write(mut file, mut buf)
-                buf.clear()
-                q.with_mutex({ mut s =>
-                    s.spare = move buf
-                    s.done.push(Outcome { group: mine, result: move result, unread })
-                })
-            })
-            ended.with({ l => l.count_down() })
-        } else { ended.with({ l => l.wait() }) }
-        std.sync.Shared.release(move ended)
-        let got = q.with_mutex({ mut s =>
-            let i = s.done.find_index({ d => d.group == mine }) ?? s.done.len()
-            let result = s.done[i].result.clone()
-            s.done[i].unread -= 1
-            if s.done[i].unread == 0 { let _ = s.done.try_remove(i) }
-            result
-        })
-        match move got { .Ok(l) => l, .Err(e) => fail e }
-    }
+    fn commit(frames: [Frame]) -> Lsn fails { lp.types.Error } { commit(w, q, frames)? }
     fn trim(below: Lsn) fails { lp.types.Error } { w.with_mutex({ mut file => file.trim(below)? }) }
     fn next() -> Lsn { w.with_mutex({ mut file => file.next() }) }
 }
