@@ -264,6 +264,7 @@ func (s *server) cpuTime() time.Duration {
 // about it, and returns how long that took since start and the cores still busy.
 func (s *server) awaitIdle(ctx context.Context, start time.Time) (settled time.Duration, idle float64, err error) {
 	const window, limit = 5 * time.Second, 30 * time.Minute
+	began := time.Now()
 	for {
 		settled = time.Since(start)
 		before := s.cpuTime()
@@ -276,7 +277,7 @@ func (s *server) awaitIdle(ctx context.Context, start time.Time) (settled time.D
 		if idle < 0.3 || s.polls {
 			return settled, idle, nil
 		}
-		if time.Since(start) > limit {
+		if time.Since(began) > limit {
 			return settled, idle, fmt.Errorf("the server still keeps %.1f cores busy after %v", idle, limit)
 		}
 	}
