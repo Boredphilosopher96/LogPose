@@ -1,0 +1,162 @@
+/// Merging: live rows of several units become one unit, in key order.
+namespace lp.unit
+
+/// The new place of every surviving input row, for the key map: `to[i][row]`, or `DROPPED`.
+pub const DROPPED: u32 = 0xffff_ffff
+pub struct Merged { pub unit: Unit, pub to: Vec<Vec<u32>> }
+
+/// Output blocks gathered with one read per input.
+priv const GATHER_BLOCKS: u64 = 16
+
+/// Merges live rows of `inputs` into one unit. `live[i]` belongs to `inputs[i]`, and `routers` holds one
+/// per vector field in schema order. Vector rows still filed under `ROOT` or a split node are routed and
+/// encoded; every other code is copied. Fields that left the schema are dropped, and new ones are null.
+///
+/// With a `path` the unit is written as it is built and the file is synced before return. The result
+/// then keeps every section but large row blocks in memory; `Unit.open` can choose otherwise.
+pub fn merge(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], routers: [std.sync.Shared<lp.router.Router>], path: Option<str>)
+    -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let _ = routers.len
+    check_schema(p.schema)?
+    if live.len != inputs.len { fail .Invalid { why: "a merge needs one live set for each input" } }
+    let file: Option<lp.disk.File> = if path is .Some(at) { .Some(lp.disk.Disk.create(at)?) } else { .None }
+    match borrow_all(p, id, inputs, [], live, file) {
+        .Ok(m) => m,
+        .Err(e) => {
+            if file is .Some(f) { lp.disk.Disk.close(f) }
+            fail e
+        },
+    }
+}
+/// A shared unit can only be borrowed inside a closure, so this nests one closure per input.
+priv fn borrow_all(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], open: [view Unit], live: [lp.rowset.RowSet], file: Option<lp.disk.File>)
+    -> Result<Merged, lp.types.Error> needs { lp.disk.Disk }
+{
+    if open.len == inputs.len { return try { .Ok(merge_units(p, id, open, live, file)?) } catch { e => .Err(e) } }
+    inputs[open.len].with() { u =>
+        let more: Vec<view Unit> = Vec.with_capacity(open.len + 1)
+        for i in 0..open.len { let o: view Unit = open[i]; more.push(move o) }
+        let w: view Unit = u; more.push(move w)
+        borrow_all(p, id, inputs, more, live, file)
+    }
+}
+
+/// Which input row each output row comes from.
+struct Order { priv unit: Vec<u32>, priv row: Vec<u32>, priv to: Vec<Vec<u32>>, priv keys: Keys }
+
+/// Walks all inputs in key order at once.
+priv fn key_order(units: [view Unit], live: [lp.rowset.RowSet]) -> Order needs { lp.disk.Disk } fails { lp.types.Error } {
+    let total: u64 = 0
+    let next: Vec<u32> = []
+    let windows: Vec<KeyWindow> = []
+    let o = Order { unit: [], row: [], to: [], keys: Keys.new() }
+    for i in 0..units.len {
+        if live[i].rows() != units[i].rows { fail .Invalid { why: "a live set does not fit its unit" } }
+        total += live[i].count().to_u64()
+        o.to.push(Vec.filled<u32>(units[i].rows.to_u64(), DROPPED))
+        windows.push(KeyWindow.new())
+        next.push(live[i].next(0))
+        if next[i] < units[i].rows { units[i].show_keys(next[i], KEY_SPAN, mut windows[i])? }
+    }
+    check_rows(total)?
+    o.unit.reserve(total); o.row.reserve(total)
+    for n in 0..total {
+        let best = units.len
+        for i in 0..units.len {
+            if next[i] == units[i].rows { continue }
+            if best == units.len { best = i; continue }
+            match std.bytes.cmp(windows[i].key(units[i], next[i]), windows[best].key(units[best], next[best])) {
+                .Less => best = i,
+                .Equal => fail .Invalid { why: "two live rows share a key" },
+                .Greater => {},
+            }
+        }
+        let row = next[best]
+        o.keys.push(windows[best].key(units[best], row))
+        o.unit.push(best.to_u32())
+        o.row.push(row)
+        o.to[best][row.to_u64()] = n.to_u32()
+        next[best] = live[best].next(row + 1)
+        if next[best] < units[best].rows { units[best].show_keys(next[best], KEY_SPAN, mut windows[best])? }
+    }
+    o
+}
+priv const KEY_SPAN: u32 = 65536
+
+priv fn merge_units(p: Plan, id: lp.types.UnitId, units: [view Unit], live: [lp.rowset.RowSet], file: Option<lp.disk.File>)
+    -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let o = key_order(units, live)?
+    // Where each output field is in each input.
+    let from: Vec<Vec<Option<u64>>> = []
+    for u in units {
+        let places: Vec<Option<u64>> = []
+        for f in p.schema.fields {
+            let c = u.column(f.id)
+            if c is .Some(i) { if u.columns[i].kind != f.kind { fail .Invalid { why: "a field changed its kind" } } }
+            places.push(c)
+        }
+        from.push(move places)
+    }
+    let total = o.row.len()
+    let b = Builder.new(p.schema, id, total.to_u32(), file)
+    let block_rows = BLOCK_ROWS.to_u64()
+    let gather = GATHER_BLOCKS * block_rows
+    let loaded: Vec<Loaded> = Vec.from_fn(units.len) { _i => Loaded.new() }
+    let slots: Vec<Vec<u32>> = Vec.from_fn(units.len) { i => Vec.filled<u32>(units[i].blocks.len(), DROPPED) }
+    let start: u64 = 0
+    while start < total {
+        let stop = std.num.min(start + gather, total)
+        load_blocks(units, o, start, stop, mut slots, mut loaded)?
+        let at = start
+        while at < stop {
+            let to = std.num.min(at + block_rows, stop)
+            let values: Vec<Vec<lp.types.Value>> = []
+            for c in 0..p.schema.fields.len() {
+                let column: Vec<lp.types.Value> = Vec.with_capacity(to - at)
+                for n in at..to {
+                    let i = o.unit[n].to_u64()
+                    let row = o.row[n]
+                    let .Some(source) = from[i][c] else { column.push(.Null); continue }
+                    let block = loaded[i].view(units[i], slots[i][(row / BLOCK_ROWS).to_u64()].to_u64())
+                    column.push(lp.codec.get(page_in(block, source), row % BLOCK_ROWS)?)
+                }
+                values.push(move column)
+            }
+            b.block(values)?
+            b.sink.flush()?
+            at = to
+        }
+        start = stop
+    }
+    let Order { to, keys, .. } = move o
+    let unit = Builder.finish(move b, id, keys)?
+    if file is .Some(f) {
+        // Everything before `held` is in the file already.
+        let base = unit.size - unit.held.len()
+        let at: u64 = 0
+        while at < unit.held.len() {
+            let end = std.num.min(at + FLUSH_BYTES, unit.held.len())
+            lp.disk.Disk.write_at(f, base + at, unit.held[at..end])?
+            at = end
+        }
+        lp.disk.Disk.sync(f)?
+    }
+    Merged { unit: move unit, to: move to }
+}
+/// Loads the input blocks behind output rows `start..stop`. `slots[i][block]` says where in `loaded[i]`.
+priv fn load_blocks(units: [view Unit], o: Order, start: u64, stop: u64, mut slots: Vec<Vec<u32>>, mut loaded: Vec<Loaded>)
+    needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let wants: Vec<Vec<Want>> = Vec.from_fn(units.len) { _i => [] }
+    for s in mut slots { for i in 0..s.len() { s[i] = DROPPED } }
+    for n in start..stop {
+        let i = o.unit[n].to_u64()
+        let block = (o.row[n] / BLOCK_ROWS).to_u64()
+        if slots[i][block] != DROPPED { continue }
+        slots[i][block] = wants[i].len().to_u32()
+        wants[i].push(units[i].block_want(units[i].must(.Blocks)?, block))
+    }
+    for i in 0..units.len { units[i].load(wants[i], mut loaded[i])? }
+}

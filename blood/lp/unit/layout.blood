@@ -1,0 +1,270 @@
+/// How a unit's bytes are arranged, written and checked.
+///
+/// The body is cut into 4 KiB pages counted from the start of the file, and the footer lists a CRC-32C
+/// for each. So any range can be read and checked without reading the section it is in.
+namespace lp.unit
+
+priv const PAGE: u64 = 4096
+priv const MAGIC: u64 = 0x3130_5449_4e55_504c
+priv const HEAD_BYTES: u64 = 64
+priv const FOOT_BYTES: u64 = 64
+priv const PIECE_BYTES: u64 = 24
+/// Where a section is when it is not in memory.
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
+/// Rows per block: every field of a row is within one block.
+priv const BLOCK_ROWS: u32 = 1024
+priv const FLUSH_BYTES: u64 = 1_048_576
+
+/// One section: its place in the file, and in `Unit.held` if it is in memory.
+@derive(Copy) struct Piece { priv kind: Section, priv field: lp.types.FieldId, priv at: u64, priv len: u64, priv mem: u64 }
+
+priv fn section_code(s: Section) -> u8 {
+    match s {
+        .Blocks => 0, .KeyOrder => 1, .KeyHashes => 2, .Index => 3, .Scored => 4, .Nodes => 5, .Near => 6, .Ext => 7, .Raw => 8, .Stats => 9,
+    }
+}
+priv fn section_named(code: u8) -> Section fails { lp.types.Error } {
+    match code {
+        0 => .Blocks, 1 => .KeyOrder, 2 => .KeyHashes, 3 => .Index, 4 => .Scored, 5 => .Nodes, 6 => .Near, 7 => .Ext, 8 => .Raw, 9 => .Stats,
+        _ => fail .Corrupt { at: "unit section kind $code" },
+    }
+}
+
+/// One field as the unit stores it.
+struct Column { priv id: lp.types.FieldId, priv kind: lp.types.Kind, priv nulls: u32, priv null_rows: Option<lp.rowset.RowSet> }
+
+priv fn scalar_code(s: lp.types.Scalar) -> u8 { match s { .Bool => 0, .I64 => 1, .F64 => 2, .Time => 3, .Str => 4 } }
+priv fn scalar_named(code: u8) -> lp.types.Scalar fails { lp.types.Error } {
+    match code { 0 => .Bool, 1 => .I64, 2 => .F64, 3 => .Time, 4 => .Str, _ => fail .Corrupt { at: "unit scalar kind $code" } }
+}
+priv fn metric_code(m: lp.types.Metric) -> u8 { match m { .L2 => 0, .Cosine => 1, .Dot => 2 } }
+priv fn metric_named(code: u8) -> lp.types.Metric fails { lp.types.Error } {
+    match code { 0 => .L2, 1 => .Cosine, 2 => .Dot, _ => fail .Corrupt { at: "unit metric $code" } }
+}
+priv fn push_kind(k: lp.types.Kind, mut out: std.bytes.Bytes) {
+    let (tag, sub, dim): (u8, u8, u32) = match k {
+        .Bool => (0, 0, 0), .I64 => (1, 0, 0), .F64 => (2, 0, 0), .Time => (3, 0, 0), .Str => (4, 0, 0), .Bytes => (5, 0, 0), .Json => (6, 0, 0),
+        .List(of) => (7, scalar_code(of), 0), .Vector { dim, metric } => (8, metric_code(metric), dim), .Sparse => (9, 0, 0),
+    }
+    out.push_byte(tag); out.push_byte(sub); out.push_u32_le(dim)
+}
+priv fn take_kind(mut r: Reader) -> lp.types.Kind fails { lp.types.Error } {
+    let tag = r.byte()?
+    let sub = r.byte()?
+    let dim = r.word32()?
+    match tag {
+        0 => .Bool, 1 => .I64, 2 => .F64, 3 => .Time, 4 => .Str, 5 => .Bytes, 6 => .Json,
+        7 => .List(scalar_named(sub)?), 8 => .Vector { dim, metric: metric_named(sub)? }, 9 => .Sparse,
+        _ => fail .Corrupt { at: "unit field kind $tag" },
+    }
+}
+
+/// Reads little-endian fields and fails `Corrupt` at the end instead of trapping.
+struct Reader { priv src: std.bytes.Reader }
+fn Reader.new(d: [u8]) -> Reader from { d } { Reader { src: std.bytes.Reader.new(d) } }
+priv fn short() -> lp.types.Error { .Corrupt { at: "unit metadata ends early" } }
+priv fn Reader.byte(mut r: Reader) -> u8 fails { lp.types.Error } { let .Some(x) = r.src.u8() else { fail short() }; x }
+priv fn Reader.word16(mut r: Reader) -> u16 fails { lp.types.Error } { let .Some(x) = r.src.u16_le() else { fail short() }; x }
+priv fn Reader.word32(mut r: Reader) -> u32 fails { lp.types.Error } { let .Some(x) = r.src.u32_le() else { fail short() }; x }
+priv fn Reader.word64(mut r: Reader) -> u64 fails { lp.types.Error } { let .Some(x) = r.src.u64_le() else { fail short() }; x }
+
+/// Writes a unit front to back. With a file, finished pages leave memory while blocks are written.
+struct Sink {
+    priv buf: std.bytes.Bytes,
+    /// Where `buf` starts in the file.
+    priv base: u64,
+    priv file: Option<lp.disk.File>,
+    priv checks: Vec<u32>,
+    priv pieces: Vec<Piece>,
+}
+fn Sink.new(id: lp.types.UnitId, rows: u32, file: Option<lp.disk.File>) -> Sink {
+    let s = Sink { buf: std.bytes.Bytes.new(), base: 0, file, checks: [], pieces: [] }
+    s.buf.push_u64_le(MAGIC); s.buf.push_u64_le(id.n); s.buf.push_u32_le(rows)
+    s.buf.resize(HEAD_BYTES, 0u8)
+    s
+}
+priv fn Sink.at(s: Sink) -> u64 { s.base + s.buf.len() }
+/// Starts a section on a cache line. `end` closes it.
+fn Sink.begin(mut s: Sink, kind: Section, field: lp.types.FieldId) {
+    s.buf.resize((s.buf.len() + 63) / 64 * 64, 0u8)
+    s.pieces.push(Piece { kind, field, at: s.at(), len: 0, mem: NOWHERE })
+}
+fn Sink.end(mut s: Sink) {
+    let last = s.pieces.len() - 1
+    s.pieces[last].len = s.at() - s.pieces[last].at
+}
+/// Computes the checksums of the whole pages in memory that have none, and with `all` of a last part page.
+priv fn Sink.seal(mut s: Sink, all: bool) {
+    loop {
+        let from = s.checks.len() * PAGE - s.base
+        let left = s.buf.len() - from
+        if left < PAGE && !(all && left > 0) { break }
+        s.checks.push(std.hash.crc32c(s.buf.view_range(from, from + std.num.min(left, PAGE))))
+        if left <= PAGE { break }
+    }
+}
+/// Moves finished pages to the file once there are enough of them.
+fn Sink.flush(mut s: Sink) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let .Some(file) = s.file else { return }
+    if s.buf.len() < FLUSH_BYTES { return }
+    s.seal(false)
+    let whole = s.buf.len() / PAGE * PAGE
+    lp.disk.Disk.write_at(file, s.base, s.buf.view_range(0, whole))?
+    s.buf.consume(whole)
+    s.base += whole
+}
+
+/// Closes the unit: field descriptions, section table, checksums, footer.
+fn Sink.finish(move s: Sink, id: lp.types.UnitId, rows: u32, key_width: u32, columns: [Column], blocks: [u64]) -> Unit fails { lp.types.Error } {
+    s.begin(.Stats, NO_FIELD)
+    s.buf.push_u32_le(key_width)
+    s.buf.push_u32_le(columns.len.to_u32())
+    for c in columns {
+        s.buf.push_u16_le(c.id.n)
+        push_kind(c.kind, mut s.buf)
+        s.buf.push_u32_le(c.nulls)
+        if c.null_rows is .Some(set) { for w in set.words() { s.buf.push_u64_le(w) } }
+    }
+    s.buf.push_u32_le(blocks.len.to_u32())
+    for b in blocks { s.buf.push_u64_le(b) }
+    s.end()
+    let table = s.at()
+    for p in s.pieces {
+        s.buf.push_byte(section_code(p.kind)); s.buf.push_byte(0); s.buf.push_u16_le(p.field.n); s.buf.push_u32_le(0)
+        s.buf.push_u64_le(p.at); s.buf.push_u64_le(p.len)
+    }
+    let body = s.at()
+    s.seal(true)
+    let from = s.buf.len()
+    for c in s.checks { s.buf.push_u32_le(c) }
+    let foot = Foot {
+        id, rows, pieces: s.pieces.len().to_u32(), meta: s.pieces[s.pieces.len() - 1].at, table, body,
+        checks_crc: std.hash.crc32c(s.buf.view_range(from, s.buf.len())),
+    }
+    foot.push(mut s.buf)
+    let size = s.at()
+    for p in mut s.pieces { if p.at >= s.base { p.mem = p.at - s.base } }
+    let Sink { buf, base, file, checks, pieces } = move s
+    let held = buf.into_vec()
+    let meta = take_meta(held[foot.meta - base..table - base], rows)?
+    Unit { id, rows, size, body, held, file, pieces, checks: if file is .Some(_) { checks } else { [] }, key_width: meta.key_width, columns: move meta.columns, blocks: move meta.blocks }
+}
+priv const NO_FIELD: lp.types.FieldId = lp.types.FieldId { n: 0xffffu16 }
+
+@derive(Copy) struct Foot {
+    priv id: lp.types.UnitId, priv rows: u32, priv pieces: u32,
+    /// Start of the statistics, start of the section table, and end of the checked pages.
+    priv meta: u64, priv table: u64, priv body: u64, priv checks_crc: u32,
+}
+fn Foot.push(f: Foot, mut out: std.bytes.Bytes) {
+    let from = out.len()
+    out.push_u64_le(MAGIC); out.push_u64_le(f.id.n); out.push_u32_le(f.rows); out.push_u32_le(f.pieces)
+    out.push_u64_le(f.meta); out.push_u64_le(f.table); out.push_u64_le(f.body); out.push_u32_le(f.checks_crc)
+    out.resize(from + FOOT_BYTES - 4, 0u8)
+    out.push_u32_le(std.hash.crc32c(out.view_range(from, out.len())))
+}
+fn Foot.take(d: [u8], size: u64) -> Foot fails { lp.types.Error } {
+    let r = Reader.new(d)
+    if d.len != FOOT_BYTES || r.word64()? != MAGIC || std.bytes.load_u32_le(d, FOOT_BYTES - 4) != std.hash.crc32c(d[0..FOOT_BYTES - 4]) { fail .Corrupt { at: "unit footer" } }
+    let f = Foot {
+        id: lp.types.UnitId { n: r.word64()? }, rows: r.word32()?, pieces: r.word32()?,
+        meta: r.word64()?, table: r.word64()?, body: r.word64()?, checks_crc: r.word32()?,
+    }
+    let pages = f.body / PAGE + (if f.body % PAGE == 0 { 0 } else { 1 })
+    if f.body > size || f.meta > f.table || f.table > f.body || f.body - f.table != f.pieces.to_u64() * PIECE_BYTES || size - f.body != pages * 4 + FOOT_BYTES {
+        fail .Corrupt { at: "unit footer" }
+    }
+    f
+}
+
+struct Meta { priv key_width: u32, priv columns: Vec<Column>, priv blocks: Vec<u64> }
+fn take_meta(d: [u8], rows: u32) -> Meta fails { lp.types.Error } {
+    let r = Reader.new(d)
+    let m = Meta { key_width: r.word32()?, columns: [], blocks: [] }
+    for _i in 0..r.word32()? {
+        let c = Column { id: lp.types.FieldId { n: r.word16()? }, kind: take_kind(mut r)?, nulls: r.word32()?, null_rows: .None }
+        if c.nulls > 0 && c.nulls < rows {
+            let set = lp.rowset.RowSet.empty(rows)
+            let .Some(words) = r.src.take(set.words().len * 8) else { fail short() }
+            set.or_bytes(words)
+            c.null_rows = .Some(move set)
+        }
+        m.columns.push(move c)
+    }
+    for _i in 0..r.word32()? { m.blocks.push(r.word64()?) }
+    m
+}
+fn take_pieces(d: [u8], count: u32, body: u64) -> Vec<Piece> fails { lp.types.Error } {
+    let r = Reader.new(d)
+    let out: Vec<Piece> = []
+    for _i in 0..count {
+        let kind = section_named(r.byte()?)?
+        let _ = r.byte()?
+        let field = lp.types.FieldId { n: r.word16()? }
+        let _ = r.word32()?
+        let p = Piece { kind, field, at: r.word64()?, len: r.word64()?, mem: NOWHERE }
+        if p.at > body || p.len > body - p.at { fail .Corrupt { at: "unit section table" } }
+        out.push(p)
+    }
+    out
+}
+
+/// Fails unless `d`, read from page-aligned `at`, matches the checksums. `d` ends on a page or at `body`.
+fn check_pages(d: [u8], at: u64, checks: [u32], id: lp.types.UnitId) fails { lp.types.Error } {
+    let from: u64 = 0
+    while from < d.len {
+        let to = std.num.min(from + PAGE, d.len)
+        let page = (at + from) / PAGE
+        if page >= checks.len || std.hash.crc32c(d[from..to]) != checks[page] { fail .Corrupt { at: "unit ${id.n} byte ${at + from}" } }
+        from = to
+    }
+}
+
+/// A byte range of the unit: its place in the file, and in memory if it is there.
+@derive(Copy) struct Want { priv at: u64, priv len: u64, priv mem: u64 }
+fn Piece.want(p: Piece, from: u64, len: u64) -> Want { Want { at: p.at + from, len, mem: if p.mem == NOWHERE { NOWHERE } else { p.mem + from } } }
+fn Piece.whole(p: Piece) -> Want { p.want(0, p.len) }
+
+/// The answers to a list of wants. Ranges already in memory are not copied.
+struct Loaded { priv bytes: std.bytes.Bytes, priv got: Vec<Got> }
+@derive(Copy) struct Got { priv at: u64, priv len: u64, priv held: bool }
+fn Loaded.new() -> Loaded { Loaded { bytes: std.bytes.Bytes.new(), got: [] } }
+fn Loaded.view(l: Loaded, u: Unit, i: u64) -> [u8] from { l, u } {
+    let g = l.got[i]
+    if g.held { u.held[g.at..g.at + g.len] } else { l.bytes.view_range(g.at, g.at + g.len) }
+}
+/// Reads every wanted range that is not in memory with one call to the disk, and checks it.
+fn Unit.load(u: Unit, wants: [Want], mut l: Loaded) needs { lp.disk.Disk } fails { lp.types.Error } {
+    l.bytes.clear()
+    l.got.clear()
+    let missing = false
+    let end: u64 = 0
+    for w in wants {
+        if w.mem != NOWHERE { l.got.push(Got { at: w.mem, len: w.len, held: true }); continue }
+        let from = w.at / PAGE * PAGE
+        l.got.push(Got { at: end + (w.at - from), len: w.len, held: false })
+        end += page_end(w, u.body) - from
+        missing = true
+    }
+    if !missing { return }
+    let .Some(file) = u.file else { fail .Invalid { why: "a unit without a file lacks a section" } }
+    let reads: Vec<lp.disk.Read> = []
+    for w in wants { if w.mem == NOWHERE { push_reads(file, w.at / PAGE * PAGE, page_end(w, u.body), mut reads) } }
+    lp.disk.Disk.read_many(reads, mut l.bytes)?
+    if l.bytes.len() != end { fail .Corrupt { at: "unit ${u.id.n} is cut short" } }
+    let at: u64 = 0
+    for r in reads {
+        check_pages(l.bytes.view_range(at, at + r.len.to_u64()), r.at, u.checks, u.id)?
+        at += r.len.to_u64()
+    }
+}
+priv fn page_end(w: Want, body: u64) -> u64 { std.num.min((w.at + w.len + PAGE - 1) / PAGE * PAGE, body) }
+/// A read holds its length in 32 bits, so a long range takes several.
+fn push_reads(file: lp.disk.File, from: u64, to: u64, mut out: Vec<lp.disk.Read>) {
+    let at = from
+    while at < to {
+        let len = std.num.min(to - at, 1u64 << 30)
+        out.push(lp.disk.Read { file, at, len: len.to_u32() })
+        at += len
+    }
+}

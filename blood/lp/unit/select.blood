@@ -1,0 +1,271 @@
+/// Filters over a whole unit. Every filter becomes a row set, from an index where the field has one and
+/// from a scan of its column pages where it does not.
+namespace lp.unit
+
+/// The rows matching `f`, before dead rows are removed. Uses indexes where they exist and block scans
+/// elsewhere, cheapest first, and skips a term that can no longer change the result.
+pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+    let all = lp.rowset.RowSet.full(u.rows)
+    if f is .True { return all }
+    let s = u.answer(f, all)?
+    s
+}
+/// A set that agrees with the filter on every row of `within`. Outside it the answer may be anything, so
+/// a scan can skip blocks that earlier terms have already decided.
+priv fn Unit.answer(u: Unit, f: lp.types.Filter, within: lp.rowset.RowSet) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+    match f {
+        .True => lp.rowset.RowSet.full(u.rows),
+        .And(of) => {
+            let left = within.clone()
+            for i in u.cheapest_first(of) {
+                if left.count() == 0 { break }
+                let s = u.answer(of[i], left)?
+                left.and_with(s)
+            }
+            left
+        },
+        .Or(of) => {
+            let found = lp.rowset.RowSet.empty(u.rows)
+            let left = within.clone()
+            for i in u.cheapest_first(of) {
+                if left.count() == 0 { break }
+                let s = u.answer(of[i], left)?
+                s.and_with(left)
+                left.minus(s)
+                found.or_with(s)
+            }
+            found
+        },
+        .Not(of) => complement(u.answer(of.view(), within)?),
+        .Compare { field, path, op, value } if op is .Ne => complement(u.leaf(.Compare { field, path: path.clone(), op: .Eq, value: value.clone() }, field, within)?),
+        _ => {
+            let .Some(field) = field_of(f) else { fail unfit() }
+            u.leaf(f, field, within)?
+        },
+    }
+}
+priv fn complement(s: lp.rowset.RowSet) -> lp.rowset.RowSet {
+    let all = lp.rowset.RowSet.full(s.rows())
+    all.minus(s)
+    all
+}
+priv fn Unit.cheapest_first(u: Unit, of: [lp.types.Filter]) -> Vec<u64> {
+    let costs: Vec<(u64, u64)> = Vec.from_fn(of.len) { i => (u.cost(of[i]), i) }
+    costs.sort_by_key() { c => c.0 }
+    costs.map() { c => c.1 }
+}
+/// An order for terms: by rows an index would give, then everything that reads blocks.
+priv fn Unit.cost(u: Unit, f: lp.types.Filter) -> u64 {
+    match f {
+        .True => 0,
+        .And(of) | .Or(of) => { let n: u64 = 0; for x in of { n += u.cost(x) }; n },
+        .Not(of) => u.cost(of.view()),
+        _ => {
+            let .Some(field) = field_of(f) else { return 0 }
+            let plain = f is .IsNull { path, .. } && path.is_empty()
+            if plain || u.column(field) is .None { return 0 }
+            let kind: Section = if f is .Match { .. } { .Scored } else { .Index }
+            if u.piece(kind, field) is .Some(p) {
+                return if p.mem == NOWHERE { SCAN + p.len } else { u.estimate(f).1.to_u64() }
+            }
+            SCAN * 2 + u.rows.to_u64()
+        },
+    }
+}
+priv const SCAN: u64 = 1u64 << 40
+
+/// Any filter on one field except `Ne`.
+priv fn Unit.leaf(u: Unit, f: lp.types.Filter, field: lp.types.FieldId, within: lp.rowset.RowSet) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+    let out = lp.rowset.RowSet.empty(u.rows)
+    let .Some(c) = u.column(field) else { return if null_matches(f) { lp.rowset.RowSet.full(u.rows) } else { out } }
+    let column = u.columns[c]
+    if f is .IsNull { path, .. } {
+        if !(column.kind is .Json) { no_path(path)? }
+        if path.is_empty() {
+            if column.null_rows is .Some(set) { out.or_with(set) } else if column.nulls > 0 { out.set_range(0, u.rows) }
+            return out
+        }
+        if u.piece(.Index, field) is .Some(p) {
+            u.select_ranges(p, [json_present(path)], mut out)?
+            return complement(out)
+        }
+    } else if f is .Match { words, all, .. } {
+        let .Some(p) = u.piece(.Scored, field) else { fail .Invalid { why: "Match needs a field that indexes its words" } }
+        let terms: Vec<lp.tindex.Term> = []
+        for w in lp.tindex.words(words) { terms.push(lp.tindex.Term { term: std.bytes.of_str(w), weight: 1.0 }) }
+        if terms.is_empty() { return out }
+        let l = Loaded.new()
+        u.load([p.whole()], mut l)?
+        lp.tindex.select(l.view(u, 0), terms, all, mut out)?
+        return out
+    } else {
+        // This also checks the filter against the field's kind, so it runs for unindexed fields too.
+        let ranges = leaf_ranges(column.kind, f)?
+        if ranges.is_empty() { return out }
+        if u.piece(.Index, field) is .Some(p) { u.select_ranges(p, ranges, mut out)?; return out }
+    }
+    u.scan_column(c, f, within, mut out)?
+    out
+}
+priv fn Unit.select_ranges(u: Unit, p: Piece, ranges: [lp.oindex.Range], mut out: lp.rowset.RowSet) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let l = Loaded.new()
+    u.load([p.whole()], mut l)?
+    for r in ranges { lp.oindex.select(l.view(u, 0), r, mut out)? }
+}
+/// The index ranges whose union answers a leaf filter. Empty when nothing can match.
+priv fn leaf_ranges(k: lp.types.Kind, f: lp.types.Filter) -> Vec<lp.oindex.Range> fails { lp.types.Error } {
+    let out: Vec<lp.oindex.Range> = []
+    match f {
+        .Compare { path, op, value, .. } => if compare_range(k, path, op, value)? is .Some(r) { out.push(r) },
+        .In { path, values, .. } => {
+            if !(k is .Json) { no_path(path)?; if scalar_of(k) is .None { fail unfit() } }
+            for v in values { if compare_range(k, path, .Eq, v)? is .Some(r) { out.push(r) } }
+        },
+        .Contains { value, .. } => if contains_range(k, value)? is .Some(r) { out.push(r) },
+        .Prefix { path, prefix, .. } => out.push(prefix_range(k, path, prefix)?),
+        _ => fail unfit(),
+    }
+    out
+}
+
+/// Blocks read together while scanning a column.
+priv const SCAN_BLOCKS: u64 = 64
+/// Evaluates a leaf filter on the stored values of column `c`, in blocks that `within` still needs.
+priv fn Unit.scan_column(u: Unit, c: u64, f: lp.types.Filter, within: lp.rowset.RowSet, mut out: lp.rowset.RowSet) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let kind = u.columns[c].kind
+    // Comparisons on a scalar run on the encoded page. Everything else looks at one value at a time.
+    let tests: Vec<(lp.types.Cmp, lp.types.Value)> = []
+    let on_page = scalar_of(kind) is .Some(_) && f is .Compare { .. } | .In { .. }
+    if scalar_of(kind) is .Some(of) {
+        if f is .Compare { op, value, .. } { if restate(of, op, value)? is .Some(t) { tests.push(t) } }
+        if f is .In { values, .. } { for v in values { if restate(of, .Eq, v)? is .Some(t) { tests.push(t) } } }
+    }
+    let section = u.must(.Blocks)?
+    let count = u.blocks.len() - 1
+    let l = Loaded.new()
+    let wants: Vec<Want> = []
+    let firsts: Vec<u32> = []
+    for b in 0..count {
+        let first = b.to_u32() * BLOCK_ROWS
+        if within.count_range(first, std.num.min(first + BLOCK_ROWS, u.rows)) > 0 {
+            wants.push(u.block_want(section, b))
+            firsts.push(first)
+        }
+        if wants.len() < SCAN_BLOCKS && b + 1 < count { continue }
+        u.load(wants, mut l)?
+        for i in 0..firsts.len() {
+            let page = page_in(l.view(u, i), c)
+            if on_page {
+                for t in tests { lp.codec.select(page, t.0, t.1, firsts[i], mut out)? }
+                continue
+            }
+            let end = std.num.min(firsts[i] + BLOCK_ROWS, u.rows)
+            let row = within.next(firsts[i])
+            while row < end {
+                if leaf_matches(kind, false, lp.codec.get(page, row - firsts[i])?, f)? { out.set(row) }
+                row = within.next(row + 1)
+            }
+        }
+        wants.clear()
+        firsts.clear()
+    }
+}
+
+/// Bounds on `select(f).count()` from statistics alone.
+pub fn Unit.estimate(u: Unit, f: lp.types.Filter) -> (u32, u32) {
+    match f {
+        .True => (u.rows, u.rows),
+        .And(of) => {
+            // Each term may leave out this many rows; together they leave out at most the sum.
+            let missing: u64 = 0
+            let most = u.rows
+            for x in of { let e = u.estimate(x); missing += (u.rows - e.0).to_u64(); most = std.num.min(most, e.1) }
+            (u.rows - std.num.min(missing, u.rows.to_u64()).to_u32(), most)
+        },
+        .Or(of) => {
+            let least: u32 = 0
+            let sum: u64 = 0
+            for x in of { let e = u.estimate(x); least = std.num.max(least, e.0); sum += e.1.to_u64() }
+            (least, std.num.min(sum, u.rows.to_u64()).to_u32())
+        },
+        .Not(of) => { let e = u.estimate(of.view()); (u.rows - e.1, u.rows - e.0) },
+        _ => {
+            let .Some(field) = field_of(f) else { return (0, u.rows) }
+            let .Some(c) = u.column(field) else { return if null_matches(f) { (u.rows, u.rows) } else { (0, 0) } }
+            if f is .IsNull { path, .. } { if path.is_empty() { return (u.columns[c].nulls, u.columns[c].nulls) } }
+            let some = u.rows - u.columns[c].nulls
+            let e = u.leaf_estimate(f, field, u.columns[c].kind, some)
+            let flip = f is .IsNull { .. } || null_matches(f)
+            if flip { (u.rows - e.1, u.rows - e.0) } else { e }
+        },
+    }
+}
+/// Bounds for a leaf whose matches are among `some` rows. For `Ne`, the bounds of `Eq`; for a null JSON
+/// path, those of a path that is present.
+priv fn Unit.leaf_estimate(u: Unit, f: lp.types.Filter, field: lp.types.FieldId, kind: lp.types.Kind, some: u32) -> (u32, u32) {
+    let .Some(p) = u.piece(.Index, field) else { return (0, some) }
+    if p.mem == NOWHERE || f is .Match { .. } { return (0, some) }
+    let ranges: Vec<lp.oindex.Range> = if f is .IsNull { path, .. } { [json_present(path)] } else {
+        try { leaf_ranges(kind, f)? } catch { _ => return (0, some) }
+    }
+    let least: u32 = 0
+    let sum: u64 = 0
+    for r in ranges {
+        let e = lp.oindex.estimate(u.held[p.mem..p.mem + p.len], r)
+        least = std.num.max(least, e.0)
+        sum += e.1.to_u64()
+    }
+    (least, std.num.min(sum, some.to_u64()).to_u32())
+}
+
+/// Calls `each` with the rows of `keep` in order of the field's index terms, starting at the term `from`
+/// (inclusive, empty for the beginning) and going up or down, until `each` returns false. Terms compare
+/// across units. Null rows are left out. A JSON array visits its row once per distinct element.
+pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool)
+    needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let .Some(c) = u.column(field) else { return }
+    let kind = u.columns[c].kind
+    let r = if kind is .Json { json_ordered(path) } else {
+        no_path(path)?
+        if scalar_of(kind) is .None { fail unfit() }
+        everything()
+    }
+    if from.len > 0 {
+        if desc { r.hi = from.to_vec(); r.hi_at = .At { incl: true } } else { r.lo = from.to_vec(); r.lo_at = .At { incl: true } }
+    }
+    let l = Loaded.new()
+    if u.piece(.Index, field) is .Some(p) {
+        u.load([p.whole()], mut l)?
+        lp.oindex.walk(l.view(u, 0), r, desc, keep, each)?
+        return
+    }
+    let terms = Terms.new()
+    let section = u.must(.Blocks)?
+    for b in 0..u.blocks.len() - 1 {
+        let first = b.to_u32() * BLOCK_ROWS
+        let end = std.num.min(first + BLOCK_ROWS, u.rows)
+        let row = keep.next(first)
+        if row >= end { continue }
+        u.load([u.block_want(section, b)], mut l)?
+        while row < end {
+            let one: [lp.types.Value; 1] = [lp.codec.get(page_in(l.view(u, 0), c), row - first)?]
+            terms.add(one, 0, row)?
+            row = keep.next(row + 1)
+        }
+    }
+    let t = terms.sorted()
+    let n = t.rows.len()
+    for k in 0..n {
+        let i = if desc { n - 1 - k } else { k }
+        if !in_range(t.term(i), r) { continue }
+        if i > 0 && !desc && t.rows[i] == t.rows[i - 1] && std.bytes.eq(t.term(i), t.term(i - 1)) { continue }
+        if i + 1 < n && desc && t.rows[i] == t.rows[i + 1] && std.bytes.eq(t.term(i), t.term(i + 1)) { continue }
+        if !each(t.term(i), t.rows[i]) { return }
+    }
+}
+priv fn in_range(term: [u8], r: lp.oindex.Range) -> bool {
+    if r.lo_at is .At { incl } { let o = std.bytes.cmp(term, r.lo); if o is .Less || (o is .Equal && !incl) { return false } }
+    if r.hi_at is .At { incl } { let o = std.bytes.cmp(term, r.hi); if o is .Greater || (o is .Equal && !incl) { return false } }
+    true
+}
