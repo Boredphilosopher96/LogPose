@@ -160,7 +160,7 @@ pub fn select(index: [u8], r: Range, mut out: lp.rowset.RowSet) fails { lp.types
 }
 
 /// Lower and upper bound on how many rows `select` would add. Reads the terms and starts, no rows. The
-/// two are equal unless rows are filed under several terms. A damaged section gives the widest bounds.
+/// two are equal unless rows are filed under several terms. Damage that it notices gives the widest bounds.
 pub fn estimate(index: [u8], r: Range) -> (u32, u32) {
     let .Ok(x) = try open(index) else { return (0, std.u32.MAX) }
     let .Ok(e) = try estimate_in(x, r) else { return (0, x.rows) }
@@ -312,8 +312,10 @@ priv fn estimate_in(x: Open, r: Range) -> (u32, u32) fails { lp.types.Error } {
     let to = start(x, last)?
     if from > to { fail corrupt("starts") }
     let n = (to - from).to_u32()
-    if last - first == 1 { return (n, n) }
-    let least = (n.to_u64() + x.max_per_row.to_u64() - 1) / x.max_per_row.to_u64()
+    // The pairs of one term are on different rows.
+    let per_row = if last - first == 1 { 1u64 } else { x.max_per_row.to_u64() }
+    let least = (n.to_u64() + per_row - 1) / per_row
+    if least > x.rows.to_u64() { fail corrupt("counts") }
     (least.to_u32(), std.num.min(n, x.rows))
 }
 
