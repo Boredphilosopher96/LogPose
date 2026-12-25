@@ -105,10 +105,16 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 ### unit
 
 - Rows are in (node, key) order, or key order without a vector field. A node is one contiguous row range, starting at any row. Its code blocks count from that start, and only its last block is padded.
-- A persisted unit has the same bytes as the in-memory one.
+- A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
+- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that its JSON parses, before the row is logged.
+- When `persist` or `merge` fails, the caller removes the file.
+- Every byte read from a file is checked first, a 4 KiB page at a time, so part of a section can be read on its own.
 - `merge` keeps exactly the live rows, with the same values. `to` maps each input row to its new place or to `DROPPED`.
 - `merge` re-encodes a row only if its node was split or is `ROOT`.
-- Proof: `merge` against a sorted-map model; `select` against evaluating the filter on fetched rows.
+- A merge fails `Invalid` if two live rows share a key.
+- Filters: `Ne` is the complement of `Eq` and `Not` of its operand, so null rows match both. Any other comparison with a null, or with `Null` as its argument, is false. `I64` and `F64` compare by exact value. Other mismatched types fail `Invalid` on a declared field and are false inside JSON.
+- A JSON path is object keys joined by `.`. An array files its elements under its own path. A missing path and a JSON `null` are both null. The empty path is the whole document.
+- Proof: `merge` against a sorted-map model; `select` against `matches` on fetched rows.
 
 ### collection
 
