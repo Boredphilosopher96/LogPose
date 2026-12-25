@@ -235,10 +235,9 @@ fn Piece.whole(p: Piece) -> Want { p.want(0, p.len) }
 struct Loaded { priv bytes: std.bytes.Bytes, priv got: Vec<Got> }
 @derive(Copy) struct Got { priv at: u64, priv len: u64, priv held: bool }
 fn Loaded.new() -> Loaded { Loaded { bytes: std.bytes.Bytes.new(), got: [] } }
-fn Loaded.view(l: Loaded, u: Unit, i: u64) -> [u8] from { l, u } {
-    let g = l.got[i]
-    if g.held { u.held[g.at..g.at + g.len] } else { l.bytes.view_range(g.at, g.at + g.len) }
-}
+fn Loaded.view(l: Loaded, u: Unit, i: u64) -> [u8] from { l, u } { l.got[i].of(u, l.bytes.view_of()) }
+/// The bytes of one want, given what its reads returned.
+fn Got.of(g: Got, u: Unit, read: [u8]) -> [u8] from { u, read } { (if g.held { u.held.view_of() } else { read })[g.at..g.at + g.len] }
 /// One range. It is read into `l` only when it is not in memory, so the usual case allocates nothing.
 fn Unit.peek(u: Unit, w: Want, mut l: Loaded) -> [u8] from { u, l } needs { lp.disk.Disk } fails { lp.types.Error } {
     if w.mem == NOWHERE { u.load([w], mut l)? }

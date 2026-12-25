@@ -90,33 +90,15 @@ priv fn answer(v: lp.collection.Version, betas: [Beta], q: Query) -> (Page, Expl
 /// The most a page's values may take, so that one request can't use up the memory.
 priv const MAX_PAGE_BYTES: u64 = 64 << 20
 
-/// Reads the asked fields of the winners. Reads grow while values are small, so a page that is too large
-/// is refused long before all of it is read.
+/// Reads the asked fields of the winners, a step at a time.
 priv fn fetch(v: lp.collection.Version, found: [Found], fields: [lp.types.FieldId]) -> Vec<Row> needs { lp.disk.Disk } fails { lp.types.Error } {
     if fields.len == 0 { return [Row { score: f.score, values: [] } for f in found] }
+    let at = [(f.slot, f.row) for f in found]
     let out: Vec<Row> = Vec.with_capacity(found.len)
-    let bytes = 0u64
-    let size = 64u64
+    let room = MAX_PAGE_BYTES
     while out.len() < found.len {
-        let some = found[out.len()..std.num.min(out.len() + size, found.len)]
-        let got = fetch_all(v, [(f.slot, f.row) for f in some], fields)?
-        for values in move got {
-            for x in values { bytes += bytes_of(x) }
-            out.push(Row { score: found[out.len()].score, values: move values })
-        }
-        if bytes > MAX_PAGE_BYTES { fail bad("the page would pass 64 MiB: ask for fewer rows or fields") }
-        if bytes < MAX_PAGE_BYTES / 16 { size *= 4 }
+        let got = fetch_some(v, at.view_of()[out.len()..], fields, mut room)?
+        for values in move got { out.push(Row { score: found[out.len()].score, values: move values }) }
     }
     out
 }
-priv fn bytes_of(x: lp.types.Value) -> u64 {
-    match x {
-        .Null | .Bool(_) | .I64(_) | .F64(_) | .Time(_) => 8,
-        .Str(s) | .Json(s) => s.len(),
-        .Bytes(b) => b.len(),
-        .List(of) => { let n = 0u64; for y in of { n += bytes_of(y) }; n },
-        .Vector(f) => f.len() * 4,
-        .Sparse { dims, .. } => dims.len() * 8,
-    }
-}
-priv fn short_read() -> lp.types.Error { .Corrupt { at: "a unit returned fewer rows than asked" } }

@@ -144,7 +144,7 @@ priv fn search(ix: Index, x: [f32], v: [f32], beta: f32, keep: [Vec<u32>], mut q
         last = kth(pool, mut best)
     }
     for h in pool.hits() {
-        top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, h.row.to_u64())), unit: 0, row: h.row, exact: true })
+        top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, h.row.to_u64())), unit: 0, row: h.row })
     }
 }
 
@@ -180,7 +180,7 @@ priv fn truth(ix: Index, x: [f32], v: [f32], keep: [Vec<u32>]) -> Vec<u32> {
         for i in 0..ix.starts[n + 1] - ix.starts[n] {
             if (keep[n][i / 32] >> (i % 32).to_u32()) & 1 == 0 { continue }
             let row = ix.rows[ix.starts[n] + i]
-            top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row, exact: true })
+            top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row })
         }
     }
     [h.row for h in top.sorted()]

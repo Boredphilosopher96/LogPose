@@ -378,7 +378,7 @@ priv fn visit(index: [u8], h: Head, r: Rule, block: u32, keep: lp.rowset.RowSet,
     while race != 0 {
         let row = race.trailing_zeros()
         race = race & (race - 1)
-        top.offer(lp.quant.Hit { dist: 0.0 - sums[row], unit: slot, row: (first + row).to_u32(), exact: true })
+        top.offer(lp.quant.Hit { dist: 0.0 - sums[row], unit: slot, row: (first + row).to_u32() })
     }
     (seen & want).popcount()
 }

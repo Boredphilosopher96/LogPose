@@ -86,7 +86,7 @@ test "scan_block agrees with its twin for every metric and width" (seed: u64) {
             assert scan_from(q, near.view_of()[s.near_block()..], ext.view_of()[32 * s.ext_bytes()..], 0xff, 7, 132, mut top) == 8
         }
         for h in top.sorted() {
-            assert h.unit == 7 && !h.exact
+            assert h.unit == 7
             let row = (h.row - 100).to_u64()
             let (_, _, want) = slow(q, near, ext, row)
             // Six standard errors of rounding the query: a table entry per 4 dimensions, times the
@@ -177,7 +177,7 @@ priv fn groups(shift: f32, size: f32) -> (u32, u64) needs { lp.kern.Ahead } {
     let truth = TopK.new(10)
     let refined: u32 = 0
     for b in 0..100u64 { refined += scan_from(q, near.view_of()[b * s.near_block()..], ext.view_of()[b * 32 * s.ext_bytes()..], 0xffff_ffff, 0, (32 * b).to_u32(), mut pool) }
-    for i in 0..3200u64 { truth.offer(Hit { dist: exact(.L2, given, row_of(v, n, i)), unit: 0, row: i.to_u32(), exact: true }) }
+    for i in 0..3200u64 { truth.offer(Hit { dist: exact(.L2, given, row_of(v, n, i)), unit: 0, row: i.to_u32() }) }
     let lost: u64 = 0
     for h in truth.hits() { if !pool.hits().any({ p => p.row == h.row }) { lost += 1 } }
     (refined, lost)
@@ -244,8 +244,8 @@ test "scanning everything and ranking a small pool exactly gives the true top 10
             for b in 0..64u64 {
                 provide { lp.kern.NoAhead } { let _ = scan_from(q, near.view_of()[b * s.near_block()..], ext.view_of()[b * 32 * s.ext_bytes()..], 0xffff_ffff, 0, (32 * b).to_u32(), mut pool) }
             }
-            for i in 0..2048u64 { truth.offer(Hit { dist: exact(metric, given, row_of(v, n, i)), unit: 0, row: i.to_u32(), exact: true }) }
-            for h in pool.hits() { found.offer(Hit { dist: exact(metric, given, row_of(v, n, h.row.to_u64())), unit: 0, row: h.row, exact: true }) }
+            for i in 0..2048u64 { truth.offer(Hit { dist: exact(metric, given, row_of(v, n, i)), unit: 0, row: i.to_u32() }) }
+            for h in pool.hits() { found.offer(Hit { dist: exact(metric, given, row_of(v, n, h.row.to_u64())), unit: 0, row: h.row }) }
             let a = truth.sorted()
             let b = found.sorted()
             for i in 0..10u64 { if a[i].row != b[i].row { missed += 1 } }
@@ -340,11 +340,11 @@ test "TopK keeps the best k in any order of offers" (seed: u64) {
     let r = std.rand.seeded(seed)
     let hits: Vec<Hit> = []
     // Few distinct distances, so ties are common.
-    for i in 0..200u32 { hits.push(Hit { dist: r.below(12).to_f32(), unit: (r.below(3)).to_u32(), row: i, exact: false }) }
+    for i in 0..200u32 { hits.push(Hit { dist: r.below(12).to_f32(), unit: (r.below(3)).to_u32(), row: i }) }
     let k = 1 + (seed * 9).to_u32()
     let top = TopK.new(k)
     assert top.bound() == std.f32.INFINITY
-    assert !top.offer(Hit { dist: std.f32.NAN, unit: 0, row: 0, exact: false })
+    assert !top.offer(Hit { dist: std.f32.NAN, unit: 0, row: 0 })
     for h in hits { top.offer(h) }
     let want = hits.clone()
     want.sort_by { a, b => if after(b, a) { .Less } else { .Greater } }

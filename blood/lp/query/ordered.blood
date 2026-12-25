@@ -19,15 +19,17 @@ priv struct Entry { priv place: Vec<u8>, priv slot: u32, priv row: u32 }
 priv struct Sorting { priv by: Option<Order>, priv kind: lp.types.Scalar, priv keys: Vec<lp.types.FieldId>, priv after: Vec<u8>, priv term: u64, priv need: u64 }
 
 priv fn in_order(v: lp.collection.Version, q: Query, mut t: Explain) -> (Vec<Found>, Option<Vec<u8>>) needs { lp.disk.Disk } fails { lp.types.Error } {
-    let sort = Sorting { by: q.order, kind: .Bool, keys: v.schema.key.clone(), after: [], term: 0, need: q.limit.to_u64() + 1 }
+    // By the first field of the key, going up, is key order: key fields are never null.
+    let order: Option<Order> = if q.order is .Some(o) && !o.desc && v.schema.key[0] == o.field { .None } else { q.order }
+    let sort = Sorting { by: order, kind: .Bool, keys: v.schema.key.clone(), after: [], term: 0, need: q.limit.to_u64() + 1 }
     let indexed = true
-    if q.order is .Some(o) {
+    if order is .Some(o) {
         let f = field_of(v.schema, o.field)?
         if lp.types.scalar_of(f.kind) is .Some(k) { sort.kind = k }
         indexed = !(f.indexing is .None)
     }
     if q.after is .Some(c) { read_cursor(c, mut sort)? }
-    let range = if q.order is .None { key_range(v.schema, q.filter)? } else { KeyRange { from: [], to: [], rest: .Some(q.filter.clone()) } }
+    let range = if order is .None { key_range(v.schema, q.filter)? } else { KeyRange { from: [], to: [], rest: .Some(q.filter.clone()) } }
 
     // Each unit is walked or sorted, whichever is cheaper there. The walked ones are left in `keep`.
     let keep: Vec<lp.rowset.RowSet> = []
@@ -37,18 +39,20 @@ priv fn in_order(v: lp.collection.Version, q: Query, mut t: Explain) -> (Vec<Fou
     for slot in 0..v.parts.len().to_u32() {
         // Within a range of keys, or with nothing else to check, the rows that match need not be known ahead.
         if range.rest is .None || (range.is_bounded() && !few_at_most(v, sort, slot, q.filter)) {
-            t.matches += by_range(v, sort, slot, range, mut out)?
-            keep.push(lp.rowset.RowSet.empty(v.parts[slot.to_u64()].dead.rows()))
-            walks = true
-            continue
+            if by_range(v, sort, slot, range, mut out)? is .Some(n) {
+                t.matches += n
+                keep.push(lp.rowset.RowSet.empty(v.parts[slot.to_u64()].dead.rows()))
+                walks = true
+                continue
+            }
         }
         let k = select_in(v, slot, q.filter)?
         t.matches += k.count().to_u64()
-        if !indexed || few(sort, k, if q.order is .None { KEY_WALK } else { INDEX_WALK }) { sort_rows(v, sort, slot, k, mut sorted)?; k.clear() } else { walks = true }
+        if !indexed || few(sort, k, if order is .None { KEY_WALK } else { INDEX_WALK }) { sort_rows(v, sort, slot, k, mut sorted)?; k.clear() } else { walks = true }
         keep.push(move k)
     }
 
-    if !walks { t.access = .SortMatches } else if q.order is .Some(o) {
+    if !walks { t.access = .SortMatches } else if order is .Some(o) {
         t.access = .IndexOrder
         by_index(v, sort, o, mut keep, mut out)?
     } else {
@@ -89,7 +93,7 @@ priv fn key_range(s: lp.types.Schema, f: lp.types.Filter) -> KeyRange fails { lp
     flatten(f, mut left)
     let fixed = std.bytes.Bytes.new()
     for id in s.key {
-        let .Some(kind) = scalar_of(field_of(s, id)?.kind) else { break }
+        let .Some(kind) = lp.types.scalar_of(field_of(s, id)?.kind) else { break }
         let i = 0u64
         while i < left.len() && !(left[i] is .Compare { field, op: .Eq, value, .. } && field == id && is_of(value, kind)) { i += 1 }
         if i < left.len() {
@@ -150,14 +154,16 @@ priv fn KeyRange.raise(mut r: KeyRange, at: [u8]) { if std.slice.cmp<u8>(at, r.f
 priv fn KeyRange.lower(mut r: KeyRange, at: [u8]) { if at.len > 0 && (r.to.is_empty() || std.slice.cmp<u8>(at, r.to) is .Less) { r.to = at.to_vec() } }
 
 /// Adds the first `need` matches of a range in key order, and says how many it found. What the range leaves
-/// open is checked on batches that double, so little is read past the page.
-priv fn by_range(v: lp.collection.Version, s: Sorting, slot: u32, r: KeyRange, mut out: Vec<Entry>) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
+/// open is checked on batches that double. When too few rows pass, it adds nothing and returns None,
+/// because then selecting over the whole unit costs less.
+priv fn by_range(v: lp.collection.Version, s: Sorting, slot: u32, r: KeyRange, mut out: Vec<Entry>) -> Option<u64> needs { lp.disk.Disk } fails { lp.types.Error } {
     let dead = v.parts[slot.to_u64()].dead.share()
     defer dead.release()
     // Keys start after this one, when it is not before the range.
     let behind = s.after.clone()
     let size = if r.rest is .None { s.need } else { std.num.max(64, 2 * s.need) }
-    let found = 0u64
+    let budget = std.num.max(4 * size, dead.rows().to_u64() / 64)
+    let start = out.len()
     let batch: Vec<Entry> = []
     loop {
         batch.clear()
@@ -175,9 +181,12 @@ priv fn by_range(v: lp.collection.Version, s: Sorting, slot: u32, r: KeyRange, m
             let ok = among_in(v, slot, f, some)?
             batch.retain { e => ok.has(e.row) }
         }
-        for e in batch { if found < s.need { out.push(Entry { place: e.place.clone(), slot, row: e.row }); found += 1 } }
-        if !more || found == s.need { return found }
-        size *= 2
+        for e in move std.mem.take(mut batch) { if out.len() < start + s.need { out.push(move e) } }
+        let found = out.len() - start
+        if !more || found == s.need { return .Some(found) }
+        if budget < size { out.truncate(start); return .None }
+        budget -= size
+        size = std.num.min(2 * size, CHUNK)
     }
 }
 
@@ -199,25 +208,28 @@ priv fn by_key(v: lp.collection.Version, s: Sorting, slot: u32, keep: lp.rowset.
 
 /// Fetches what places are made of for `rows`, and adds the ones after the cursor.
 priv fn add_places(v: lp.collection.Version, s: Sorting, slot: u32, rows: [u32], mut out: Vec<Entry>) needs { lp.disk.Disk } fails { lp.types.Error } {
-    if rows.len == 0 { return }
     let fields = s.keys.clone()
     if s.by is .Some(o) { fields.push(o.field) }
-    let got = fetch_in(v, slot, rows, fields)?
-    if got.len() != rows.len { fail short_read() }
+    let at = [(slot, r) for r in rows]
     let place = std.bytes.Bytes.new()
-    for i in 0..rows.len {
-        place.clear()
-        if s.by is .Some(o) {
-            let value: [lp.types.Value] = got[i].view_of()[s.keys.len()..]
-            if value[0] is .Null { place.push_byte(1) } else {
-                place.push_byte(0)
-                let at = place.len()
-                lp.types.encode_key(value, mut place)?
-                if o.desc { flip(mut place.slice_mut(at, place.len())) }
+    let room = std.u64.MAX
+    let done = 0u64
+    while done < rows.len {
+        for got in fetch_some(v, at.view_of()[done..], fields, mut room)? {
+            place.clear()
+            if s.by is .Some(o) {
+                let value: [lp.types.Value] = got.view_of()[s.keys.len()..]
+                if value[0] is .Null { place.push_byte(1) } else {
+                    place.push_byte(0)
+                    let at = place.len()
+                    lp.types.encode_key(value, mut place)?
+                    if o.desc { flip(mut place.slice_mut(at, place.len())) }
+                }
             }
+            lp.types.encode_key(got.view_of()[..s.keys.len()], mut place)?
+            if s.after.is_empty() || std.slice.cmp<u8>(place, s.after) is .Greater { out.push(Entry { place: place.view_of().to_vec(), slot, row: rows[done] }) }
+            done += 1
         }
-        lp.types.encode_key(got[i].view_of()[..s.keys.len()], mut place)?
-        if s.after.is_empty() || std.slice.cmp<u8>(place, s.after) is .Greater { out.push(Entry { place: place.view_of().to_vec(), slot, row: rows[i] }) }
     }
 }
 priv fn flip(mut b: [u8]) { for x in mut b { x = ~x } }
@@ -268,9 +280,7 @@ priv fn by_index(v: lp.collection.Version, s: Sorting, o: Order, mut keep: Vec<l
         for i in before..out.len() { if std.slice.cmp<u8>(out[i].place, lead) is .Less { out.swap(kept, i); kept += 1 } }
         out.truncate(kept)
         if out.len() >= s.need { break }
-        let got = fetch_in(v, at, [row], [o.field])?
-        if got.len() != 1 || got[0].len() != 1 { fail short_read() }
-        let same: lp.types.Filter = .Compare { field: o.field, path: "", op: .Eq, value: std.mem.replace(mut got[0][0], .Null) }
+        let same: lp.types.Filter = .Compare { field: o.field, path: "", op: .Eq, value: value_at(v, at, row, o.field)? }
         for slot in 0..v.parts.len().to_u32() {
             let i = slot.to_u64()
             let tied = select_in(v, slot, same)?

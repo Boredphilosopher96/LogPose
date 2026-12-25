@@ -111,6 +111,18 @@ pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std
 /// Half-line or interval over term bytes. An `Open` side ignores its bytes.
 pub struct Range { pub lo: Vec<u8>, pub lo_at: Bound, pub hi: Vec<u8>, pub hi_at: Bound }
 
+/// Leaves what is also in `with`.
+pub fn Range.narrow(mut r: Range, with: Range) {
+    if with.lo_at is .At { incl } {
+        let c = std.slice.cmp<u8>(with.lo, r.lo)
+        if r.lo_at is .Open || c is .Greater || (c is .Equal && !incl) { r.lo = with.lo.clone(); r.lo_at = with.lo_at }
+    }
+    if with.hi_at is .At { incl } {
+        let c = std.slice.cmp<u8>(with.hi, r.hi)
+        if r.hi_at is .Open || c is .Less || (c is .Equal && !incl) { r.hi = with.hi.clone(); r.hi_at = with.hi_at }
+    }
+}
+
 /// ORs the rows whose term is in `r` into `out`. Does not allocate.
 pub fn select(index: [u8], r: Range, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
     let x = open(index)?
