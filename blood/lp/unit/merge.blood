@@ -16,7 +16,7 @@ priv const GATHER_GROUPS: u64 = 16
 /// keeps in memory only what was still to be written near the end; `Unit.open` can choose otherwise. If
 /// this fails, the caller removes the file.
 pub fn merge(s: lp.types.Schema, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], routers: [std.sync.Shared<lp.router.Router>], path: Option<str>)
-    -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
+    -> Merged needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     if routers.len != vector_fields(s).len() { fail .Invalid { why: "a merge needs one router for each vector field" } }
     if live.len != inputs.len { fail .Invalid { why: "a merge needs one live set for each input" } }
@@ -37,7 +37,7 @@ pub fn merge(s: lp.types.Schema, id: lp.types.UnitId, inputs: [std.sync.Shared<U
 priv fn vector_fields(s: lp.types.Schema) -> Vec<u64> { [c for c in 0..s.fields.len() if s.fields[c].kind is .Vector { .. }] }
 
 fn merge_into(s: lp.types.Schema, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], routers: [std.sync.Shared<lp.router.Router>], file: Option<lp.disk.File>)
-    -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
+    -> Merged needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let to: Vec<Vec<u32>> = []
     let total: u64 = 0

@@ -109,7 +109,7 @@ priv fn save(mut a: Admin, dir: str) needs { lp.disk.Disk, lp.wal.Log } fails { 
     a.saved = true
 }
 
-pub layer Engine.Live(move found: Opened): Engine, Upkeep needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+pub layer Engine.Live(move found: Opened): Engine, Upkeep needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
     let e: Running = running(move found)?
     defer shut(move e)
 
@@ -269,7 +269,7 @@ priv fn get_row(s: lp.collection.Store, key: [lp.types.Value], fields: [lp.types
 }
 
 /// Flushes the collection with the most unflushed rows when three quarters of the memory is in use.
-priv fn relieve(ts: Vec<std.sync.Shared<Table>>, o: Options, used: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+priv fn relieve(ts: Vec<std.sync.Shared<Table>>, o: Options, used: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
     let total: u64 = 0
     let most: u64 = 0
     let at: u64 = 0
@@ -285,7 +285,7 @@ priv fn relieve(ts: Vec<std.sync.Shared<Table>>, o: Options, used: std.sync.Atom
     true
 }
 /// Moves a collection on whose checkpoint is far behind the log.
-priv fn catch_up(ts: Vec<std.sync.Shared<Table>>, o: Options) -> bool needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+priv fn catch_up(ts: Vec<std.sync.Shared<Table>>, o: Options) -> bool needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
     let end = lp.wal.Log.next()
     for i in 0..ts.len() {
         if end.n.saturating_sub(ts[i].with({ t => t.store.checkpoint().n })) > o.store.flush_bytes * LAG_FLUSHES {
@@ -296,7 +296,7 @@ priv fn catch_up(ts: Vec<std.sync.Shared<Table>>, o: Options) -> bool needs { lp
     false
 }
 /// Measures how far queries must look for each recall, once a collection has grown fourfold.
-priv fn calibrate(t: Table, from: u64) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn calibrate(t: Table, from: u64) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let rows = t.store.stats().rows
     // Claims the work, since other tasks look too. If it fails, searches stay exact until the next growth.
     let due = t.betas.with() { mut b => if rows < from || rows / 4 < b.rows { false } else { b.rows = rows; true } }
@@ -307,7 +307,7 @@ priv fn calibrate(t: Table, from: u64) -> bool needs { lp.disk.Disk } fails { lp
     t.betas.with() { mut b => b.all = all }
     true
 }
-priv fn calibrate_all(v: lp.collection.Version) -> Vec<lp.query.Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn calibrate_all(v: lp.collection.Version) -> Vec<lp.query.Beta> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let all: Vec<lp.query.Beta> = []
     for f in v.schema.fields { if f.kind is .Vector { .. } { all.append_move(lp.query.calibrate(v, f.id, 100, v.seq.n)?) } }
     all

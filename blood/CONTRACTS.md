@@ -50,12 +50,13 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - `Query.aim` takes the plain centroid, as `Router.centroid` returns it. The lookup table does not depend on the node, so aiming costs one distance and no allocation. `Query.set` and `TopK.clear` reuse memory between queries.
 - `encode` and `Query` scale cosine vectors to unit length themselves.
 - `scan_block` drops a row only when its lower bound passes `top.bound()`. On random unit vectors the bound fails for fewer than 1 row in 1,000.
+- `scan_block` and the router call the service `lp.kern.Ahead`, which loads the next block into cache meanwhile. Only `main` can provide the real one, `provide { lp.kern.LlvmPrefetch, lp.kern.Prefetch }`. Tests provide `lp.kern.NoAhead`.
 - Proof: twins; and scanning every block then taking exact distances gives the exact top 10 in at least 99.9% of queries.
 
 ### router
 
 - Ids are never reused, and a split keeps every other node unchanged.
-- `walk` yields each leaf once, in ascending key order.
+- `walk` yields each leaf once, in ascending key order. Keys are estimates from the same codes as rows, good when leaves are not much closer to each other than to their mean. `assign` is exact.
 - An infinite `beta` puts every key at minus infinity, so a scan never stops early and is exact.
 - `ROOT` is a leaf, and a step of `walk`, until its first split.
 - To split many nodes, `cluster` each on its own, in parallel if wanted, and `grow` once. A sample without two distinct vectors leaves its node a leaf.
@@ -181,5 +182,4 @@ Reference run: 549,000 real 768-dimension embeddings (arXiv abstracts, Instructo
 
 | Choice | Default now | Changes if |
 | --- | --- | --- |
-| `ext_bits` | 4 | recall without raw vectors is below 0.98 at 4, or equal at 3 |
 | Key map for tables of tiny rows | in memory for every collection | Cassandra stores more rows per node than fit at 16 bytes per key in the benchmark's memory |

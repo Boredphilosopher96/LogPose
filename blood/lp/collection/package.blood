@@ -6,6 +6,7 @@ Package {
     test_caps: [.Scheduler]
     deps: [
         Dep { name: "lp.types" }
+        Dep { name: "lp.kern" }
         Dep { name: "lp.rowset" }
         Dep { name: "lp.wal" }
         Dep { name: "lp.router" }

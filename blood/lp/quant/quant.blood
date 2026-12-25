@@ -15,12 +15,11 @@
 /// squared L2 distance of unit vectors, and vectors are scaled to unit length here.
 namespace lp.quant
 
-/// Fixed per vector field when the field is created. `ext_bits` is 0 to 7 extra bits per dimension;
-/// past 5 the 8-bit query limits what they add.
+/// Fixed per vector field when the field is created.
 ///
 /// The query is rounded to 8 bits as a whole, not relative to each centroid. So estimates get coarser
 /// when the data sits far from the origin: they hold while `|q|` is within 5 times `|q - centroid|`.
-@derive(Copy, Eq, Show) pub struct Spec { pub dim: u32, pub metric: lp.types.Metric, pub seed: u64, pub ext_bits: u8 = 4 }
+@derive(Copy, Eq, Show) pub struct Spec { pub dim: u32, pub metric: lp.types.Metric, pub seed: u64 }
 
 /// Standard errors a lower bound leaves below the estimate. 3.3 is one row in 2,000.
 priv const ERRORS: f32 = 3.3
@@ -29,7 +28,7 @@ priv const ROUNDS: u64 = 4
 
 /// Bytes the codes of one row take: the 1-bit code with its factors, then the extended code.
 pub fn Spec.near_bytes(s: Spec) -> u64 { ((s.dim.to_u64() + 63) / 64) * 8 + 12 }
-pub fn Spec.ext_bytes(s: Spec) -> u64 { (s.dim.to_u64() * s.ext_bits.to_u64() + 7) / 8 + 8 }
+pub fn Spec.ext_bytes(s: Spec) -> u64 { (s.dim.to_u64() + 1) / 2 + 8 }
 /// Bytes of one block of 32 rows in `near`: the codes, then 32 each of `add`, `scale` and `err`.
 pub fn Spec.near_block(s: Spec) -> u64 { 32 * s.near_bytes() }
 
@@ -121,16 +120,20 @@ priv fn load(metric: lp.types.Metric, v: [f32], mut out: Vec<f32>) -> bool {
     size > 0.0
 }
 
-/// The best step of a uniform quantizer with `2 << ext_bits` levels for a normal variable, in standard
+/// Bits below the sign in an extended code. On 200,000 arXiv embeddings, ranking by codes alone finds
+/// 0.958 of the true top 10 with 3 bits, 0.975 with 4, 0.980 with 5 and 0.981 with 6. With exact
+/// distances for the best 20, all of them find 0.9995.
+priv const LEVELS: u32 = 16
+/// The best step of a uniform quantizer with `2 * LEVELS` levels for a normal variable, in standard
 /// deviations (Max, 1960). A rotated residual is close to normal, so no search per row is needed.
-priv const STEPS: [f32; 8] = [1.596, 0.9957, 0.5860, 0.3352, 0.1881, 0.1041, 0.0569, 0.0308]
+priv const STEP: f32 = 0.1881
 
 /// Encodes `rows * dim` floats against one centroid. Appends whole 32-row blocks to `near` (the last
 /// is padded) and `rows` extended codes to `ext`. For cosine the centroid belongs near unit vectors.
 /// Squared lengths must be finite. To add rows to a node that already has some, encode them into
 /// buffers of their own and `copy_row` them over.
 pub fn encode(s: Spec, centroid: [f32], vectors: [f32], mut near: std.bytes.Bytes, mut ext: std.bytes.Bytes)
-    requires centroid.len == s.dim.to_u64() && s.dim > 0 && s.dim <= lp.types.MAX_DIM && s.ext_bits < 8 && vectors.len % s.dim.to_u64() == 0
+    requires centroid.len == s.dim.to_u64() && s.dim > 0 && s.dim <= lp.types.MAX_DIM && vectors.len % s.dim.to_u64() == 0
 {
     let dim = s.dim.to_u64()
     let rows = vectors.len / dim
@@ -207,13 +210,12 @@ priv fn factors(metric: lp.types.Metric, square: f32, rc: f32, k: f32, code_c: f
     }
 }
 
-/// The extended code: the bits below the sign of a `1 + ext_bits` bit number per dimension. That
+/// The extended code: the bits below the sign of a 5-bit number per dimension. That
 /// number counts steps, and `number - half` is the quantized coordinate.
 priv fn encode_ext(s: Spec, c: [f32], r: [f32], more: f32, square: f32, rc: f32, mut small: Vec<u8>, mut ext: std.bytes.Bytes) {
     let dim = s.dim.to_u64()
-    let bits = s.ext_bits.to_u64()
-    let top = (1u32 << s.ext_bits.to_u32()) - 1
-    let spread = (square / dim.to_f32()).sqrt() * STEPS[bits]
+    let top = LEVELS - 1
+    let spread = (square / dim.to_f32()).sqrt() * STEP
     let by = if spread > 0.0 { 1.0 / spread } else { 0.0 }
     let xr = 0.0f32
     let xc = 0.0f32
@@ -225,73 +227,36 @@ priv fn encode_ext(s: Spec, c: [f32], r: [f32], more: f32, square: f32, rc: f32,
         xc += if up { x * c[i] } else { 0.0 - x * c[i] }
         small[i] = (if up { level } else { top - level }).to_u8()
     }
-    if bits == 0 {
-        ext.push_u64_le(0)
-        return
-    }
-    pack(small, bits, mut ext)
+    pack(small, mut ext)
     let (add, scale, _) = factors(s.metric, square, rc, if xr > 0.0 { square / xr } else { 0.0 }, xc)
     ext.push_u32_le((add + more).to_bits())
     ext.push_u32_le(scale.to_bits())
 }
 
-/// Four-bit numbers go in runs of 64 bytes for `dot_u4i8`; a last run of fewer than 128 numbers is
-/// low half first over its own length. Other widths are a little-endian bit string.
-priv fn pack(xs: [u8], bits: u64, mut out: std.bytes.Bytes) {
-    if bits == 4 {
-        let from: u64 = 0
-        while from < xs.len {
-            let n = std.num.min(128, xs.len - from)
-            let half = (n + 1) / 2
-            for i in 0..half {
-                let high: u8 = if half + i < n { xs[from + half + i] } else { 0 }
-                out.push_byte(xs[from + i] | (high << 4))
-            }
-            from += n
+/// Four-bit numbers go in runs of 64 bytes for `dot_u4i8`. A last run of fewer than 128 numbers is
+/// low half first over its own length.
+priv fn pack(xs: [u8], mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    while from < xs.len {
+        let n = std.num.min(128, xs.len - from)
+        let half = (n + 1) / 2
+        for i in 0..half {
+            let high: u8 = if half + i < n { xs[from + half + i] } else { 0 }
+            out.push_byte(xs[from + i] | (high << 4))
         }
-        return
+        from += n
     }
-    let held: u64 = 0
-    let n: u64 = 0
-    for x in xs {
-        held = held | (x.to_u64() << n)
-        n += bits
-        while n >= 8 {
-            out.push_byte((held & 255).to_u8())
-            held = held >> 8
-            n -= 8
-        }
-    }
-    if n > 0 { out.push_byte(held.to_u8()) }
 }
 
 /// The dot product of packed numbers and the query's signed bytes.
-priv fn dot_packed(code: [u8], bits: u64, q: [i8]) -> i32 {
-    if bits == 4 {
-        let whole = q.len / 128 * 128
-        let sum = lp.kern.dot_u4i8(code[0..whole / 2], q[0..whole])
-        let half = (q.len - whole + 1) / 2
-        for i in 0..half {
-            let b = code[whole / 2 + i]
-            sum += (b & 15).to_i32() * q[whole + i].to_i32()
-            if whole + half + i < q.len { sum += (b >> 4).to_i32() * q[whole + half + i].to_i32() }
-        }
-        return sum
-    }
-    let sum: i32 = 0
-    let held: u64 = 0
-    let n: u64 = 0
-    let at: u64 = 0
-    let keep = (1u64 << bits) - 1
-    for i in 0..q.len {
-        if n < bits {
-            held = held | (code[at].to_u64() << n)
-            at += 1
-            n += 8
-        }
-        sum += (held & keep).to_i32() * q[i].to_i32()
-        held = held >> bits
-        n -= bits
+priv fn dot_packed(code: [u8], q: [i8]) -> i32 {
+    let whole = q.len / 128 * 128
+    let sum = lp.kern.dot_u4i8(code[0..whole / 2], q[0..whole])
+    let half = (q.len - whole + 1) / 2
+    for i in 0..half {
+        let b = code[whole / 2 + i]
+        sum += (b & 15).to_i32() * q[whole + i].to_i32()
+        if whole + half + i < q.len { sum += (b >> 4).to_i32() * q[whole + half + i].to_i32() }
     }
     sum
 }
@@ -335,7 +300,7 @@ pub struct Query {
     priv base: f32, priv away: f32,
 }
 
-pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() && s.dim > 0 && s.dim <= lp.types.MAX_DIM && s.ext_bits < 8 {
+pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() && s.dim > 0 && s.dim <= lp.types.MAX_DIM {
     let made = Query {
         spec: s, turn: rotation(s), plain: [], rotated: [], lut: Vec.filled(lp.kern.block_bytes(s.dim), 0),
         step: 0.0, zero: 0.0, slack: 0.0, small: [], small_step: 0.0, ext_step: 0.0, ext_zero: 0.0, base: 0.0, away: 0.0,
@@ -348,63 +313,94 @@ pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() &&
 pub fn Query.set(mut q: Query, v: [f32]) requires v.len == q.spec.dim.to_u64() {
     let _ = load(q.spec.metric, v, mut q.plain)
     q.rotated.clear()
-    for x in q.plain { q.rotated.push(x) }
+    q.rotated.append_copy(q.plain)
     rotate(q.turn, mut q.rotated)
-    let sum = 0.0f32
-    let widest = 0.0f32
-    for x in q.rotated {
-        sum += x
-        widest = std.f32.max(widest, x.abs())
+    let i: u64 = 0
+    let high = std.simd.f32x8.splat(0.0)
+    while i + 8 <= q.rotated.len() {
+        high = high.max(std.simd.f32x8.load_slice(q.rotated, i).abs())
+        i += 8
     }
+    let widest = high.reduce_max()
+    for x in q.rotated.view_of()[i..] { widest = std.f32.max(widest, x.abs()) }
     let by = if widest > 0.0 { 127.0 / widest } else { 0.0 }
     q.small_step = widest / 127.0
     q.small.clear()
-    for x in q.rotated { q.small.push((x * by + if x < 0.0 { -0.5f32 } else { 0.5f32 }).to_i8()) }
+    for x in q.rotated { q.small.push(low_byte(x * by + WHOLE).to_i8()) }
     // `b . q` for the sign bits `b` (0 or 1) is `half_step * sum + least`, and `s . q` is twice that
     // less the sum of the query.
-    let (half_step, least) = fill_lut(q.rotated, mut q.lut)
+    let (half_step, least, sum) = fill_lut(q.rotated, mut q.lut)
     q.step = 2.0 * half_step
     q.zero = 2.0 * least - sum
     // Each entry is off by up to half a step, evenly spread, so the sum's variance is a twelfth each.
     q.slack = ERRORS * q.step * ((q.rotated.len() + 3) / 4).to_f32().sqrt() * (1.0f32 / 12.0).sqrt()
-    let levels = (1u32 << q.spec.ext_bits.to_u32()).to_f32()
+    let levels = LEVELS.to_f32()
     q.ext_step = levels * half_step
     q.ext_zero = levels * least - (levels - 0.5) * sum
 }
 
 /// Fills the table: entry `v` of group `j` is the sum of the query's values at the set bits of `v`,
-/// less the group's least, in steps. Returns the step and the sum of the least values.
-priv fn fill_lut(q: [f32], mut lut: [u8]) -> (f32, f32) {
+/// less the group's least, in steps. Returns the step, the sum of the least values and
+/// the sum of the query.
+priv fn fill_lut(q: [f32], mut lut: [u8]) -> (f32, f32, f32) {
     let least = 0.0f32
+    let most = 0.0f32
     let widest = 0.0f32
     let i: u64 = 0
     while i < q.len {
-        let low = 0.0f32
-        let high = 0.0f32
-        for j in i..std.num.min(i + 4, q.len) { if q[j] < 0.0 { low += q[j] } else { high += q[j] } }
+        let x = four(q, i)
+        let zero = std.simd.f32x4.splat(0.0)
+        let low = x.min(zero).reduce_add()
+        let high = x.max(zero).reduce_add()
         least += low
-        widest = std.f32.max(widest, high - low)
+        most += high
+        widest = if high - low > widest { high - low } else { widest }
         i += 4
     }
     let entry = std.num.min(255, 65535 / (lut.len / 16)).to_f32()
-    let by = if widest > 0.0 { entry / widest } else { 0.0 }
+    let by = std.simd.f32x8.splat(if widest > 0.0 { entry / widest } else { 0.0 })
+    let cap = std.simd.f32x8.splat(entry)
+    let whole = std.simd.f32x8.splat(WHOLE)
+    // Which of the first eight entries hold each of the group's first three values.
+    let ones = std.simd.f32x8.from_array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+    let twos = std.simd.f32x8.from_array([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0])
+    let fours = std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
     i = 0
     while i < q.len {
-        let x: [f32; 4] = [0.0; 4]
-        let low = 0.0f32
-        for j in 0..std.num.min(4, q.len - i) {
-            x[j] = q[i + j]
-            if x[j] < 0.0 { low += x[j] }
-        }
-        for v in 0..16u64 {
-            let t = 0.0 - low
-            for j in 0..4u64 { if (v >> j) & 1 == 1 { t += x[j] } }
-            lut[4 * i + v] = std.f32.min(entry, t * by + 0.5).to_u8()
-        }
+        let group = four(q, i)
+        let low = group.min(std.simd.f32x4.splat(0.0)).reduce_add()
+        let x = group.to_array()
+        let a = std.simd.f32x8.splat(x[0]) * ones + std.simd.f32x8.splat(x[1]) * twos + std.simd.f32x8.splat(x[2]) * fours - std.simd.f32x8.splat(low)
+        let b = a + std.simd.f32x8.splat(x[3])
+        bytes16((a * by).min(cap) + whole, (b * by).min(cap) + whole).store_slice(mut lut, 4 * i)
         i += 4
     }
-    (widest / entry, least)
+    (widest / entry, least, least + most)
 }
+
+/// The query's next four values, with zeros past the end.
+@inline(always)
+priv fn four(q: [f32], at: u64) -> simd<f32, 4> {
+    if at + 4 <= q.len { return std.simd.f32x4.load_slice(q, at) }
+    let x: [f32; 4] = [0.0; 4]
+    for j in at..q.len { x[j - at] = q[j] }
+    std.simd.f32x4.from_array(x)
+}
+
+@inline(always)
+priv fn bytes16(low: simd<f32, 8>, high: simd<f32, 8>) -> simd<u8, 16> {
+    let a = low.to_array()
+    let b = high.to_array()
+    std.simd.u8x16.from_array([
+        low_byte(a[0]), low_byte(a[1]), low_byte(a[2]), low_byte(a[3]), low_byte(a[4]), low_byte(a[5]), low_byte(a[6]), low_byte(a[7]),
+        low_byte(b[0]), low_byte(b[1]), low_byte(b[2]), low_byte(b[3]), low_byte(b[4]), low_byte(b[5]), low_byte(b[6]), low_byte(b[7]),
+    ])
+}
+/// The nearest integer to `x`, as a byte, given `x + WHOLE`. At that size a float has no fraction, so
+/// the sum's lowest bits are the integer. It is several times faster than a cast that saturates.
+@inline(always)
+priv fn low_byte(sum: f32) -> u8 { (sum.to_bits() & 255).to_u8() }
+priv const WHOLE: f32 = 12_582_912.0
 
 /// Turns the query to a node, given the centroid its rows were encoded with, as `Router.centroid`
 /// returns it. One distance; nothing is allocated.
@@ -481,43 +477,67 @@ priv fn floats8(sums: [u16; 32], at: u64) -> simd<f32, 8> {
     ])
 }
 
-/// Scores the rows of one block whose bit is set in `mask`. A row whose error-bounded lower estimate
-/// is at or past `top.bound()` is dropped; the rest are refined with their extended code and offered.
-/// `rows` holds the block's row numbers, for the hits. Returns how many rows it refined. Bits of padding
-/// rows, past the node's last row, must be clear.
-///
-/// `near` starts at the block and `ext` at the block's first row. Both may run on to the end of the
-/// node, which will let the scan load later blocks into cache ahead of their turn.
-pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, rows: [u32], mut top: TopK) -> u32
+/// For each row of the block that `near` starts with: its sum from the lookup table in `sums`, and in
+/// `least` a distance that the true one is below for fewer than 1 row in 1,000. Padding rows count as
+/// codes of zeros. `near` may run on, which loads the following block into cache ahead of its turn.
+pub fn Query.bounds(q: Query, near: [u8], mut sums: [u16; 32], mut least: [f32; 32]) needs { lp.kern.Ahead }
     requires near.len >= 32 * (((q.spec.dim.to_u64() + 63) / 64) * 8 + 12)
 {
     let codes = q.lut.len()
-    if mask == 0 { return 0 }
-    let sums: [u16; 32] = [0; 32]
-    lp.kern.scan32(q.lut, near[0..codes], mut sums)
+    let size = codes + 384
+    let far = if near.len >= 2 * size { size } else { 0 }
+    lp.kern.scan32(q.lut, near[0..codes], near[far..far + codes], mut sums)
+    lp.kern.Ahead.fetch(near[far + codes..far + size])
     let base = std.simd.f32x8.splat(q.base)
     let step = std.simd.f32x8.splat(q.step)
     // An estimate falls as `s . q` grows, so the slack of the table makes the bound lower.
     let zero = std.simd.f32x8.splat(q.zero + q.slack)
     let away = std.simd.f32x8.splat(q.away)
-    let bound = std.simd.f32x8.splat(top.bound())
-    let least: [f32; 32] = [0.0; 32]
-    let drop: u32 = 0
     let i: u64 = 0
     while i < 32 {
         let x = floats8(sums, i).fma(step, zero)
         let add = std.simd.f32x8.load(near, codes + 4 * i)
         let scale = std.simd.f32x8.load(near, codes + 128 + 4 * i)
         let err = std.simd.f32x8.load(near, codes + 256 + 4 * i)
-        let low = base + add + x * scale - err * away
-        drop = drop | ((low >= bound).bitmask() << i.to_u32())
-        low.store_slice(mut least, i)
+        (base + add + x * scale - err * away).store_slice(mut least, i)
         i += 8
     }
+}
+
+/// The estimated distance of a row from its extended code and its sum from `bounds`.
+@inline
+pub fn Query.estimate(q: Query, sum: u16, code: [u8]) -> f32 requires code.len == q.spec.ext_bytes() {
+    let x = q.ext_step * sum.to_f32() + q.ext_zero + q.small_step * dot_packed(code[0..code.len - 8], q.small).to_f32()
+    q.base + f32_at(code, code.len - 8) + f32_at(code, code.len - 4) * x
+}
+
+/// Scores the rows of one block whose bit is set in `mask`. A row whose error-bounded lower estimate
+/// is at or past `top.bound()` is dropped; the rest are refined with their extended code and offered.
+/// `rows` holds the block's row numbers, for the hits. Returns how many rows it refined. Bits of padding
+/// rows, past the node's last row, must be clear.
+///
+/// `near` starts at the block and `ext` at the block's first row. Let `near` run on to the end of the
+/// node, so that the next block is loaded into cache ahead of its turn.
+pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, rows: [u32], mut top: TopK) -> u32 needs { lp.kern.Ahead }
+    requires near.len >= 32 * (((q.spec.dim.to_u64() + 63) / 64) * 8 + 12)
+{
+    if mask == 0 { return 0 }
+    let sums: [u16; 32] = [0; 32]
+    let least: [f32; 32] = [0.0; 32]
+    Query.bounds(q, near, mut sums, mut least)
     // An open heap takes every row, even one at infinity.
-    let live = if top.hits.len() < top.k.to_u64() { mask } else { mask & ~drop }
-    let bits = q.spec.ext_bits.to_u64()
+    let live = mask
+    if top.hits.len() == top.k.to_u64() {
+        let bound = std.simd.f32x8.splat(top.bound())
+        for i in 0..4u64 { live = live & ~((std.simd.f32x8.load_slice(least, 8 * i) >= bound).bitmask() << (8 * i).to_u32()) }
+    }
     let each = q.spec.ext_bytes()
+    let ahead = live
+    while ahead != 0 {
+        let r = ahead.trailing_zeros().to_u64()
+        ahead = ahead & (ahead - 1)
+        lp.kern.Ahead.fetch(ext[r * each..(r + 1) * each])
+    }
     let refined: u32 = 0
     while live != 0 {
         let r = live.trailing_zeros().to_u64()
@@ -525,14 +545,7 @@ pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, rows: [
         // The bound may have dropped since the block was scored.
         if top.hits.len() == top.k.to_u64() && least[r] >= top.bound() { continue }
         refined += 1
-        let sum = sums[r].to_f32()
-        let dist = if bits == 0 {
-            q.base + f32_at(near, codes + 4 * r) + f32_at(near, codes + 128 + 4 * r) * (q.step * sum + q.zero)
-        } else {
-            let code = ext[r * each..(r + 1) * each]
-            let x = q.ext_step * sum + q.ext_zero + q.small_step * dot_packed(code[0..each - 8], bits, q.small).to_f32()
-            q.base + f32_at(code, each - 8) + f32_at(code, each - 4) * x
-        }
+        let dist = Query.estimate(q, sums[r], ext[r * each..(r + 1) * each])
         top.offer(Hit { dist, unit, row: rows[r], exact: false })
     }
     refined

@@ -44,7 +44,7 @@ pub const MAX_LIMIT: u32 = 10_000
 
 /// Checks the whole request first, and fails `Invalid` if it can't mean anything. `betas` is what
 /// `calibrate` returned for the vector fields. A field without any uses the reference run's.
-pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if !q.explain { return answer(v, betas, q)?.0 }
     let start = std.perf.now_ns()
     let io = std.sync.Shared.new(Io { reads: std.sync.Atomic.new(0u64), bytes: std.sync.Atomic.new(0u64) })
@@ -64,7 +64,7 @@ pub fn count(v: lp.collection.Version, f: lp.types.Filter) -> u64 needs { lp.dis
     n
 }
 /// Runs a query. The tally's `reads`, `bytes_read` and `micros` are the caller's to fill.
-priv fn answer(v: lp.collection.Version, betas: [Beta], q: Query) -> (Page, Explain) needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn answer(v: lp.collection.Version, betas: [Beta], q: Query) -> (Page, Explain) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     check(v.schema, q)?
     let t = Explain { access: .KeyOrder, matches_low: 0, matches_high: 0, matches: 0, clusters: 0, codes: 0, refined: 0, exact: 0, bytes_read: 0, reads: 0, micros: 0 }
     if q.explain {

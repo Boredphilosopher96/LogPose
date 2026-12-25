@@ -193,7 +193,7 @@ priv fn holds_model(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], f: lp.types.Fi
 }
 
 test "select equals matching every row, and estimate brackets it" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let d = Dice.new(seed)
         for round in 0u64..6 {
             let u = made(mut d, round, if round == 0 { 0 } else if round == 5 { 2500 } else { 1 + d.roll(300) }, 0)?
@@ -204,7 +204,7 @@ test "select equals matching every row, and estimate brackets it" (seed: u64) {
 }
 
 test "a file answers like memory, whatever is loaded" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let _ = lp.disk.Disk.lock("d")?
         let d = Dice.new(seed)
         let u = made(mut d, 7, 1 + d.roll(2500), 0)?
@@ -249,7 +249,7 @@ priv fn check_keys(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], mut d: Dice) ne
     }
 }
 test "walk visits rows by term, both ways, from any term" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let d = Dice.new(seed)
         let u = made(mut d, 7, 1 + d.roll(1500), 0)?
         let keep = lp.rowset.RowSet.empty(u.rows())
@@ -287,7 +287,7 @@ test "walk visits rows by term, both ways, from any term" (seed: u64) {
 }
 
 test "merge keeps exactly the live rows, in memory and through a file" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let _ = lp.disk.Disk.lock("d")?
         let d = Dice.new(seed)
         let count = d.roll(5)
@@ -332,7 +332,7 @@ priv fn shared(move units: Vec<lp.unit.Unit>) -> Vec<std.sync.Shared<lp.unit.Uni
     out
 }
 priv fn merged(id: lp.types.UnitId, inputs: [std.sync.Shared<lp.unit.Unit>], live: [lp.rowset.RowSet], path: Option<str>) -> lp.unit.Merged
-    needs { lp.disk.Disk } fails { lp.types.Error }
+    needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let none: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
     let m = try lp.unit.merge(schema(), id, inputs, live, none, path)
@@ -340,7 +340,7 @@ priv fn merged(id: lp.types.UnitId, inputs: [std.sync.Shared<lp.unit.Unit>], liv
     match m { .Ok(done) => done, .Err(e) => fail e }
 }
 priv fn check_merge(mut d: Dice, inputs: [std.sync.Shared<lp.unit.Unit>], live: [lp.rowset.RowSet], model: [(Vec<u8>, Vec<lp.types.Value>)], source: [Vec<Option<Vec<u8>>>])
-    needs { lp.disk.Disk } fails { lp.types.Error }
+    needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let id = lp.types.UnitId { n: 77 }
     let m = merged(id, inputs, live, .None)?
@@ -376,7 +376,7 @@ priv fn contents(path: str) -> Vec<u8> needs { lp.disk.Disk } fails { lp.types.E
 }
 
 test "a damaged byte is always reported" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let _ = lp.disk.Disk.lock("d")?
         let d = Dice.new(seed)
         let u = made(mut d, 7, 1 + d.roll(400), 0)?
@@ -425,7 +425,7 @@ test "a JSON document is refused before it can fill the index" {
 }
 
 test "bad input is refused" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let d = Dice.new(1)
         let id = lp.types.UnitId { n: 1 }
         let row = a_row(mut d, 5)
@@ -492,7 +492,7 @@ priv fn grown(r: lp.router.Router, rows: [Vec<lp.types.Value>], c: u64, dim: u32
     r.grow([lp.router.cluster(dim, metric, leaf, sample, 4, seed)])
 }
 /// Checks `u` against the live rows that went into it, wherever each one is filed.
-priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>], routers: [std.sync.Shared<lp.router.Router>]) needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>], routers: [std.sync.Shared<lp.router.Router>]) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let s = vector_schema()
     let every: Vec<u32> = Vec.from_fn(u.rows().to_u64()) { i => i.to_u32() }
     let rows = u.fetch(every, s.fields.map() { f => f.id })?
@@ -575,7 +575,7 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
 }
 /// Builds a unit, then merges it twice, with routers that split a node each time.
 test "vectors are found under their node through builds and merges" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let _ = lp.disk.Disk.lock("d")?
         let d = Dice.new(seed)
         let s = vector_schema()
@@ -614,7 +614,7 @@ test "vectors are found under their node through builds and merges" (seed: u64) 
 }
 /// Merges `units`, unless there is only one, and checks the result.
 priv fn next_round(mut d: Dice, round: u64, move units: Vec<lp.unit.Unit>, live: [lp.rowset.RowSet], model: [Vec<lp.types.Value>], routers: [std.sync.Shared<lp.router.Router>])
-    -> lp.unit.Unit needs { lp.disk.Disk } fails { lp.types.Error }
+    -> lp.unit.Unit needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let s = vector_schema()
     let path: Option<str> = if round == 2 { .None } else { .Some("d/m$round") }
@@ -635,11 +635,11 @@ priv fn key_number(row: [lp.types.Value]) -> i64 { if row[0] is .I64(n) { n } el
     for r in 0..u.rows() { if u.key_is(r, key)? { n += 1 } }
     n
 }
-@budget(max_heap_allocs: 0) priv fn probe_scan(u: lp.unit.Unit, q: lp.quant.Query, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 needs { lp.disk.Disk } fails { lp.types.Error } {
+@budget(max_heap_allocs: 0) priv fn probe_scan(u: lp.unit.Unit, q: lp.quant.Query, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     u.scan(FIRST, lp.types.ROOT, q, keep, 0, mut top)?
 }
 test "a key check and a scan in memory do not allocate" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let d = Dice.new(3)
         let u = made(mut d, 1, 500, 0)?
         assert probe(u, key_of(everyone(u)?[77])?)? == 1
@@ -660,7 +660,7 @@ priv fn reseal(mut b: Vec<u8>) {
     b = out.into_vec()
 }
 test "a wrong byte under right checksums never traps" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
         let _ = lp.disk.Disk.lock("d")?
         let d = Dice.new(seed)
         let vectors = seed % 2 == 1
@@ -676,7 +676,7 @@ test "a wrong byte under right checksums never traps" (seed: u64) {
     }
 }
 /// Merges `u`, so that every kind of section is there, and then uses it with one byte changed at a time.
-priv fn damage(mut d: Dice, s: lp.types.Schema, move u: lp.unit.Unit, routers: [std.sync.Shared<lp.router.Router>]) needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn damage(mut d: Dice, s: lp.types.Schema, move u: lp.unit.Unit, routers: [std.sync.Shared<lp.router.Router>]) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let live = [lp.rowset.RowSet.full(u.rows())]
     let one = shared([move u])
     let m = try lp.unit.merge(s, lp.types.UnitId { n: 2 }, one, live, routers, .Some("d/u"))
