@@ -261,28 +261,27 @@ priv fn dot_packed(code: [u8], q: [i8]) -> i32 {
     sum
 }
 
-/// Appends row `row` of the node whose codes are `from_near` and `from_ext` to a node that already
-/// holds `held` rows in `near` and `ext`. Both nodes have the same centroid. The bytes equal those
-/// of encoding the row again, padding included. `near` must end with the node being written.
-pub fn copy_row(s: Spec, from_near: [u8], from_ext: [u8], row: u64, held: u64, mut near: std.bytes.Bytes, mut ext: std.bytes.Bytes) {
+/// Copies row `row` of the node whose codes are `from_near` and `from_ext` to row `to` of another node
+/// with the same centroid. That node's blocks start at `near` in `out` and its extended codes at `ext`,
+/// and are zero until written. Once every row is there, the bytes equal those of `encode`.
+pub fn copy_row(s: Spec, from_near: [u8], from_ext: [u8], row: u64, to: u64, mut out: std.bytes.Bytes, near: u64, ext: u64) {
     let size = s.near_block()
     let codes = lp.kern.block_bytes(s.dim)
-    if held % 32 == 0 { near.resize(near.len() + size, 0) }
     let from = row / 32 * size
-    let to = near.len() - size
     let a = row % 32
-    let b = held % 32
-    let out = near.slice_mut(to, to + size)
+    let b = to % 32
+    let block = out.slice_mut(near + to / 32 * size, near + (to / 32 + 1) * size)
     let g: u64 = 0
     while g < codes {
-        out[g + b] = from_near[from + g + a]
+        block[g + b] = from_near[from + g + a]
         g += 32
     }
     for f in 0..3u64 {
-        for i in 0..4u64 { out[codes + 128 * f + 4 * b + i] = from_near[from + codes + 128 * f + 4 * a + i] }
+        for i in 0..4u64 { block[codes + 128 * f + 4 * b + i] = from_near[from + codes + 128 * f + 4 * a + i] }
     }
     let n = s.ext_bytes()
-    ext.push_bytes(from_ext[row * n..(row + 1) * n])
+    let code = out.slice_mut(ext + to * n, ext + (to + 1) * n)
+    let _ = code.copy_from(from_ext[row * n..(row + 1) * n])
 }
 
 /// A query prepared once per collection, then aimed at each node it probes. `set` reuses the memory
@@ -513,11 +512,12 @@ pub fn Query.estimate(q: Query, sum: u16, code: [u8]) -> f32 requires code.len =
 
 /// Scores the rows of one block whose bit is set in `mask`. A row whose error-bounded lower estimate
 /// is at or past `top.bound()` is dropped; the rest are refined with their extended code and offered.
-/// Returns how many rows it refined. Bits of padding rows, past the node's last row, must be clear.
+/// `rows` holds the block's row numbers, for the hits. Returns how many rows it refined. Bits of padding
+/// rows, past the node's last row, must be clear.
 ///
 /// `near` starts at the block and `ext` at the block's first row. Let `near` run on to the end of the
 /// node, so that the next block is loaded into cache ahead of its turn.
-pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, first_row: u32, mut top: TopK) -> u32 needs { lp.kern.Ahead }
+pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, rows: [u32], mut top: TopK) -> u32 needs { lp.kern.Ahead }
     requires near.len >= 32 * (((q.spec.dim.to_u64() + 63) / 64) * 8 + 12)
 {
     if mask == 0 { return 0 }
@@ -545,7 +545,7 @@ pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, first_r
         if top.hits.len() == top.k.to_u64() && least[r] >= top.bound() { continue }
         refined += 1
         let dist = Query.estimate(q, sums[r], ext[r * each..(r + 1) * each])
-        top.offer(Hit { dist, unit, row: first_row + r.to_u32(), exact: false })
+        top.offer(Hit { dist, unit, row: rows[r], exact: false })
     }
     refined
 }

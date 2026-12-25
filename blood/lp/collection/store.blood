@@ -1,0 +1,343 @@
+/// The collection itself: its state, reads, and the commit path.
+///
+/// Writers take turns. A writer queues its batch; if nobody leads, it leads: it takes everything queued,
+/// commits it as one group, answers each writer, and hands the lead to the next in line. So a group is as
+/// large as the last sync was slow, and an idle collection has no task. Merges queue for the same turn to
+/// install their results, which makes the leader the one committer of the protocol in `protocol_tests`.
+namespace lp.collection
+
+/// A collection as a value, for a caller that holds many. Every function takes it by shared borrow and
+/// may run from many tasks at once, except `close`.
+pub struct Store {
+    priv dir: str, priv id: u32, priv o: Options, priv lock: lp.disk.File,
+    priv keys: lp.keymap.KeyMap,
+    /// The published version.
+    priv now: std.sync.Mutex<std.sync.Shared<Version>>,
+    priv line: std.sync.Mutex<Line>,
+    /// Touched only by the leader, so the lock is never waited for.
+    priv lead: std.sync.Mutex<Lead>,
+    priv units: std.sync.Atomic<u64>,
+    /// One flush at a time, and one merge of files.
+    priv flush_work: std.sync.Mutex<()>, priv file_work: std.sync.Mutex<()>,
+    /// Held by a merge of units in memory. It names the units that a flush is writing.
+    priv merging: std.sync.Mutex<Vec<lp.types.UnitId>>,
+    priv saved: std.sync.Mutex<Saved>,
+}
+/// Tickets in order of arrival. While `led`, someone leads and later tickets wait to be answered.
+priv struct Line { priv waiting: Vec<Ticket>, priv led: bool }
+priv struct Lead {
+    /// Replayed writes that are not applied yet, the size of their frames, and the position of the last.
+    priv replayed: Vec<Op>, priv replayed_bytes: u64, priv replayed_to: lp.wal.Lsn, priv seq: lp.types.Seq,
+}
+
+priv enum Reply { Lead, Done { seq: lp.types.Seq }, Failed { why: lp.types.Error } }
+/// Where a writer waits. It hears `Lead` or its answer, whichever comes first. The wait ignores a
+/// cancelled scope: a place in the line can't be given up, since the lead may already be on its way.
+priv struct Seat { priv heard: std.sync.WaitFlag, priv reply: std.sync.Mutex<Option<Reply>> }
+/// Without a batch it asks for the lead alone.
+priv struct Ticket { priv seat: std.sync.Shared<Seat>, priv batch: Option<Prepared> }
+/// A batch checked and encoded by its writer, before it waits for a turn.
+priv struct Prepared { priv ops: Vec<Op>, priv body: std.bytes.Bytes }
+
+/// Limits of one group, and the backlog at which writes are refused. One batch may exceed a group's.
+priv const GROUP_OPS: u64 = 65_536
+priv const GROUP_BYTES: u64 = 16_777_216
+priv const MAX_BATCH: u64 = 1_048_576
+/// 1,024 rows must fit in a block of a unit, whose offsets are 32 bits.
+priv const MAX_ROW: u64 = 2_097_152
+/// So the keys of the largest unit stay under 4 GiB, whose offsets are 32 bits too.
+priv const MAX_KEY: u64 = 1000
+/// `MAX_HELD` counts units in memory.
+priv const MAX_HELD: u64 = 1024
+
+// Reads.
+
+pub fn Store.pin(s: Store) -> std.sync.Shared<Version> { s.now.with() { mut v => v.share() } }
+
+/// A row's place in the version it comes with. Give the version back with `unpin`.
+pub struct Found { pub version: std.sync.Shared<Version>, pub spot: Spot }
+/// The row for an encoded key, as of some moment during the call.
+pub fn Store.find(s: Store, key: [u8]) -> Option<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let hash = lp.keymap.hash(key)
+    for _i in 0..3 {
+        if s.try_find(hash, key)? is .Some(found) { return move found }
+    }
+    // The place belongs to a commit or merge that is being installed. After it, the map and the version agree.
+    s.turn()
+    let last = try s.try_find(hash, key)
+    s.pass()
+    match move last { .Ok(.Some(found)) => move found, .Ok(.None) => fail bad("key map"), .Err(e) => fail e }
+}
+/// `.None` if the key map and the version were not of the same moment.
+fn Store.try_find(s: Store, hash: u64, key: [u8]) -> Option<Option<Found>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let near = nearby(s.keys, hash)
+    if near.is_empty() { return .Some(.None) }
+    let v = s.pin()
+    match look(v, near, key) {
+        .Ok(.At { spot, .. }) => .Some(.Some(Found { version: move v, spot })),
+        .Ok(.Absent) => { unpin(move v); .Some(.None) },
+        .Ok(.Lost) => { unpin(move v); .None },
+        .Err(e) => { unpin(move v); fail e.clone() },
+    }
+}
+/// `held` is what the key map holds, which a merge may have moved to `spot`.
+@derive(Copy) priv enum Look { Absent, At { held: lp.types.Loc, spot: Spot }, Lost }
+
+/// Every place the key map has for a hash. Almost always none or one.
+priv fn nearby(keys: lp.keymap.KeyMap, hash: u64) -> Vec<lp.types.Loc> {
+    let out: Vec<lp.types.Loc> = []
+    let _ = keys.find(hash) { l => out.push(l); false }
+    out
+}
+priv fn look(v: std.sync.Shared<Version>, near: [lp.types.Loc], key: [u8]) -> Result<Look, lp.types.Error> needs { lp.disk.Disk } {
+    v.with() { v => try look_in(v, near, key) }
+}
+priv fn look_in(v: Version, near: [lp.types.Loc], key: [u8]) -> Look needs { lp.disk.Disk } fails { lp.types.Error } {
+    let lost = false
+    for i in 0..near.len {
+        match v.spot(near[i]) {
+            .None => lost = true,
+            .Some(spot) => {
+                if v.parts[spot.part.to_u64()].dead.has(spot.row) { lost = true; continue }
+                let same = given(v.parts[spot.part.to_u64()].unit.with() { u => try u.key_is(spot.row, key) })?
+                if same { return .At { held: near[i], spot } }
+            },
+        }
+    }
+    if lost { .Lost } else { .Absent }
+}
+priv fn given<T>(move r: Result<T, lp.types.Error>) -> T fails { lp.types.Error } { match move r { .Ok(x) => x, .Err(e) => fail e } }
+
+pub fn Store.stats(s: Store) -> Stats needs { lp.disk.Disk } {
+    let v = s.pin()
+    defer unpin(move v)
+    v.with() { v =>
+        let n = Stats { rows: 0, units: v.parts.len().to_u32(), memory: s.keys.memory(), unflushed: 0 }
+        for p in v.parts {
+            n.rows += p.alive()
+            p.unit.with() { u =>
+                n.memory += u.memory()
+                if u.file() is .None { n.unflushed += u.bytes() }
+            }
+        }
+        n
+    }
+}
+
+// The line of writers.
+
+priv fn seat() -> std.sync.Shared<Seat> { std.sync.Shared.new(Seat { heard: std.sync.WaitFlag.new(), reply: std.sync.Mutex.new(.None) }) }
+priv fn tell(at: std.sync.Shared<Seat>, r: Reply) { at.with() { x => put_reply(x, r.clone()) } }
+priv fn put_reply(x: Seat, move r: Reply) {
+    let _ = x.reply.with() { mut held => std.mem.replace(mut held, .Some(r)) }
+    x.heard.notify_all()
+}
+priv fn hear(at: std.sync.Shared<Seat>) -> Option<Reply> {
+    at.with() { x =>
+        while !x.heard.wait_timeout(3_600_000_000_000) {}
+        x.reply.with() { mut held => std.mem.replace(mut held, .None) }
+    }
+}
+priv fn leave(move at: std.sync.Shared<Seat>) {
+    at.release_with() { move x => { let Seat { heard, reply } = move x; heard.close(); let _ = std.sync.Mutex.into_inner(move reply) } }
+}
+
+fn Store.join(s: Store, move batch: Option<Prepared>, at: std.sync.Shared<Seat>) {
+    let first = s.line.with() { mut l =>
+        l.waiting.push_linear(Ticket { seat: at.share(), batch })
+        let first = !l.led
+        l.led = true
+        first
+    }
+    if first { tell(at, .Lead) }
+}
+/// Ends a turn: the next in line leads, or nobody does.
+fn Store.pass(s: Store) {
+    s.line.with() { mut l =>
+        if l.waiting.is_empty_linear() { l.led = false } else { tell(l.waiting[0].seat, .Lead) }
+    }
+}
+/// The leader's own ticket, which is always the first, and the batches that fit in a group with it.
+fn Store.take(s: Store) -> Vec<Ticket> {
+    s.line.with() { mut l =>
+        let all = std.mem.replace(mut l.waiting, Vec.new_linear())
+        let group: Vec<Ticket> = Vec.new_linear()
+        let ops = 0u64
+        let bytes = 0u64
+        let open = true
+        all.drain_with() { move t =>
+            let n = if t.batch is .Some(b) { (b.ops.len(), b.body.len()) } else { (GROUP_OPS, 0u64) }
+            open = open && (group.is_empty_linear() || (ops + n.0 <= GROUP_OPS && bytes + n.1 <= GROUP_BYTES))
+            ops += n.0
+            bytes += n.1
+            if open { group.push_linear(move t) } else { l.waiting.push_linear(move t) }
+        }
+        group
+    }
+}
+/// Waits for a turn without a batch. `pass` ends it.
+fn Store.turn(s: Store) {
+    let at = seat()
+    s.join(.None, at)
+    let _ = hear(at)
+    leave(move at)
+    s.take().drain_with() { move t => { let Ticket { seat, .. } = move t; leave(move seat) } }
+}
+
+// Commits.
+
+/// Returns after the batch is durable and visible to the next `pin`.
+pub fn Store.write(s: Store, move b: lp.types.Batch) -> lp.types.Seq needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    let v = s.pin()
+    let checked = v.with() { v => try prepare(v.schema, mut b) }
+    unpin(move v)
+    let mine = given(move checked)?
+    let at = seat()
+    s.join(.Some(move mine), at)
+    let heard = hear(at)
+    if heard is .Some(.Lead) {
+        s.lead_group()
+        s.pass()
+        // The group held this batch, so its answer is here.
+        heard = hear(at)
+    }
+    leave(move at)
+    match move heard {
+        .Some(.Done { seq }) => seq,
+        .Some(.Failed { why }) => fail why,
+        _ => fail .Unknown { at: "commit" },
+    }
+}
+fn Store.lead_group(s: Store) needs { lp.disk.Disk, lp.wal.Log } {
+    let group = s.take()
+    s.lead.with() { mut c => s.commit(mut c, move group) }
+}
+priv fn answer(move at: std.sync.Shared<Seat>, r: Reply) { tell(at, r); leave(move at) }
+
+/// Commits a group and answers every ticket.
+fn Store.commit(s: Store, mut c: Lead, move group: Vec<Ticket>) needs { lp.disk.Disk, lp.wal.Log } {
+    let v = s.pin()
+    defer unpin(move v)
+    let full = v.with() { v => backlog(v, s.o) }
+    let ops: Vec<Op> = []
+    let body = std.bytes.Bytes.new()
+    let replies: Vec<std.sync.Shared<Seat>> = Vec.new_linear()
+    group.drain_with() { move t =>
+        let Ticket { seat, batch } = move t
+        let .Some(b) = move batch else { leave(move seat); return }
+        if full { answer(move seat, .Failed(.Busy)) } else {
+            let Prepared { ops: more, body: bytes } = move b
+            ops.append_move(move more)
+            body.push_bytes(bytes)
+            replies.push_linear(move seat)
+        }
+    }
+    let r: Reply = if replies.is_empty_linear() { .Lead } else {
+        match try s.commit_ops(mut c, v, move ops, move body) { .Ok(seq) => .Done(seq), .Err(e) => .Failed(e) }
+    }
+    replies.drain_with() { move seat => answer(move seat, r) }
+}
+fn Store.commit_ops(s: Store, mut c: Lead, v: std.sync.Shared<Version>, move ops: Vec<Op>, move body: std.bytes.Bytes)
+    -> lp.types.Seq needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error }
+{
+    let staged = s.stage(v, move ops)?
+    let logged = s.log(mut c, body.into_vec())?
+    s.install(v, move staged, c.seq, logged)
+    c.seq
+}
+/// Makes one frame durable, under the next sequence number.
+fn Store.log(s: Store, mut c: Lead, move body: Vec<u8>) -> lp.wal.Lsn needs { lp.wal.Log } fails { lp.types.Error } {
+    let seq = lp.types.Seq { n: c.seq.n + 1 }
+    let end = lp.wal.Log.commit([lp.wal.Frame { collection: s.id, seq, body }])?
+    c.seq = seq
+    end
+}
+
+/// What a group will change, worked out before the log is touched so that nothing can fail after it.
+priv struct Staged { priv unit: Option<lp.unit.Unit>, priv moves: Vec<Move>, priv kills: Vec<Vec<u32>> }
+@derive(Copy) priv struct Move { priv hash: u64, priv from: Option<lp.types.Loc>, priv to: Option<lp.types.Loc> }
+
+/// Keeps the last write of each key, finds the rows they replace, and builds the new unit.
+fn Store.stage(s: Store, v: std.sync.Shared<Version>, move ops: Vec<Op>) -> Staged needs { lp.disk.Disk } fails { lp.types.Error } {
+    let order: Vec<u32> = Vec.from_fn(ops.len()) { i => i.to_u32() }
+    order.sort_by() { a, b => match std.bytes.cmp(ops[a.to_u64()].key, ops[b.to_u64()].key) { .Equal => a.cmp(b), o => o } }
+    let id = s.next_unit()
+    let rows: Vec<Vec<lp.types.Value>> = []
+    let moves = Vec.with_capacity<Move>(ops.len())
+    let kills: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(v.with() { v => v.parts.len() }, [])
+    for n in 0..order.len() {
+        let i = order[n].to_u64()
+        if n + 1 < order.len() && ops[order[n + 1].to_u64()].key == ops[i].key { continue }
+        let hash = ops[i].hash
+        let from: Option<lp.types.Loc> = match given(look(v, nearby(s.keys, hash), ops[i].key))? {
+            .Absent => .None,
+            .At { held, spot } => { kills[spot.part.to_u64()].push(spot.row); .Some(held) },
+            // Only this turn changes the map and the version, so they agree.
+            .Lost => fail bad("key map"),
+        }
+        let row = std.mem.replace(mut ops[i].row, .None)
+        let to: Option<lp.types.Loc> = if row is .Some(_) { .Some(lp.types.Loc { unit: id, row: rows.len().to_u32() }) } else { .None }
+        if move row is .Some(values) { rows.push(values) }
+        if from is .Some(_) || to is .Some(_) { moves.push(Move { hash, from, to }) }
+    }
+    // Rows are in key order, so row i of the unit is rows[i].
+    let unit: Option<lp.unit.Unit> = if rows.is_empty() { .None } else { .Some(lp.unit.build(v.with() { v => v.schema.clone() }, id, rows)?) }
+    Staged { unit: move unit, moves: move moves, kills: move kills }
+}
+/// New places enter the key map before the version is published, and those of deleted keys leave after.
+/// So a key that is missing from the map is missing from the version too, and a reader that meets a place
+/// the version doesn't have yet, or has as dead, looks again.
+fn Store.install(s: Store, v: std.sync.Shared<Version>, move g: Staged, seq: lp.types.Seq, logged: lp.wal.Lsn) needs { lp.disk.Disk } {
+    let Staged { unit, moves, kills } = move g
+    for m in moves { if m.to is .Some(to) { let ok = s.keys.move_to(m.hash, m.from, to); assert ok } }
+    let next = v.with() { v => v.next(kills, []) }
+    let since = next.logged
+    next.seq = seq
+    next.logged = logged
+    if move unit is .Some(u) {
+        let dead = lp.rowset.Dead.none(u.rows())
+        next.parts.push_linear(Part { unit: std.sync.Shared.new(move u), dead: move dead, since })
+    }
+    s.publish(move next)
+    for m in moves { if m.to is .None { if m.from is .Some(from) { let ok = s.keys.remove(m.hash, from); assert ok } } }
+}
+fn Store.publish(s: Store, move v: Version) needs { lp.disk.Disk } {
+    let new = std.sync.Shared.new(move v)
+    unpin(s.now.with() { mut now => std.mem.replace(mut now, move new) })
+}
+fn Store.next_unit(s: Store) -> lp.types.UnitId { lp.types.UnitId { n: s.units.fetch_add(1, .Relaxed) } }
+
+/// A copy to change and publish. `kills[i]` are rows of `parts[i]` that died, and the units in `without`
+/// are left out. So is a unit in memory with no live row: nothing names its rows any more.
+fn Version.next(v: Version, kills: [Vec<u32>], without: [lp.types.UnitId]) -> Version {
+    let parts: Vec<Part> = Vec.new_linear()
+    for i in 0..v.parts.len() {
+        let id = v.parts[i].id()
+        let gone = false
+        for j in 0..without.len { gone = gone || without[j] == id }
+        if gone { continue }
+        let dead = if i < kills.len && !kills[i].is_empty() { v.parts[i].dead.with(kills[i]) } else { v.parts[i].dead.share() }
+        if dead.count() == dead.rows() && !v.parts[i].in_file() { dead.release(); continue }
+        parts.push_linear(Part { unit: v.parts[i].unit.share(), dead: move dead, since: v.parts[i].since })
+    }
+    let moved: Vec<std.sync.Shared<Moved>> = Vec.new_linear()
+    for i in 0..v.moved.len() { moved.push_linear(v.moved[i].share()) }
+    Version { seq: v.seq, schema: v.schema.clone(), routers: share_all(v.routers), parts: move parts, moved: move moved, dir: v.dir.clone(), logged: v.logged }
+}
+priv fn share_all(r: Vec<std.sync.Shared<lp.router.Router>>) -> Vec<std.sync.Shared<lp.router.Router>> {
+    let out: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
+    for i in 0..r.len() { out.push_linear(r[i].share()) }
+    out
+}
+/// The units in memory and their bytes.
+fn Version.held(v: Version) -> (u64, u64) {
+    let units = 0u64
+    let bytes = 0u64
+    for p in v.parts { p.unit.with() { u => if u.file() is .None { units += 1; bytes += u.bytes() } } }
+    (units, bytes)
+}
+/// Whether merges and flushes are too far behind to take more writes.
+priv fn backlog(v: Version, o: Options) -> bool {
+    let (units, bytes) = v.held()
+    units >= MAX_HELD || bytes >= o.flush_bytes * 4
+}

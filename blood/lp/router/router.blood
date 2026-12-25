@@ -47,13 +47,16 @@ priv fn coded(dim: u32, metric: lp.types.Metric, rows: [f32]) -> Codes {
     Codes { spec, near: std.bytes.Bytes.into_vec(move near), ext: std.bytes.Bytes.into_vec(move ext), blank: lp.quant.Query.new(spec, origin) }
 }
 
-/// Offers every leaf to `pool`. A hit's row is its place in `leaves`.
-priv fn rank(c: Codes, q: lp.quant.Query, count: u64, mut pool: lp.quant.TopK) needs { lp.kern.Ahead } {
+/// Offers every leaf to `pool`. A hit's row is the leaf's id.
+priv fn rank(c: Codes, q: lp.quant.Query, leaves: [u32], mut pool: lp.quant.TopK) needs { lp.kern.Ahead } {
     let near = c.spec.near_block()
     let ext = 32 * c.spec.ext_bytes()
-    for b in 0..(count + 31) / 32 {
-        let mask = 0xffff_ffffu32 >> (32 - std.num.min(32, count - 32 * b)).to_u32()
-        let _ = lp.quant.scan_block(q, c.near.view_of()[b * near..], c.ext.view_of()[b * ext..], mask, 0, (32 * b).to_u32(), mut pool)
+    let from: u64 = 0
+    while from < leaves.len {
+        let ids = leaves[from..std.num.min(leaves.len, from + 32)]
+        let mask = 0xffff_ffffu32 >> (32 - ids.len).to_u32()
+        let _ = lp.quant.scan_block(q, c.near.view_of()[from / 32 * near..], c.ext.view_of()[from / 32 * ext..], mask, 0, ids, mut pool)
+        from += 32
     }
 }
 
@@ -80,15 +83,14 @@ pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) n
         lp.quant.Query.set(mut q, moved)
         lp.quant.Query.aim(mut q, origin)
         pool.clear()
-        rank(r.near, q, r.leaves.len(), mut pool)
+        rank(r.near, q, r.leaves, mut pool)
         let best = std.f32.INFINITY
         let id = r.leaves[0]
         for h in pool.hits() {
-            let leaf = r.leaves[h.row.to_u64()]
-            let d = lp.kern.l2(v, r.centroid(lp.types.NodeId { n: leaf }))
-            if d < best || (d == best && leaf < id) {
+            let d = lp.kern.l2(v, r.centroid(lp.types.NodeId { n: h.row }))
+            if d < best || (d == best && h.row < id) {
                 best = d
-                id = leaf
+                id = h.row
             }
         }
         out.push(lp.types.NodeId { n: id })

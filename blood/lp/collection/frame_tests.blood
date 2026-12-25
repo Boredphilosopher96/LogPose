@@ -1,0 +1,27 @@
+namespace lp.collection
+
+test "values and schemas read back, and cut bytes fail instead of trapping" {
+    let row: Vec<lp.types.Value> = [
+        .Null, .Bool(true), .I64(-5), .F64(2.5), .Time(9), .Str("naïve"), .Bytes([0u8, 255]), .Json("{}"),
+        .List([.I64(1), .Null]), .Vector([1.5f32, -2.0f32]), .Sparse { dims: [3u32, 9], weights: [0.5f32, 1.0f32] },
+    ]
+    let b = std.bytes.Bytes.new()
+    for v in row { put_value(v, mut b) }
+    let r = std.bytes.Reader.new(b)
+    let again = std.bytes.Bytes.new()
+    for _i in 0..row.len() { put_value(take_value(mut r)?, mut again) }
+    assert r.is_empty()
+    assert again.view_of() == b.view_of()
+    for n in 0..b.len() {
+        let cut = std.bytes.Reader.new(b.view_of()[0..n])
+        let failed = false
+        for _i in 0..row.len() { if !failed { let _ = take_value(mut cut) catch { lp.types.Error.Corrupt { .. } => { failed = true; .Null }, _ => ? } } }
+        assert failed
+    }
+    let s = small_schema()
+    s.fields.push(lp.types.Field { id: lp.types.FieldId { n: 11 }, name: "v", kind: .Vector { dim: 768, metric: .Cosine }, nullable: false, indexing: .None })
+    s.fields.push(lp.types.Field { id: lp.types.FieldId { n: 12 }, name: "l", kind: .List { of: .Str }, indexing: .Words })
+    let sb = std.bytes.Bytes.new()
+    put_schema(s, mut sb)
+    assert take_schema(mut std.bytes.Reader.new(sb))? == s
+}

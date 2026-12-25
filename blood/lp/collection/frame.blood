@@ -1,0 +1,164 @@
+/// What the log holds for one commit group, and the value bytes it shares with the manifest. A frame is
+/// its writes, one after the other:
+///
+///   1, a value per field | or 2, key length u32, key
+///
+/// All integers are little-endian. The log checks the bytes, so damage here is a bug or a bad disk.
+namespace lp.collection
+
+priv const PUT: u8 = 1
+priv const DELETE: u8 = 2
+
+/// One write of a group. `row` is `.None` for a delete.
+priv struct Op { priv key: Vec<u8>, priv hash: u64, priv row: Option<Vec<lp.types.Value>> }
+
+priv fn bad(what: str) -> lp.types.Error { .Corrupt { at: what.clone() } }
+
+priv fn put_row(row: [lp.types.Value], mut out: std.bytes.Bytes) {
+    out.push_byte(PUT)
+    for i in 0..row.len { put_value(row[i], mut out) }
+}
+priv fn put_delete(key: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(DELETE)
+    put_bytes(key, mut out)
+}
+/// Appends the writes of a frame.
+priv fn take_writes(mut r: std.bytes.Reader, s: lp.types.Schema, mut out: Vec<Op>) fails { lp.types.Error } {
+    while !r.is_empty() {
+        match take_u8(mut r)? {
+            PUT => {
+                let row = Vec.with_capacity<lp.types.Value>(s.fields.len())
+                for _i in 0..s.fields.len() { row.push(take_value(mut r)?) }
+                out.push(put_op(s, move row)?)
+            },
+            DELETE => out.push(delete_op(take_bytes(mut r)?.to_vec())),
+            _ => fail bad("log frame"),
+        }
+    }
+}
+priv fn delete_op(move key: Vec<u8>) -> Op { let hash = lp.keymap.hash(key); Op { key: move key, hash, row: .None } }
+/// The write of `row`, whose key fields are encoded here.
+priv fn put_op(s: lp.types.Schema, move row: Vec<lp.types.Value>) -> Op fails { lp.types.Error } {
+    let key = std.bytes.Bytes.new()
+    for id in s.key {
+        let .Some(i) = field_at(s, id) else { fail .Invalid { why: "a key field is not in the schema" } }
+        lp.types.encode_key(row[i..i + 1], mut key)?
+    }
+    let bytes = std.bytes.Bytes.into_vec(move key)
+    let hash = lp.keymap.hash(bytes)
+    Op { key: move bytes, hash, row: .Some(move row) }
+}
+priv fn field_at(s: lp.types.Schema, id: lp.types.FieldId) -> Option<u64> {
+    for i in 0..s.fields.len() { if s.fields[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn put_bytes(b: [u8], mut out: std.bytes.Bytes) { out.push_u32_le(b.len.to_u32()); out.push_bytes(b) }
+priv fn take_bytes(mut r: std.bytes.Reader) -> [u8] from { r } fails { lp.types.Error } {
+    let .Some(n) = r.u32_le() else { fail bad("length") }
+    let .Some(b) = r.take(n.to_u64()) else { fail bad("bytes") }
+    b
+}
+priv fn take_str(mut r: std.bytes.Reader) -> str fails { lp.types.Error } {
+    std.text.from_utf8_slice(take_bytes(mut r)?) catch { std.Malformed { .. } => fail bad("text"), _ => ? }
+}
+priv fn take_u64(mut r: std.bytes.Reader) -> u64 fails { lp.types.Error } { let .Some(v) = r.u64_le() else { fail bad("u64") }; v }
+priv fn take_u32(mut r: std.bytes.Reader) -> u32 fails { lp.types.Error } { let .Some(v) = r.u32_le() else { fail bad("u32") }; v }
+priv fn take_u16(mut r: std.bytes.Reader) -> u16 fails { lp.types.Error } { let .Some(v) = r.u16_le() else { fail bad("u16") }; v }
+priv fn take_u8(mut r: std.bytes.Reader) -> u8 fails { lp.types.Error } { let .Some(v) = r.u8() else { fail bad("u8") }; v }
+
+priv fn put_value(v: lp.types.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0),
+        .Bool(v) => { out.push_byte(1); out.push_byte(if v { 1u8 } else { 0u8 }) },
+        .I64(v) => { out.push_byte(2); out.push_u64_le(v.to_u64()) },
+        .F64(v) => { out.push_byte(3); out.push_u64_le(v.to_bits()) },
+        .Time(v) => { out.push_byte(4); out.push_u64_le(v.to_u64()) },
+        .Str(v) => { out.push_byte(5); put_bytes(v, mut out) },
+        .Bytes(v) => { out.push_byte(6); put_bytes(v, mut out) },
+        .Json(v) => { out.push_byte(7); put_bytes(v, mut out) },
+        .List(v) => { out.push_byte(8); out.push_u32_le(v.len().to_u32()); for x in v { put_value(x, mut out) } },
+        .Vector(v) => { out.push_byte(9); put_floats(v, mut out) },
+        .Sparse { dims, weights } => { out.push_byte(10); put_floats(weights, mut out); for d in dims { out.push_u32_le(d) } },
+    }
+}
+priv fn take_value(mut r: std.bytes.Reader) -> lp.types.Value fails { lp.types.Error } {
+    match take_u8(mut r)? {
+        0 => .Null,
+        1 => .Bool(take_u8(mut r)? != 0),
+        2 => .I64(take_u64(mut r)?.to_i64()),
+        3 => .F64(std.f64.from_bits(take_u64(mut r)?)),
+        4 => .Time(take_u64(mut r)?.to_i64()),
+        5 => .Str(take_str(mut r)?),
+        6 => .Bytes(take_bytes(mut r)?.to_vec()),
+        7 => .Json(take_str(mut r)?),
+        8 => {
+            let n = take_u32(mut r)?
+            let out: Vec<lp.types.Value> = []
+            for _i in 0..n { out.push(take_value(mut r)?) }
+            .List(move out)
+        },
+        9 => .Vector(take_floats(mut r)?),
+        10 => {
+            let weights = take_floats(mut r)?
+            let dims: Vec<u32> = []
+            for _i in 0..weights.len() { dims.push(take_u32(mut r)?) }
+            .Sparse { dims: move dims, weights: move weights }
+        },
+        _ => fail bad("value kind"),
+    }
+}
+priv fn put_floats(v: [f32], mut out: std.bytes.Bytes) {
+    out.push_u32_le(v.len.to_u32())
+    out.reserve(v.len * 4)
+    for i in 0..v.len { out.push_u32_le(v[i].to_bits()) }
+}
+priv fn take_floats(mut r: std.bytes.Reader) -> Vec<f32> fails { lp.types.Error } {
+    let n = take_u32(mut r)?.to_u64()
+    let .Some(b) = r.take(n * 4) else { fail bad("floats") }
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+priv fn put_schema(s: lp.types.Schema, mut out: std.bytes.Bytes) {
+    out.push_u16_le(s.key.len().to_u16())
+    for k in s.key { out.push_u16_le(k.n) }
+    out.push_u16_le(s.fields.len().to_u16())
+    for f in s.fields {
+        out.push_u16_le(f.id.n)
+        put_bytes(f.name, mut out)
+        match f.kind {
+            .Bool => out.push_byte(0), .I64 => out.push_byte(1), .F64 => out.push_byte(2), .Time => out.push_byte(3),
+            .Str => out.push_byte(4), .Bytes => out.push_byte(5), .Json => out.push_byte(6),
+            .List { of } => { out.push_byte(7); out.push_byte(match of { .Bool => 0u8, .I64 => 1u8, .F64 => 2u8, .Time => 3u8, .Str => 4u8 }) },
+            .Vector { dim, metric } => { out.push_byte(8); out.push_u32_le(dim); out.push_byte(match metric { .L2 => 0u8, .Cosine => 1u8, .Dot => 2u8 }) },
+            .Sparse => out.push_byte(9),
+        }
+        out.push_byte(if f.nullable { 1u8 } else { 0u8 })
+        out.push_byte(match f.indexing { .Auto => 0u8, .Words => 1u8, .None => 2u8 })
+    }
+}
+priv fn take_schema(mut r: std.bytes.Reader) -> lp.types.Schema fails { lp.types.Error } {
+    let key: Vec<lp.types.FieldId> = []
+    for _i in 0..take_u16(mut r)? { key.push(lp.types.FieldId { n: take_u16(mut r)? }) }
+    let fields: Vec<lp.types.Field> = []
+    for _i in 0..take_u16(mut r)? {
+        let id = lp.types.FieldId { n: take_u16(mut r)? }
+        let name = take_str(mut r)?
+        let kind: lp.types.Kind = match take_u8(mut r)? {
+            0 => .Bool, 1 => .I64, 2 => .F64, 3 => .Time, 4 => .Str, 5 => .Bytes, 6 => .Json,
+            7 => .List { of: match take_u8(mut r)? { 0 => .Bool, 1 => .I64, 2 => .F64, 3 => .Time, 4 => .Str, _ => fail bad("list kind") } },
+            8 => {
+                let dim = take_u32(mut r)?
+                .Vector { dim, metric: match take_u8(mut r)? { 0 => .L2, 1 => .Cosine, 2 => .Dot, _ => fail bad("metric") } }
+            },
+            9 => .Sparse,
+            _ => fail bad("field kind"),
+        }
+        let nullable = take_u8(mut r)? != 0
+        let indexing: lp.types.Indexing = match take_u8(mut r)? { 0 => .Auto, 1 => .Words, 2 => .None, _ => fail bad("indexing") }
+        fields.push(lp.types.Field { id, name: move name, kind, nullable, indexing })
+    }
+    lp.types.Schema { key: move key, fields: move fields }
+}

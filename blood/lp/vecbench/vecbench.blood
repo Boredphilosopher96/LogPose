@@ -133,18 +133,18 @@ priv fn search(ix: Index, x: [f32], v: [f32], beta: f32, keep: [Vec<u32>], mut q
         lp.quant.Query.aim(mut q, ix.router.centroid(step.id))
         let near: [u8] = ix.codes[n].near.view_of()
         let ext: [u8] = ix.codes[n].ext.view_of()
+        let rows = ix.rows[ix.starts[n]..ix.starts[n + 1]]
         cost.leaves += 1
         for b in 0..near.len / block {
             let mask = keep[n][b]
             if mask == 0 { continue }
             cost.codes += 32
-            cost.refined += lp.quant.scan_block(q, near[b * block..], ext[b * each..], mask, step.id.n, (32 * b).to_u32(), mut pool).to_u64()
+            cost.refined += lp.quant.scan_block(q, near[b * block..], ext[b * each..], mask, 0, rows[32 * b..std.num.min(32 * b + 32, rows.len)], mut pool).to_u64()
         }
         last = kth(pool, mut best)
     }
     for h in pool.hits() {
-        let row = ix.rows[ix.starts[h.unit.to_u64()] + h.row.to_u64()]
-        top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row, exact: true })
+        top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, h.row.to_u64())), unit: 0, row: h.row, exact: true })
     }
 }
 

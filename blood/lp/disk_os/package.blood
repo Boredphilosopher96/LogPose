@@ -1,6 +1,11 @@
 /// The real-disk layer of `lp.disk.Disk`, over io_uring.
 Package {
     name: "lp.disk_os"
-    caps: [.Fs, .Scheduler]
+    caps: [.Fs]
+    test_caps: [.Fs, .Scheduler]
+    ffi: Ffi {
+        symbols: ["syscall", "mmap", "munmap", "memcpy", "open", "close", "pread", "pwrite", "fdatasync", "fsync", "ftruncate", "lseek", "statx", "flock", "rename", "unlink", "mkdir"]
+    }
     deps: [Dep { name: "lp.types" }, Dep { name: "lp.disk" }]
+    test_deps: [Dep { name: "lp.disk_sim" }]
 }

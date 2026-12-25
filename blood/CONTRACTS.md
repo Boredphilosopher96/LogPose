@@ -22,7 +22,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 | Node | One cluster in the router |
 | Dead rows | Rows of a unit that were later replaced or deleted |
 | Key map | Primary key to the row's current place |
-| Committer | The one task per collection that applies writes and installs merges |
+| Committer | Whoever holds a collection's turn: it applies writes or installs a merge |
 
 ## Invariants and proofs
 
@@ -46,7 +46,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - Kernel and twin agree exactly for integers, and within 4 units in the last place per 256 dimensions for floats.
 - Results are the same bits on every CPU target, so codes from two machines can be merged.
 - Distances are on one scale everywhere, smaller is nearer: squared L2, `1 - cos`, `-dot`. This holds for `quant.exact`, `Hit.dist`, `TopK.bound` and the router's `Step.key`.
-- A code depends only on (spec, centroid, vector). So a copied code equals a re-encoded one, byte for byte. `copy_row` moves one row's codes between nodes with the same centroid, wherever the row sits in its block.
+- A code depends only on (spec, centroid, vector). So a copied code equals a re-encoded one, byte for byte. `copy_row` copies one row's codes to any place of another node with the same centroid.
 - `Query.aim` takes the plain centroid, as `Router.centroid` returns it. The lookup table does not depend on the node, so aiming costs one distance and no allocation. `Query.set` and `TopK.clear` reuse memory between queries.
 - `encode` and `Query` scale cosine vectors to unit length themselves.
 - `scan_block` drops a row only when its lower bound passes `top.bound()`. On random unit vectors the bound fails for fewer than 1 row in 1,000.
@@ -96,19 +96,22 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - Atomic orderings are written as literals. A variable ordering hid a race from the race detector.
 - `sync` is the only durability point. After a failed `sync` the file is never written again.
 - `lp.disk_sim` is meaner than a file system. Unsynced sectors land in any subset, a name can land without its bytes, and a failed `sync` drops some of them while readers still see them. Tests steer it with `lp.disk_sim.Power`: `cut(n)` stops the machine during the nth change, and `crash(seed)` restarts it.
-- Both disks refuse writes and syncs on a file whose `sync` failed, until the process restarts. After that the kernel has forgotten the error, so recovery must write again what it relies on, not only sync it.
+- Both disks refuse writes and syncs on a file whose `sync` failed, until the process restarts. Sync a file from one task at a time, because the kernel reports a failure only once. After that the kernel has forgotten the error, so recovery must write again what it relies on, not only sync it.
 - One commit is one *group*: its frames under one checksum, padded to 4 KiB blocks. `Wal.commit` is all or nothing. Replay returns exactly the acknowledged groups, plus possibly a whole last group whose acknowledgement was lost.
 - A damaged group is a torn tail only if no later block starts a group. Otherwise it is corruption. The test is on groups, because the sectors of one group land in any order.
 - `Wal.open` writes the last group again and syncs it, so a restarted process never acts on a group that a later power cut removes.
 - Positions count bytes. `Wal.open(from)` fails `Corrupt` if the file holding `from` is missing, so trim only to the lowest position in any durable manifest, and open from that.
 - Committers of different collections call `lp.wal.Log`, which puts everything that arrives during one sync into the next group.
-- Proof: `lp.disk_sim` with a power cut during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
+- `lp.disk_os.Os` needs `lp.disk_os.Sys`, its C calls, which `main` provides. Whole blocks bypass the page cache, so write in 4 KiB blocks. A file is closed only after its last reader is done.
+- Proof: `lp.disk_os` answers random calls as `lp.disk_sim` does, and the log survives a power cut in `lp.disk_sim` during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
 
 ### unit
 
-- Rows are in (node, key) order, or key order without a vector field. A node is one contiguous row range, starting at any row. Its code blocks count from that start, and only its last block is padded.
+- Rows are in (node, key) order, or key order without a vector field. The node is that of the first vector field, where a node is one contiguous row range. Any other vector field files its rows in an order of its own, and `node_rows` then gives places in that order and not rows.
+- `build` files every row under `ROOT`. A row without a vector stays there, and no scan returns it.
+- After a merge to a path, what was already written is no longer in memory: row blocks, vectors and codes. Open the file again to choose what to hold.
 - A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
-- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that its JSON parses, before the row is logged.
+- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that `check_json` takes its JSON, before the row is logged.
 - When `persist` or `merge` fails, the caller removes the file.
 - Every byte read from a file is checked first, a 4 KiB page at a time, so part of a section can be read on its own.
 - `merge` keeps exactly the live rows, with the same values. `to` maps each input row to its new place or to `DROPPED`.
@@ -120,12 +123,18 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 ### collection
 
-- Commit order: log is durable, key map moves, version is published, writer is acknowledged.
-- Merge order: build from a pinned version; on the committer, apply deaths that happened since the pin and publish with `moved`; repoint the key map in slices of 4,096 between commits; drop `moved`.
+- Commit order: log is durable, new places enter the key map, the version is published, places of deleted keys leave the key map, the writer is acknowledged.
+- The committer is whichever writer holds the turn. It takes everything that queued behind it as one group, and one frame. Merges take turns too, so nothing else changes the key map or the version.
+- Merge order: build from a pinned version; in a turn, apply deaths that happened since the pin and publish with `moved`; repoint the key map in slices of 4,096, each in its own turn; drop `moved`. A merge of at most one slice does it all in one turn, and then the key map moves first and nothing is `moved`.
+- A read takes places from the key map first and pins second. `Version.spot` follows `moved`. If the version lacks a place, or has it as dead, the read starts again. So a get agrees with every scan around it.
+- Give a pin back with `unpin`: the last holder of a unit closes its file and deletes it.
 - Each key has at most one live row in a version.
 - A manifest names only files that are synced along with their directory. A checkpoint covers a log position only when every row before it is in a named file.
-- Files are deleted when no manifest names them and the last version holding them is released.
-- Proof: `protocol_tests.blood` checks every interleaving of the first two. Add a crash test that compares recovery with a model after each simulated power cut.
+- A merge keeps its own pin of the inputs until a manifest without them is durable, so a file outlives every manifest that may still name it. `start` writes a manifest before it removes leftovers, because one that a killed process renamed may not survive a power cut.
+- `flush` and `start` move the checkpoint to the end of the log, in a turn. So an idle collection does not hold the log back.
+- Unit ids start with a generation that `start` makes durable, so no id is used twice.
+- `Unknown` from the log ends writes until the engine is opened again. `Busy` means that merges and flushes are behind.
+- Proof: `protocol_tests` checks every interleaving of commits and a merge. `store_tests` compares the store with a model across power cuts and kills at every change, failed syncs, and concurrent writers, readers and merges.
 
 ### query
 
