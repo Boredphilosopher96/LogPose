@@ -61,7 +61,11 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 ### kern, quant
 
 - Kernel and twin agree exactly for integers, and within 4 units in the last place per 256 dimensions for floats.
-- A code depends only on (spec, centroid, vector). So a copied code equals a re-encoded one, byte for byte.
+- Results are the same bits on every CPU target, so codes from two machines can be merged.
+- Distances are on one scale everywhere, smaller is nearer: squared L2, `1 - cos`, `-dot`. This holds for `quant.exact`, `Hit.dist`, `TopK.bound` and the router's `Step.key`.
+- A code depends only on (spec, centroid, vector). So a copied code equals a re-encoded one, byte for byte. `copy_row` moves one row's codes between nodes with the same centroid, wherever the row sits in its block.
+- `Query.aim` takes the plain centroid, as `Router.centroid` returns it. The lookup table does not depend on the node, so aiming costs one distance and no allocation. `Query.set` and `TopK.clear` reuse memory between queries.
+- `encode` and `Query` scale cosine vectors to unit length themselves.
 - `scan_block` drops a row only when its lower bound passes `top.bound()`. On random unit vectors the bound fails for fewer than 1 row in 1,000.
 - Proof: twins; and scanning every block then taking exact distances gives the exact top 10 in at least 99.9% of queries.
 

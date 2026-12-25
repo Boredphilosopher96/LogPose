@@ -1,0 +1,285 @@
+namespace lp.quant
+
+priv const METRICS: [lp.types.Metric; 3] = [.L2, .Cosine, .Dot]
+
+/// `rows` random vectors around `center`, or around the origin when it is empty.
+priv fn cloud(mut r: std.rand.Rng, dim: u32, rows: u64, center: [f32]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(rows * dim.to_u64())
+    for i in 0..rows * dim.to_u64() { v.push(r.normal_f32() + if center.len == 0 { 0.0 } else { center[i % dim.to_u64()] }) }
+    v
+}
+priv fn unit(mut v: Vec<f32>, dim: u64) {
+    for i in 0..v.len() / dim {
+        let size = lp.kern.dot(v.view_of()[i * dim..(i + 1) * dim], v.view_of()[i * dim..(i + 1) * dim]).sqrt()
+        for j in 0..dim { v[i * dim + j] = v[i * dim + j] / size }
+    }
+}
+priv fn row_of(v: [f32], dim: u64, i: u64) -> [f32] { v[i * dim..(i + 1) * dim] }
+
+/// The slow twin of the two estimates: reads row `row`'s codes bit by bit and uses the rotated query
+/// in floats, with no tables. Returns the 1-bit estimate, its standard error and the refined estimate.
+priv fn slow(q: Query, near: [u8], ext: [u8], row: u64) -> (f32, f32, f32) {
+    let s = q.spec
+    let dim = s.dim.to_u64()
+    let codes = lp.kern.block_bytes(s.dim)
+    let block = near[row / 32 * s.near_block()..(row / 32 + 1) * s.near_block()]
+    let at = row % 32
+    let bits = s.ext_bits.to_u64()
+    let code = ext[row * s.ext_bytes()..(row + 1) * s.ext_bytes()]
+    let sq = 0.0f32
+    let xq = 0.0f32
+    for i in 0..dim {
+        let up = (block[i / 8 * 32 + at] >> (i % 8).to_u8()) & 1
+        sq += if up == 1 { q.rotated[i] } else { 0.0 - q.rotated[i] }
+        let level = up.to_u32()
+        for b in 0..bits {
+            let bit = if bits == 4 {
+                let from = i / 128 * 128
+                let half = (std.num.min(128, dim - from) + 1) / 2
+                let j = i - from
+                (code[from / 2 + j % half] >> (4 * (j / half) + 3 - b).to_u8()) & 1
+            } else {
+                let k = i * bits + bits - 1 - b
+                (code[k / 8] >> (k % 8).to_u8()) & 1
+            }
+            level = 2 * level + bit.to_u32()
+        }
+        xq += (level.to_f32() - (1u32 << s.ext_bits.to_u32()).to_f32() + 0.5) * q.rotated[i]
+    }
+    let first = q.base + f32_at(block, codes + 4 * at) + f32_at(block, codes + 128 + 4 * at) * sq
+    let n = s.ext_bytes()
+    let second = if bits == 0 { first } else { q.base + f32_at(code, n - 8) + f32_at(code, n - 4) * xq }
+    (first, f32_at(block, codes + 256 + 4 * at) * q.away / ERRORS, second)
+}
+
+test "the rotation keeps lengths and angles" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for dim: u32 in [1u32, 2, 3, 7, 16, 65, 100, 768, 1000] {
+        let turn = rotation(Spec { dim, metric: .L2, seed })
+        let a = cloud(mut r, dim, 1, [])
+        let b = cloud(mut r, dim, 1, [])
+        let ta = a.clone()
+        let tb = b.clone()
+        rotate(turn, mut ta)
+        rotate(turn, mut tb)
+        let size = (lp.kern.dot(a, a) * lp.kern.dot(b, b)).sqrt()
+        assert (lp.kern.dot(a, b) - lp.kern.dot(ta, tb)).abs() <= 1e-5 * size
+        assert (lp.kern.dot(a, a) - lp.kern.dot(ta, ta)).abs() <= 1e-5 * lp.kern.dot(a, a)
+    }
+}
+
+test "scan_block agrees with its twin for every metric and width" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let dim: u32 = [1u32, 5, 64, 100, 127, 130, 384, 768][seed]
+    for metric: lp.types.Metric in METRICS {
+        for bits: u8 in 0u8..8 {
+            let s = Spec { dim, metric, seed, ext_bits: bits }
+            let c = cloud(mut r, dim, 1, [])
+            let v = cloud(mut r, dim, 40, c)
+            let near = std.bytes.Bytes.new()
+            let ext = std.bytes.Bytes.new()
+            encode(s, c, v, mut near, mut ext)
+            assert near.len() == 2 * s.near_block() && ext.len() == 40 * s.ext_bytes()
+            let q = Query.new(s, cloud(mut r, dim, 1, c))
+            Query.aim(mut q, c)
+            let top = TopK.new(40)
+            assert scan_block(q, near, ext, 0xffff_ffff, 7, 100, mut top) == 32
+            assert scan_block(q, near.view_of()[s.near_block()..], ext.view_of()[32 * s.ext_bytes()..], 0xff, 7, 132, mut top) == 8
+            let size = lp.kern.dot(q.plain, q.plain) + lp.kern.dot(c, c) + 1.0
+            for h in top.sorted() {
+                assert h.unit == 7 && !h.exact
+                let (first, _, second) = slow(q, near, ext, (h.row - 100).to_u64())
+                let want = if bits == 0 { first } else { second }
+                // The tables round the query to 8 bits.
+                assert (h.dist - want).abs() <= 0.02 * size
+            }
+        }
+    }
+}
+
+test "a masked row is never offered, and a dropped row is past the bound" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let s = Spec { dim: 128, metric: .L2, seed }
+    let c = cloud(mut r, 128, 1, [])
+    let v = cloud(mut r, 128, 32, c)
+    let near = std.bytes.Bytes.new()
+    let ext = std.bytes.Bytes.new()
+    encode(s, c, v, mut near, mut ext)
+    let q = Query.new(s, cloud(mut r, 128, 1, c))
+    Query.aim(mut q, c)
+    let mask = (r.next() & 0xffff_ffff).to_u32()
+    let all = TopK.new(32)
+    let _ = scan_block(q, near, ext, mask, 0, 0, mut all)
+    assert all.hits().len() == mask.popcount().to_u64()
+    for h in all.hits() { assert (mask >> h.row) & 1 == 1 }
+    let few = TopK.new(3)
+    let _ = scan_block(q, near, ext, mask, 0, 0, mut few)
+    let want = all.sorted()
+    let got = few.sorted()
+    for i in 0..got.len() { assert got[i].row == want[i].row }
+}
+
+test "the lower bound fails for fewer than 1 row in 1,000" {
+    let r = std.rand.seeded(5)
+    for metric: lp.types.Metric in METRICS {
+        for dim: u32 in [64u32, 768] {
+            let n = dim.to_u64()
+            let s = Spec { dim, metric, seed: 9 }
+            let v = cloud(mut r, dim, 4096, [])
+            unit(mut v, n)
+            let c = Vec.filled<f32>(n, 0.01)
+            let near = std.bytes.Bytes.new()
+            let ext = std.bytes.Bytes.new()
+            encode(s, c, v, mut near, mut ext)
+            let bad: u64 = 0
+            for _k in 0..8u64 {
+                let given = cloud(mut r, dim, 1, [])
+                unit(mut given, n)
+                let q = Query.new(s, given)
+                Query.aim(mut q, c)
+                for i in 0..4096u64 {
+                    let (first, err, _) = slow(q, near, ext, i)
+                    if first - ERRORS * err > exact(metric, given, row_of(v, n, i)) { bad += 1 }
+                }
+            }
+            assert bad < 33
+        }
+    }
+}
+
+test "scanning everything and ranking a small pool exactly gives the true top 10" {
+    let r = std.rand.seeded(11)
+    let n: u64 = 256
+    let missed: u64 = 0
+    for metric: lp.types.Metric in METRICS {
+        let s = Spec { dim: 256, metric, seed: 3 }
+        let c = cloud(mut r, 256, 1, [])
+        let v = cloud(mut r, 256, 2048, c)
+        let near = std.bytes.Bytes.new()
+        let ext = std.bytes.Bytes.new()
+        // For cosine a centroid is a mean of unit vectors, as the router makes them.
+        let center = c.clone()
+        if metric is .Cosine { unit(mut center, n) }
+        encode(s, center, v, mut near, mut ext)
+        let q = Query.new(s, row_of(v, n, 0))
+        let pool = TopK.new(30)
+        let truth = TopK.new(10)
+        let found = TopK.new(10)
+        for k in 0..100u64 {
+            let given = cloud(mut r, 256, 1, c)
+            Query.set(mut q, given)
+            Query.aim(mut q, center)
+            pool.clear()
+            truth.clear()
+            found.clear()
+            for b in 0..64u64 {
+                let _ = scan_block(q, near.view_of()[b * s.near_block()..], ext.view_of()[b * 32 * s.ext_bytes()..], 0xffff_ffff, 0, (32 * b).to_u32(), mut pool)
+            }
+            for i in 0..2048u64 { truth.offer(Hit { dist: exact(metric, given, row_of(v, n, i)), unit: 0, row: i.to_u32(), exact: true }) }
+            for h in pool.hits() { found.offer(Hit { dist: exact(metric, given, row_of(v, n, h.row.to_u64())), unit: 0, row: h.row, exact: true }) }
+            let a = truth.sorted()
+            let b = found.sorted()
+            for i in 0..10u64 { if a[i].row != b[i].row { missed += 1 } }
+        }
+    }
+    assert missed <= 3
+}
+
+test "copying a row gives the bytes of encoding it" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let dim: u32 = [3u32, 64, 100, 768][seed % 4]
+    let n = dim.to_u64()
+    let s = Spec { dim, metric: METRICS[seed % 3], seed, ext_bits: (seed % 8).to_u8() }
+    let c = cloud(mut r, dim, 1, [])
+    let v = cloud(mut r, dim, 100, c)
+    let near = std.bytes.Bytes.new()
+    let ext = std.bytes.Bytes.new()
+    encode(s, c, v, mut near, mut ext)
+    let kept: Vec<f32> = []
+    // Something already in the buffers, as when a unit holds earlier nodes.
+    let near2 = std.bytes.Bytes.new()
+    let ext2 = std.bytes.Bytes.new()
+    near2.push_str("node")
+    ext2.push_str("node")
+    let held: u64 = 0
+    for i in 0..100u64 {
+        if r.below(3) == 0 { continue }
+        for x in row_of(v, n, i) { kept.push(x) }
+        copy_row(s, near, ext, i, held, mut near2, mut ext2)
+        held += 1
+    }
+    let near3 = std.bytes.Bytes.new()
+    let ext3 = std.bytes.Bytes.new()
+    near3.push_str("node")
+    ext3.push_str("node")
+    encode(s, c, kept, mut near3, mut ext3)
+    assert near2.view_of().eq(near3.view_of())
+    assert ext2.view_of().eq(ext3.view_of())
+}
+
+test "vectors equal to the centroid, zero vectors and zero queries give finite distances" {
+    for metric: lp.types.Metric in METRICS {
+        let s = Spec { dim: 70, metric, seed: 1 }
+        let zero = Vec.filled<f32>(70, 0.0)
+        let c = Vec.filled<f32>(70, 1.0f32 / 70.0f32.sqrt())
+        let v = c.clone()
+        for _i in 0..70u64 { v.push(0.0) }
+        let near = std.bytes.Bytes.new()
+        let ext = std.bytes.Bytes.new()
+        encode(s, c, v, mut near, mut ext)
+        for given in [c.clone(), zero.clone()] {
+            let q = Query.new(s, given)
+            Query.aim(mut q, c)
+            let top = TopK.new(2)
+            assert scan_block(q, near, ext, 3, 0, 0, mut top) == 2
+            for h in top.hits() { assert h.dist.is_finite() }
+        }
+        let q = Query.new(s, c)
+        Query.aim(mut q, c)
+        let top = TopK.new(1)
+        let _ = scan_block(q, near, ext, 3, 0, 0, mut top)
+        assert top.hits()[0].row == 0 && (top.hits()[0].dist - exact(metric, c, c)).abs() < 1e-5
+    }
+}
+
+test "TopK keeps the best k in any order of offers" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let hits: Vec<Hit> = []
+    // Few distinct distances, so ties are common.
+    for i in 0..200u32 { hits.push(Hit { dist: r.below(12).to_f32(), unit: (r.below(3)).to_u32(), row: i, exact: false }) }
+    let k = 1 + (seed * 9).to_u32()
+    let top = TopK.new(k)
+    assert top.bound() == std.f32.INFINITY
+    assert !top.offer(Hit { dist: std.f32.NAN, unit: 0, row: 0, exact: false })
+    for h in hits { top.offer(h) }
+    let want = hits.clone()
+    want.sort_by { a, b => if after(b, a) { .Less } else { .Greater } }
+    let got = top.sorted()
+    assert got.len() == k.to_u64() && top.bound() == want[k.to_u64() - 1].dist
+    for i in 0..got.len() { assert got[i].row == want[i].row }
+    top.clear()
+    for i in 0..hits.len() { top.offer(hits[hits.len() - 1 - i]) }
+    let again = top.sorted()
+    for i in 0..got.len() { assert again[i].row == want[i].row }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quiet(mut q: Query, v: [f32], c: [f32], near: [u8], ext: [u8], mut top: TopK) -> u32 {
+    Query.set(mut q, v)
+    Query.aim(mut q, c)
+    top.clear()
+    scan_block(q, near, ext, 0xffff_ffff, 0, 0, mut top)
+}
+
+test "a warm query allocates nothing" {
+    let r = std.rand.seeded(2)
+    let s = Spec { dim: 768, metric: .Cosine, seed: 2 }
+    let c = cloud(mut r, 768, 1, [])
+    let v = cloud(mut r, 768, 32, c)
+    let near = std.bytes.Bytes.new()
+    let ext = std.bytes.Bytes.new()
+    encode(s, c, v, mut near, mut ext)
+    let q = Query.new(s, c)
+    let top = TopK.new(10)
+    assert quiet(mut q, row_of(v, 768, 3), c, near, ext, mut top) >= 10
+}
