@@ -1,0 +1,92 @@
+/// Ranked queries: one list per rank, and how several lists become one.
+namespace lp.query
+
+/// The usual constants of reciprocal rank fusion and BM25.
+priv const RRF: f32 = 60.0
+priv const K1: f32 = 1.2
+priv const B: f32 = 0.75
+/// How many times the limit each of several ranks brings to the join.
+priv const JOIN_DEPTH: u32 = 4
+
+priv fn ranked(s: lp.types.Schema, betas: [Beta], q: Query, mut t: Explain) -> Vec<Found> needs { Rows } fails { lp.types.Error } {
+    if q.rank.len() == 1 { return one(s, betas, q.filter, q.rank[0], q.limit, mut t)? }
+    let lists: Vec<Vec<Found>> = []
+    let first: Option<Access> = .None
+    for r in q.rank {
+        lists.push(one(s, betas, q.filter, r, q.limit * JOIN_DEPTH, mut t)?)
+        if first is .None { first = .Some(t.access) }
+    }
+    if first is .Some(a) { t.access = a }
+    join(lists, q.limit)
+}
+
+/// Sums `1 / (60 + place)` over the lists a row is in. Best first; ties go by unit, then row.
+priv fn join(lists: [Vec<Found>], limit: u32) -> Vec<Found> {
+    let all: Vec<Found> = []
+    for l in lists { for i in 0..l.len() { all.push(Found { score: 1.0 / (RRF + (i + 1).to_f32()), ..l[i] }) } }
+    all.sort_by { a, b => a.slot.cmp(b.slot).then(a.row.cmp(b.row)) }
+    let out: Vec<Found> = []
+    for f in all {
+        let n = out.len()
+        if n > 0 && out[n - 1].slot == f.slot && out[n - 1].row == f.row { out[n - 1].score += f.score } else { out.push(f) }
+    }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    if out.len() > limit { out.truncate(limit.to_u64()) }
+    out
+}
+
+priv fn one(s: lp.types.Schema, betas: [Beta], f: lp.types.Filter, r: Rank, limit: u32, mut t: Explain) -> Vec<Found> needs { Rows } fails { lp.types.Error } {
+    match r {
+        .Near { field, vector, recall } => {
+            let found = near(s, f, field, vector, beta_for(betas, field, recall), limit, mut t)?
+            let cosine = field_of(s, field)?.kind is .Vector { metric: .Cosine, .. }
+            for x in mut found { x.score = if cosine { 1.0 - x.score } else { -x.score } }
+            found
+        },
+        .Words { field, words } => {
+            let terms: Vec<lp.tindex.Term> = []
+            let found = lp.tindex.words(words)
+            found.sort_unstable()
+            // A word asked twice counts twice.
+            for w in found {
+                let b = std.bytes.of_str(w)
+                let n = terms.len()
+                if n > 0 && terms[n - 1].term == b { terms[n - 1].weight += 1.0 } else { terms.push(lp.tindex.Term { term: move b, weight: 1.0 }) }
+            }
+            let sum = lp.tindex.Totals { rows: 0, words: 0 }
+            let holders: Vec<u64> = [0u64 for _t in terms]
+            for slot in 0..Rows.slots() { Rows.corpus(slot, field, terms, mut sum, mut holders)? }
+            for i in 0..terms.len() { terms[i].weight *= rarity(sum.rows, holders[i]) }
+            let mean = if sum.rows == 0 { 1.0f32 } else { std.num.max(1.0, sum.words.to_f32() / sum.rows.to_f32()) }
+            postings(f, field, terms, .Bm25 { k1: K1, b: B, mean_words: mean }, limit, mut t)?
+        },
+        .Sparse { field, dims, weights } => {
+            let terms: Vec<lp.tindex.Term> = []
+            for i in 0..dims.len() {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_be(dims[i])
+                terms.push(lp.tindex.Term { term: b.into_vec(), weight: weights[i] })
+            }
+            postings(f, field, terms, .Dot, limit, mut t)?
+        },
+    }
+}
+/// Inverse document frequency, never negative.
+priv fn rarity(rows: u64, holders: u64) -> f32 {
+    let h = std.num.min(holders, rows).to_f64()
+    (1.0 + (rows.to_f64() - h + 0.5) / (h + 0.5)).ln().to_f32()
+}
+priv fn postings(f: lp.types.Filter, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, limit: u32, mut t: Explain) -> Vec<Found> needs { Rows } fails { lp.types.Error } {
+    t.access = .Postings
+    let top = lp.quant.TopK.new(limit)
+    for slot in 0..Rows.slots() {
+        let keep = Rows.select(slot, f)?
+        let n = keep.count().to_u64()
+        t.matches += n
+        if n > 0 && terms.len > 0 { t.exact += Rows.score(slot, field, terms, how, keep, mut top)? }
+    }
+    let out = [Found { slot: h.unit, row: h.row, score: h.dist } for h in top.hits()]
+    nearest(mut out, limit)
+    for x in mut out { x.score = -x.score }
+    out
+}
