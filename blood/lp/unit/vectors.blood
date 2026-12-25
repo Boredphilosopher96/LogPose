@@ -67,9 +67,18 @@ pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.
     let count = (to - from).to_u64()
     let (l, m) = (Loaded.new(), Loaded.new())
     let near = near_bytes(s, count)
-    let codes = u.peek(u.section(.Codes, field)?.want(filed.at, near + count * s.ext_bytes()), mut l)?
     let named: Want = if places is .Some(p) { p.want(from.to_u64() * 4, count * 4) } else { Want { at: 0, len: 0, mem: 0 } }
     let names = u.peek(named, mut m)?
+    if names.len != 0 {
+        let any = false
+        for j in 0..count {
+            let row = std.bytes.load_u32_le(names, j * 4)
+            if row >= u.rows { fail .Corrupt { at: "unit ${u.id.n} places" } }
+            if keep.has(row) { any = true; break }
+        }
+        if !any { return 0 }
+    }
+    let codes = u.peek(u.section(.Codes, field)?.want(filed.at, near + count * s.ext_bytes()), mut l)?
     let rows: [u32; 32] = [0; 32]
     let refined: u32 = 0
     let at: u64 = 0
@@ -161,7 +170,13 @@ fn file_rows(column: u64, spec: lp.quant.Spec, inputs: [std.sync.Shared<Unit>], 
 {
     let n = o.row.len()
     let f = Filing { column, spec, old: Vec.filled<u32>(n, 0), slot: Vec.filled<u32>(n, 0), node: Vec.filled<u32>(n, DROPPED) }
-    for i in 0..inputs.len { given(inputs[i].with() { u => try u.old_places(o, i.to_u32(), mut f) })? }
+    let mine = o.by_input(numbers(0, n))
+    let from: u64 = 0
+    while from < mine.len() {
+        let to = run_end(mine, from)
+        given(inputs[mine[from].0.to_u64()].with() { u => try u.old_places(o, mine[from..to], mut f) })?
+        from = to
+    }
     let moving: Vec<u32> = []
     router.with() { r =>
         let nodes = r.nodes()
@@ -188,42 +203,50 @@ fn file_rows(column: u64, spec: lp.quant.Spec, inputs: [std.sync.Shared<Unit>], 
     }
     f
 }
-/// Fills in `old` and `slot` for the output rows that come from input `me`, and `node` for those without a vector.
-priv fn Unit.old_places(u: Unit, o: Order, me: u32, mut f: Filing) needs { lp.disk.Disk } fails { lp.types.Error } {
+/// Fills in `old` and `slot` for the output rows named in `mine`, and `node` for those without a vector.
+priv fn Unit.old_places(u: Unit, o: Order, mine: [(u32, u32)], mut f: Filing) needs { lp.disk.Disk } fails { lp.types.Error } {
     let column = u.columns[f.column]
     let l = Loaded.new()
     let named = u.piece(.Places, column.id)
     let names: [u8] = if named is .Some(p) { u.peek(p.whole(), mut l)? } else { [] }
-    let at = Vec.filled<(u32, u32)>(u.rows.to_u64(), (0, 0))
+    let at = Vec.filled<(u32, u32)>(u.rows.to_u64(), (0, DROPPED))
     for i in 0..column.nodes.len() {
         let start = column.nodes[i].start
         for place in start..end_of(column.nodes, i, u.rows) {
             let row = if names.len == 0 { place } else { std.bytes.load_u32_le(names, place.to_u64() * 4) }
-            if row >= u.rows { fail .Corrupt { at: "unit ${u.id.n} places" } }
+            if row >= u.rows || at[row.to_u64()].1 != DROPPED { fail .Corrupt { at: "unit ${u.id.n} places" } }
             at[row.to_u64()] = (column.nodes[i].node, place - start)
         }
     }
-    for n in 0..o.row.len() {
-        if o.unit[n] != me { continue }
+    for m in mine {
+        let n = m.1.to_u64()
         let row = o.row[n]
         f.old[n] = at[row.to_u64()].0
         f.slot[n] = at[row.to_u64()].1
-        if u.is_null_at(f.column, row) { f.node[n] = lp.types.ROOT.n }
+        // Its code is made afresh from the zeros: not worth reading ROOT's codes for.
+        if u.is_null_at(f.column, row) { f.node[n] = lp.types.ROOT.n; f.old[n] = DROPPED }
     }
 }
 /// Copies the raw vectors of the output rows `rows` to `out`, one after the other from `at`.
 priv fn take_vectors(inputs: [std.sync.Shared<Unit>], o: Order, f: Filing, rows: [u32], mut out: std.bytes.Bytes, at: u64) needs { lp.disk.Disk } fails { lp.types.Error } {
-    for i in 0..inputs.len { given(inputs[i].with() { u => try u.give_vectors(o, i.to_u32(), f, rows, mut out, at) })? }
+    let mine = o.by_input(rows)
+    let from: u64 = 0
+    while from < mine.len() {
+        let to = run_end(mine, from)
+        given(inputs[mine[from].0.to_u64()].with() { u => try u.give_vectors(o, f, rows, mine[from..to], mut out, at) })?
+        from = to
+    }
 }
-priv fn Unit.give_vectors(u: Unit, o: Order, me: u32, f: Filing, rows: [u32], mut out: std.bytes.Bytes, at: u64) needs { lp.disk.Disk } fails { lp.types.Error } {
-    let (mine, slots): (Vec<u32>, Vec<u64>) = ([], [])
-    for k in 0..rows.len { if o.unit[rows[k].to_u64()] == me { mine.push(o.row[rows[k].to_u64()]); slots.push(k) } }
-    if mine.is_empty() { return }
+priv fn Unit.give_vectors(u: Unit, o: Order, f: Filing, rows: [u32], mine: [(u32, u32)], mut out: std.bytes.Bytes, at: u64) needs { lp.disk.Disk } fails { lp.types.Error } {
+    // In file order, neighbours are read together.
+    let picks: Vec<(u32, u32)> = Vec.from_fn(mine.len) { i => (o.row[rows[mine[i].1.to_u64()].to_u64()], mine[i].1) }
+    picks.sort_by_key() { x => x.0 }
+    let theirs: Vec<u32> = picks.map() { x => x.0 }
     let l = Loaded.new()
-    u.load(u.vector_wants(u.columns[f.column].id, f.spec, mine)?, mut l)?
-    for k in 0..mine.len() {
+    u.load(u.vector_wants(u.columns[f.column].id, f.spec, theirs)?, mut l)?
+    for k in 0..picks.len() {
         let v = l.view(u, k)
-        out.copy_from_slice(at + slots[k] * v.len, v, 0, v.len)
+        out.copy_from_slice(at + picks[k].1.to_u64() * v.len, v, 0, v.len)
     }
 }
 
@@ -254,7 +277,7 @@ fn Builder.merged_vectors(mut b: Builder, inputs: [std.sync.Shared<Unit>], route
     b.sink.begin(.Vectors, field)
     let at: u64 = 0
     while at < total {
-        let rows: Vec<u32> = Vec.from_fn(std.num.min(step, total - at)) { i => (at + i).to_u32() }
+        let rows = numbers(at, std.num.min(at + step, total))
         let to = b.sink.buf.len()
         b.sink.buf.resize(to + rows.len() * size, 0u8)
         take_vectors(inputs, o, f, rows, mut b.sink.buf, to)?
@@ -264,7 +287,7 @@ fn Builder.merged_vectors(mut b: Builder, inputs: [std.sync.Shared<Unit>], route
     b.sink.end()
 
     let order = by_node(f.node)
-    let places = if order is .Some(x) { x.clone() } else { Vec.from_fn(total) { i => i.to_u32() } }
+    let places = if order is .Some(x) { x.clone() } else { numbers(0, total) }
     let nodes: Vec<Filed> = []
     for p in 0..total {
         let node = f.node[places[p].to_u64()]
@@ -295,7 +318,13 @@ fn Builder.merged_vectors(mut b: Builder, inputs: [std.sync.Shared<Unit>], route
 priv fn write_codes(inputs: [std.sync.Shared<Unit>], router: std.sync.Shared<lp.router.Router>, o: Order, f: Filing, places: [u32], nodes: [Filed], span: (u64, u64),
     mut out: std.bytes.Bytes, to: u64) needs { lp.disk.Disk } fails { lp.types.Error }
 {
-    for i in 0..inputs.len { given(inputs[i].with() { u => try u.give_codes(o, i.to_u32(), f, places, nodes, span, mut out, to) })? }
+    let mine = o.by_input(places[nodes[span.0].start.to_u64()..end_of(nodes, span.1 - 1, places.len.to_u32()).to_u64()])
+    let from: u64 = 0
+    while from < mine.len() {
+        let end = run_end(mine, from)
+        given(inputs[mine[from].0.to_u64()].with() { u => try u.give_codes(o, mine[from..end], f, places, nodes, span, mut out, to) })?
+        from = end
+    }
     let size = f.spec.dim.to_u64() * 4
     let raw = std.bytes.Bytes.new()
     let v: Vec<f32> = []
@@ -304,46 +333,52 @@ priv fn write_codes(inputs: [std.sync.Shared<Unit>], router: std.sync.Shared<lp.
         let (fresh, slots): (Vec<u32>, Vec<u64>) = ([], [])
         for p in from..end { let n = places[p].to_u64(); if f.old[n] != nodes[i].node { fresh.push(places[p]); slots.push(p - from) } }
         if fresh.is_empty() { continue }
-        raw.resize(fresh.len() * size, 0u8)
-        take_vectors(inputs, o, f, fresh, mut raw, 0)?
-        read_floats(raw, mut v)
-        let (near, ext) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
-        router.with() { r => lp.quant.encode(f.spec, r.centroid(lp.types.NodeId { n: nodes[i].node }), v, mut near, mut ext) }
         let at = to + nodes[i].at - nodes[span.0].at
-        for k in 0..slots.len() { lp.quant.copy_row(f.spec, near, ext, k, slots[k], mut out, at, at + near_bytes(f.spec, end - from)) }
+        let done: u64 = 0
+        while done < fresh.len() {
+            let some: [u32] = fresh[done..std.num.min(done + std.num.max(PORTION / size, 1), fresh.len())]
+            raw.resize(some.len * size, 0u8)
+            take_vectors(inputs, o, f, some, mut raw, 0)?
+            read_floats(raw, mut v)
+            let (near, ext) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            router.with() { r => lp.quant.encode(f.spec, r.centroid(lp.types.NodeId { n: nodes[i].node }), v, mut near, mut ext) }
+            for k in 0..some.len { lp.quant.copy_row(f.spec, near, ext, k, slots[done + k], mut out, at, at + near_bytes(f.spec, end - from)) }
+            done += some.len
+        }
     }
 }
-priv fn Unit.give_codes(u: Unit, o: Order, me: u32, f: Filing, places: [u32], nodes: [Filed], span: (u64, u64), mut out: std.bytes.Bytes, to: u64)
+/// Copies the codes of the places that `mine` counts from the first place of `span`. They ascend.
+priv fn Unit.give_codes(u: Unit, o: Order, mine: [(u32, u32)], f: Filing, places: [u32], nodes: [Filed], span: (u64, u64), mut out: std.bytes.Bytes, to: u64)
     needs { lp.disk.Disk } fails { lp.types.Error }
 {
     let column = u.columns[f.column]
     let codes = u.section(.Codes, column.id)?
-    // The same nodes in this input, read together.
+    // What to copy, as (node, place), and the same nodes in this input, read together.
+    let picks: Vec<(u64, u64)> = []
     let wants: Vec<Want> = []
-    let sizes: Vec<u64> = []
-    for i in span.0..span.1 {
-        let n: u64 = 0
-        if find_node(column.nodes, nodes[i].node) is .Some(k) {
-            n = (end_of(column.nodes, k, u.rows) - column.nodes[k].start).to_u64()
+    let nears: Vec<u64> = []
+    let i = span.0
+    for m in mine {
+        let p = nodes[span.0].start.to_u64() + m.1.to_u64()
+        while p >= end_of(nodes, i, places.len.to_u32()).to_u64() { i += 1 }
+        if f.old[places[p].to_u64()] != nodes[i].node { continue }
+        if picks.is_empty() || picks[picks.len() - 1].0 != i {
+            let .Some(k) = find_node(column.nodes, nodes[i].node) else { fail .Corrupt { at: "unit ${u.id.n} nodes" } }
+            let n = (end_of(column.nodes, k, u.rows) - column.nodes[k].start).to_u64()
+            nears.push(near_bytes(f.spec, n))
             wants.push(codes.want(column.nodes[k].at, near_bytes(f.spec, n) + n * f.spec.ext_bytes()))
         }
-        sizes.push(n)
+        picks.push((i, p))
     }
     let l = Loaded.new()
     u.load(wants, mut l)?
     let next: u64 = 0
-    for i in span.0..span.1 {
-        let n = sizes[i - span.0]
-        if n == 0 { continue }
+    for k in 0..picks.len() {
+        let (i, p) = picks[k]
+        if k > 0 && picks[k - 1].0 != i { next += 1 }
         let theirs = l.view(u, next)
-        next += 1
         let (from, end) = (nodes[i].start.to_u64(), end_of(nodes, i, places.len.to_u32()).to_u64())
         let at = to + nodes[i].at - nodes[span.0].at
-        let near = near_bytes(f.spec, n)
-        for p in from..end {
-            let k = places[p].to_u64()
-            if o.unit[k] != me || f.old[k] != nodes[i].node { continue }
-            lp.quant.copy_row(f.spec, theirs[0..near], theirs[near..], f.slot[k].to_u64(), p - from, mut out, at, at + near_bytes(f.spec, end - from))
-        }
+        lp.quant.copy_row(f.spec, theirs[0..nears[next]], theirs[nears[next]..], f.slot[places[p].to_u64()].to_u64(), p - from, mut out, at, at + near_bytes(f.spec, end - from))
     }
 }

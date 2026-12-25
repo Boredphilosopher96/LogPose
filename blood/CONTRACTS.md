@@ -108,7 +108,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - `build` files every row under `ROOT`. A row without a vector stays there, and no scan returns it.
 - After a merge to a path, what was already written is no longer in memory: row blocks, vectors and codes. Open the file again to choose what to hold.
 - A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
-- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that its JSON parses, before the row is logged.
+- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that `check_json` takes its JSON, before the row is logged.
 - When `persist` or `merge` fails, the caller removes the file.
 - Every byte read from a file is checked first, a 4 KiB page at a time, so part of a section can be read on its own.
 - `merge` keeps exactly the live rows, with the same values. `to` maps each input row to its new place or to `DROPPED`.

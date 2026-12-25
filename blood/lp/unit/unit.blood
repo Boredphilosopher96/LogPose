@@ -41,7 +41,7 @@ pub fn Unit.bytes(u: Unit) -> u64 { u.size }
 /// Bytes held in memory.
 pub fn Unit.memory(u: Unit) -> u64 {
     let n = u.held.len() + u.pieces.len() * 40 + u.checks.len() * 4 + u.blocks.len() * 8
-    for c in u.columns { if c.null_rows is .Some(_) { n += u.rows.to_u64() / 8 } }
+    for c in u.columns { if c.null_rows is .Some(_) { n += u.rows.to_u64() / 8 }; n += c.nodes.len() * 16 }
     n
 }
 /// The open file behind the unit, or `.None` when it lives in memory only. Whoever drops the last
@@ -165,6 +165,9 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
     blocks.dedup()
     let section = u.must(.Blocks)?
     let wants: Vec<Want> = Vec.with_capacity(blocks.len())
+    let scalars = false
+    for f in fields { if spec_at(f, u.columns[u.column(f)?].kind) is .None { scalars = true } }
+    if !scalars { blocks.clear() }
     for b in blocks { wants.push(u.block_want(section, b.to_u64())) }
     let at: Vec<u64> = Vec.with_capacity(fields.len)
     // Where the vectors of each field start among the wants. Row `i` has the `i`th.
@@ -181,10 +184,9 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
     let out: Vec<Vec<lp.types.Value>> = Vec.with_capacity(rows.len)
     for i in 0..rows.len {
         let r = rows[i]
-        let block = l.view(u, blocks.binary_search(r / BLOCK_ROWS) ?? 0)
         let row: Vec<lp.types.Value> = Vec.with_capacity(fields.len)
         for c in 0..at.len() {
-            let .Some(first) = vectors[c] else { row.push(lp.codec.get(page_in(block, at[c])?, r % BLOCK_ROWS)?); continue }
+            let .Some(first) = vectors[c] else { row.push(lp.codec.get(page_in(l.view(u, blocks.binary_search(r / BLOCK_ROWS) ?? 0), at[c])?, r % BLOCK_ROWS)?); continue }
             if u.is_null_at(at[c], r) { row.push(.Null); continue }
             let v: Vec<f32> = []
             read_floats(l.view(u, first + i), mut v)
@@ -266,7 +268,8 @@ pub fn Unit.each_hash(u: Unit, each: (u64, u32) -> ()) needs { lp.disk.Disk } fa
         each(lp.keymap.hash(w.key(u, row)?), row)
     }
 }
-/// Calls `each` with rows in key order from the first key at or after `from`, until it returns false.
+/// Calls `each` with rows in key order from the first key at or after `from`, until it returns false. In a
+/// unit with vectors this jumps around the file, so keep `KeyOrder` and `ByKey` in memory there.
 pub fn Unit.keys_from(u: Unit, from: [u8], each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {
     let w = KeyWindow.new()
     let l = Loaded.new()

@@ -3,7 +3,7 @@
 namespace lp.unit
 
 /// The pairs of one field's index, in any order until `sort`.
-struct Terms { priv bytes: std.bytes.Bytes, priv ends: Vec<u64>, priv rows: Vec<u32> }
+struct Terms { priv bytes: std.bytes.Bytes, priv ends: Vec<u64>, priv rows: Vec<u32>, priv limit: u64 = 0xffff_ffff_ffff_ffff }
 
 fn Terms.new() -> Terms { Terms { bytes: std.bytes.Bytes.new(), ends: [], rows: [] } }
 fn Terms.term(t: Terms, i: u64) -> [u8] from { t } { t.bytes.view_range(if i == 0 { 0 } else { t.ends[i - 1] }, t.ends[i]) }
@@ -22,11 +22,22 @@ fn Terms.add(mut t: Terms, values: [lp.types.Value], i: u64, row: u32) fails { l
         },
         .Json(text) => {
             try { json_terms(std.json.Cursor.new(text), mut std.bytes.Bytes.new(), mut t, row)? }
-            catch { std.json.Bad { .. } => fail .Invalid { why: "a JSON field holds text that is not JSON" }, _ => ? }
+            catch { std.json.Bad { .. } => fail not_json(), _ => ? }
         },
         _ => { lp.types.encode_key(values[i..i + 1], mut t.bytes)?; t.close(row) },
     }
 }
+/// Index terms of one JSON document, at most. Every value repeats its path, so a long key over a long array
+/// would otherwise take far more room than the document.
+priv const JSON_TERMS: u64 = 16_777_216
+/// Fails `Invalid` unless `text` is one JSON document that an index can take. `build` relies on it.
+pub fn check_json(text: str) fails { lp.types.Error } {
+    let c = std.json.Cursor.new(text)
+    let t = Terms { bytes: std.bytes.Bytes.new(), ends: [], rows: [], limit: JSON_TERMS }
+    try { json_terms(c, mut std.bytes.Bytes.new(), mut t, 0)?; c.skip_value()?; if !c.at_end() { fail not_json() } }
+    catch { std.json.Bad { .. } => fail not_json(), _ => ? }
+}
+fn not_json() -> lp.types.Error { .Invalid { why: "a JSON field holds text that is not JSON" } }
 /// Puts the pairs in the order `lp.oindex.build` needs: by term, then row.
 fn Terms.sorted(t: Terms) -> Terms {
     let order = term_order(t)
@@ -40,7 +51,7 @@ fn Terms.sorted(t: Terms) -> Terms {
 ///
 /// Comparing whole terms misses the cache twice per comparison. Instead this sorts eight bytes at a time,
 /// held next to the position, and looks further only into groups whose eight bytes are equal.
-priv fn term_order(t: Terms) -> Vec<u32> {
+fn term_order(t: Terms) -> Vec<u32> {
     let n = t.rows.len()
     let same_len = true
     for i in 1..n { if t.term(i).len != t.term(0).len { same_len = false; break } }
@@ -116,6 +127,7 @@ priv fn json_number(c: std.json.Cursor) -> lp.types.Value fails { std.json.Bad }
     } }
 }
 priv fn json_terms(c: std.json.Cursor, mut path: std.bytes.Bytes, mut t: Terms, row: u32) fails { std.json.Bad, lp.types.Error } {
+    if t.bytes.len() > t.limit { fail .Invalid { why: "the paths and values of a JSON document take over 16 MiB" } }
     let kind = c.kind()?
     let tag = match kind {
         .Null => { c.as_null()?; return },
@@ -356,7 +368,7 @@ priv fn json_any(c: std.json.Cursor, mut at: std.bytes.Bytes, path: str, a: Ask)
 }
 priv fn json_asks(text: str, path: str, a: Ask) -> bool fails { lp.types.Error } {
     try { json_any(std.json.Cursor.new(text), mut std.bytes.Bytes.new(), path, a)? }
-    catch { std.json.Bad { .. } => fail .Invalid { why: "a JSON field holds text that is not JSON" } }
+    catch { std.json.Bad { .. } => fail not_json() }
 }
 fn json_is_null(text: str) -> bool fails { lp.types.Error } { !json_asks(text, "", .Exists)? }
 
