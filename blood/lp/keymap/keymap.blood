@@ -10,8 +10,8 @@ namespace lp.keymap
 
 pub linear struct KeyMap { priv stripes: Vec<std.sync.Mutex<Stripe>> }
 
-/// Open addressing over groups of 16. `used` counts full and deleted slots. A `LocId` in a slot is
-/// `row | unit index << 24`, where the index points into `units`, because a unit id needs 64 bits.
+/// Open addressing over groups of 16. `used` counts full and deleted slots. The low 40 bits of a slot
+/// are `row | unit index << 24`, where the index points into `units`, because a unit id needs 64 bits.
 priv struct Stripe {
     priv tags: Vec<u8>, priv slots: Vec<u64>, priv used: u64, priv live: u64,
     priv units: Vec<u64>, priv refs: Vec<u32>, priv last: u64,
@@ -24,7 +24,6 @@ priv const GROUP: u64 = 16
 priv const EMPTY: u8 = 0
 priv const DELETED: u8 = 1
 priv const LOC_MASK: u64 = 0xff_ffff_ffff
-priv const NO_UNIT: u64 = 0xffff_ffff_ffff_ffff
 priv const MAX_UNITS: u64 = 65_536
 
 /// The hash that units store in their key-hash section, so it is part of the file format.
@@ -57,7 +56,8 @@ pub fn KeyMap.memory(m: KeyMap) -> u64 {
 }
 
 /// Calls `is_it` for each place whose fingerprint matches, and returns the first it accepts.
-/// `is_it` runs after the stripe is unlocked, so it may be slow.
+/// `is_it` runs after the stripe is unlocked, so it may be slow, and a place may have moved by then.
+/// A reader whose version lacks a place must note that and look again: here it looks like no match.
 pub fn KeyMap.find(m: KeyMap, hash: u64, is_it: (lp.types.Loc) -> bool) -> Option<lp.types.Loc> {
     // One key has at most one place, so a second match is a 31-bit collision within a stripe.
     let first = [lp.types.Loc { unit: lp.types.UnitId { n: 0 }, row: 0 }; 4]
@@ -80,9 +80,9 @@ pub fn KeyMap.move_to(m: KeyMap, hash: u64, from: Option<lp.types.Loc>, to: lp.t
             .Some(f) => {
                 if slot_of(s, hash, f) is .Some(at) {
                     let old = s.slots[at]
-                    let loc = acquire(mut s, to)
+                    // In this order a full unit table can still swap one unit for another.
                     release(mut s, old)
-                    s.slots[at] = (old & ~LOC_MASK) | loc
+                    s.slots[at] = (old & ~LOC_MASK) | acquire(mut s, to)
                     true
                 } else { false }
             },
@@ -99,6 +99,7 @@ pub fn KeyMap.remove(m: KeyMap, hash: u64, from: lp.types.Loc) -> bool {
             s.tags[at] = if open { EMPTY } else { DELETED }
             if open { s.used -= 1 }
             s.live -= 1
+            if target(s) * 5 <= groups(s) * 4 { rebuild(mut s) }
             true
         } else { false }
     }
@@ -181,9 +182,11 @@ priv fn place(mut s: Stripe, tag: u8, v: u64, kept: u64) {
 @inline(always) priv fn matches_free(s: Stripe, g: u64) -> u32 {
     (std.simd.u8x16.load(s.tags, g * GROUP) < std.simd.u8x16.splat(0x80)).bitmask()
 }
-/// Sizes the table so that 70% is live, which drops deleted slots and grows a full one by a quarter.
+/// The number of groups at which 70% of the slots are live.
+@inline(always) priv fn target(s: Stripe) -> u64 { (s.live + 1) * 10 / (7 * GROUP) + 1 }
+/// Drops deleted slots, and grows a full table by a quarter or shrinks an emptied one by a fifth.
 priv fn rebuild(mut s: Stripe) {
-    let n = (s.live + 1) * 10 / (7 * GROUP) + 1
+    let n = target(s)
     let tags = std.mem.replace(mut s.tags, Vec.filled<u8>(n * GROUP, EMPTY))
     let slots = std.mem.replace(mut s.slots, Vec.filled<u64>(n * GROUP, 0))
     s.used = 0
@@ -193,6 +196,7 @@ priv fn rebuild(mut s: Stripe) {
     }
 }
 
+/// An entry of `units` with no references is free, and is also still good for its old unit.
 /// `units` is short: merges keep a collection to tens of units. The last one used is checked first
 /// because commits and merges write runs of rows of one unit.
 priv fn unit_index(s: Stripe, unit: u64) -> Option<u64> {
@@ -205,7 +209,8 @@ priv fn acquire(mut s: Stripe, l: lp.types.Loc) -> u64 {
     let at = match unit_index(s, l.unit.n) {
         .Some(i) => i,
         .None => {
-            let i = unit_index(s, NO_UNIT) ?? s.units.len()
+            let i = 0u64
+            while i < s.refs.len() && s.refs[i] != 0 { i += 1 }
             assert i < MAX_UNITS
             if i == s.units.len() { s.units.push(l.unit.n); s.refs.push(0) } else { s.units[i] = l.unit.n }
             i
@@ -218,5 +223,4 @@ priv fn acquire(mut s: Stripe, l: lp.types.Loc) -> u64 {
 priv fn release(mut s: Stripe, slot: u64) {
     let at = (slot & LOC_MASK) >> 24
     s.refs[at] -= 1
-    if s.refs[at] == 0 { s.units[at] = NO_UNIT }
 }
