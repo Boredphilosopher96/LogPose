@@ -33,7 +33,6 @@ pub shareable service Collection {
     /// It reads the key map, then pins, then resolves through `moved`, and retries only when the
     /// pinned version lacks the place. `protocol_tests` checks that order over every interleaving.
     fn locate(key: [u8]) -> Option<lp.types.Loc> fails { lp.types.Error };
-    fn alter(move s: lp.types.Schema) -> lp.types.Seq fails { lp.types.Error };
     /// Persists every row committed so far and returns once the manifest names them.
     fn flush() fails { lp.types.Error };
     /// Runs the most valuable merge or split, if any is due. Returns false when nothing is.

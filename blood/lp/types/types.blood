@@ -9,7 +9,7 @@ namespace lp.types
 /// A node of the router tree. Never reused. `ROOT` holds rows that were not routed yet.
 @derive(Copy, Eq, Ord, Hash, Show) pub struct NodeId { pub n: u32 }
 pub const ROOT: NodeId = NodeId { n: 0u32 }
-/// Stable for the life of a field: a rename keeps it, a drop retires it.
+/// A field of one schema.
 @derive(Copy, Eq, Ord, Hash, Show) pub struct FieldId { pub n: u16 }
 /// Where a row lives now. Rows are dense `0..unit.rows`.
 @derive(Copy, Eq, Hash, Show) pub struct Loc { pub unit: UnitId, pub row: u32 }
@@ -32,8 +32,9 @@ pub const ROOT: NodeId = NodeId { n: 0u32 }
 @derive(Eq, Show) pub struct Field {
     pub id: FieldId, pub name: str, pub kind: Kind, pub nullable: bool = true, pub indexing: Indexing = .Auto,
 }
+/// Fixed when the collection is created: a JSON field takes the keys that come later.
 /// `key` is an ordered list of scalar fields: one for a document id, several for a wide-row table.
-@derive(Eq, Show) pub struct Schema { pub version: u32, pub key: Vec<FieldId>, pub fields: Vec<Field> }
+@derive(Eq, Show) pub struct Schema { pub key: Vec<FieldId>, pub fields: Vec<Field> }
 
 pub enum Value {
     Null, Bool { v: bool }, I64 { v: i64 }, F64 { v: f64 }, Time { v: i64 }, Str { v: str },
@@ -64,7 +65,7 @@ pub enum Write {
     Put { row: Vec<Value> },
     Delete { key: Vec<Value> },
 }
-pub struct Batch { pub schema: u32, pub writes: Vec<Write> }
+pub struct Batch { pub writes: Vec<Write> }
 
 /// One error type from the disk to the wire.
 @derive(Show) pub enum Error {
