@@ -14,6 +14,7 @@ test "synced bytes survive, and unsynced sectors land in every mixture" {
     let holes = false
     for seed in 0u64..200 {
         provide { Sim(Faults { seed: 1 }) } {
+            let _ = lp.disk.Disk.lock("d")?
             let f = lp.disk.Disk.create("d/a")?
             lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(1024, 1))?
             lp.disk.Disk.sync(f)?
@@ -41,12 +42,13 @@ test "synced bytes survive, and unsynced sectors land in every mixture" {
 test "a write is whole or absent without tearing" {
     for seed in 0u64..100 {
         provide { Sim(Faults { seed, tear: false }) } {
+            let _ = lp.disk.Disk.lock("d")?
             let f = lp.disk.Disk.create("d/a")?
             lp.disk.Disk.sync_dir("d")?
             lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(4096, 2))?
             Power.crash(seed)
             let got = whole("d/a")?
-            for b in got { assert b == got[0] }
+            assert got.is_empty() || got == Vec.filled<u8>(4096, 2)
         }
     }
 }
@@ -56,6 +58,7 @@ test "names need a directory sync, and a rename is atomic" {
     let kept: u64 = 0
     for seed in 0u64..100 {
         provide { Sim(Faults { seed: 9 }) } {
+            let _ = lp.disk.Disk.lock("d")?
             let f = lp.disk.Disk.create("d/new")?
             lp.disk.Disk.write_at(f, 0, [7])?
             lp.disk.Disk.sync(f)?
@@ -81,8 +84,8 @@ test "a failed sync is final, and hides what it dropped until the crash" {
     let dropped = false
     for seed in 0u64..50 {
         provide { Sim(Faults { seed, fail_sync_every: 2 }) } {
+            let _ = lp.disk.Disk.lock("d")?
             let f = lp.disk.Disk.create("d/a")?
-            lp.disk.Disk.sync(f)?
             lp.disk.Disk.sync_dir("d")?
             lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(2048, 5))?
             assert (try lp.disk.Disk.sync(f)) is .Err(.Io { .. })
@@ -98,6 +101,7 @@ test "a failed sync is final, and hides what it dropped until the crash" {
 
 test "power fails at the chosen change and stays off until the crash" {
     provide { Sim(Faults { seed: 3 }) } {
+        let _ = lp.disk.Disk.lock("d")?
         let f = lp.disk.Disk.create("d/a")?
         lp.disk.Disk.sync_dir("d")?
         Power.cut(2)
@@ -105,7 +109,7 @@ test "power fails at the chosen change and stays off until the crash" {
         assert (try lp.disk.Disk.sync(f)) is .Err(.Io { .. })
         assert (try lp.disk.Disk.list("d")) is .Err(.Io { .. })
         Power.crash(1)
-        assert lp.disk.Disk.list("d")?.len() == 1
+        assert lp.disk.Disk.list("d")? == ["LOCK", "a"]
         assert Power.syncs() == 0
     }
 }
@@ -118,5 +122,89 @@ test "the directory lock is exclusive and does not outlive a crash" {
         let _ = lp.disk.Disk.lock("d")?
         Power.crash(1)
         let _ = lp.disk.Disk.lock("d")?
+    }
+}
+
+test "a sector holds its state after some write, never a blend of two" {
+    let blends = false
+    for seed in 0u64..300 {
+        provide { Sim(Faults { seed: 5 }) } {
+            let _ = lp.disk.Disk.lock("d")?
+            let f = lp.disk.Disk.create("d/a")?
+            lp.disk.Disk.sync_dir("d")?
+            lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(100, 1))?
+            lp.disk.Disk.write_at(f, 100, Vec.filled<u8>(100, 2))?
+            Power.crash(seed)
+            let got = whole("d/a")?
+            if got.len() == 200 && got[150] == 2 && got[50] != 1 { blends = true }
+        }
+    }
+    assert !blends
+}
+
+test "a truncate that landed never shows the bytes it freed" {
+    for seed in 0u64..400 {
+        provide { Sim(Faults { seed: 6 }) } {
+            let _ = lp.disk.Disk.lock("d")?
+            let f = lp.disk.Disk.create("d/a")?
+            lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(2048, 1))?
+            lp.disk.Disk.sync(f)?
+            lp.disk.Disk.sync_dir("d")?
+            lp.disk.Disk.truncate(f, 100)?
+            lp.disk.Disk.write_at(f, 1536, Vec.filled<u8>(1024, 2))?
+            Power.crash(seed)
+            let got = whole("d/a")?
+            if got.len() == 100 { assert got == Vec.filled<u8>(100, 1) }
+            if got.len() == 2560 { for i in 100..2560u64 { assert got[i] != 1 } }
+            if got.len() == 2048 { for i in 512..2048u64 { assert got[i] == 1 } }
+        }
+    }
+}
+
+test "a failed directory sync is final and may lose names" {
+    let lost = false
+    for seed in 0u64..30 {
+        provide { Sim(Faults { seed, fail_sync_every: 1 }) } {
+            let _ = lp.disk.Disk.lock("d")?
+            let _ = lp.disk.Disk.create("d/a")?
+            assert (try lp.disk.Disk.sync_dir("d")) is .Err(.Io { .. })
+            assert (try lp.disk.Disk.sync_dir("d")) is .Err(.Io { .. })
+            Power.crash(seed)
+            if !lp.disk.Disk.list("d")?.contains("a") { lost = true }
+        }
+    }
+    assert lost
+}
+
+test "paths have one spelling, and a missing directory is an error" {
+    provide { Sim(Faults { seed: 1 }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        assert (try lp.disk.Disk.lock("./d/")) is .Err(.Busy)
+        let _ = lp.disk.Disk.create("./d//a")?
+        assert lp.disk.Disk.list("d/")? == ["LOCK", "a"]
+        lp.disk.Disk.sync_dir("d/")?
+        assert (try lp.disk.Disk.create("e/a")) is .Err(.NotFound)
+        assert (try lp.disk.Disk.list("e")) is .Err(.NotFound)
+        assert (try lp.disk.Disk.rename("d/a", "e/a")) is .Err(.NotFound)
+        Power.cut(1)
+        assert (try lp.disk.Disk.sync_dir("d")) is .Err(.Io { .. })
+        assert (try lp.disk.Disk.lock("d")) is .Err(.Io { .. })
+    }
+}
+
+test "odd offsets fail and never trap" {
+    provide { Sim(Faults { seed: 1 }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let f = lp.disk.Disk.create("d/a")?
+        lp.disk.Disk.write_at(f, 100, [])?
+        assert lp.disk.Disk.size(f)? == 0
+        assert (try lp.disk.Disk.write_at(f, std.u64.MAX, [1])) is .Err(.Io { .. })
+        assert (try lp.disk.Disk.truncate(f, std.u64.MAX)) is .Err(.Io { .. })
+        lp.disk.Disk.write_at(f, 0, [4])?
+        assert (try Power.flip("d/a", 0)) is .Err(.Invalid { .. })
+        lp.disk.Disk.sync(f)?
+        assert (try Power.flip("d/a", 1)) is .Err(.Invalid { .. })
+        Power.flip("d/a", 0)?
+        assert whole("d/a")? == [5]
     }
 }

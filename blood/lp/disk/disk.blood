@@ -24,11 +24,14 @@ pub shareable service Disk {
     /// file: the caller never retries a failed sync.
     fn sync(file: File) fails { lp.types.Error };
     fn truncate(file: File, len: u64) fails { lp.types.Error };
+    /// Returns once creates, renames and removes in `dir` survive power loss. A rename between two
+    /// directories survives once either is synced.
     fn sync_dir(dir: str) fails { lp.types.Error };
     fn rename(from: str, to: str) fails { lp.types.Error };
     fn remove(path: str) fails { lp.types.Error };
-    /// Names directly inside `dir`, sorted, without the directory.
+    /// Files directly inside `dir`, sorted, as names without the directory. Subdirectories are left out.
     fn list(dir: str) -> Vec<str> fails { lp.types.Error };
-    /// Takes the directory's exclusive lock, or fails `Busy`. Makes the directory first if it is missing.
+    /// Takes the directory's exclusive lock, or fails `Busy`. A missing directory
+    /// is made first, with its parents, and survives power loss.
     fn lock(dir: str) -> File fails { lp.types.Error };
 }
