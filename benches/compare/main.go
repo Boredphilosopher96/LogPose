@@ -20,15 +20,11 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "%s "+format+"\n", append([]any{time.Now().Format("15:04:05")}, args...)...)
 }
-
-func fdatasync(f *os.File) error { return unix.Fdatasync(int(f.Fd())) }
 
 // Report is the result of one run of one workload on one system.
 type Report struct {
@@ -48,7 +44,6 @@ type Report struct {
 	Docs       []DocResult      `json:"docs,omitempty"`
 	Vectors    []VectorResult   `json:"vectors,omitempty"`
 	Ranked     *RankedResult    `json:"ranked,omitempty"`
-	After      *Footprint       `json:"footprint_after_writes,omitempty"`
 	Churn      *ChurnResult     `json:"vector_churn,omitempty"`
 	Freshness  *Stats           `json:"write_to_searchable,omitempty"`
 }
@@ -62,6 +57,8 @@ type LoadResult struct {
 	IngestSeconds float64   `json:"ingest_seconds"`
 	RowsPerSecond float64   `json:"rows_per_second"`
 	SettleSeconds float64   `json:"settle_seconds"`
+	ServerCores   float64   `json:"server_cores"`
+	ClientCores   float64   `json:"client_cores"`
 	Footprint     Footprint `json:"footprint"`
 }
 
@@ -164,7 +161,7 @@ func parseFlags(args []string) (config, error) {
 	vectorClients := fs.String("vector-clients", "1,4,16", "client counts for vector search")
 	fs.StringVar(&c.limits.ServerCPUs, "server-cpus", "0,1", "CPUs for the server")
 	fs.StringVar(&c.limits.ClientCPUs, "client-cpus", "2,3", "CPUs for this program")
-	fs.IntVar(&c.limits.MemoryMB, "memory", 10240, "server memory limit in MiB")
+	fs.IntVar(&c.limits.MemoryMB, "memory", 0, "server memory limit in MiB (default 2048 for tiny, 10240 otherwise)")
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
@@ -186,6 +183,12 @@ func parseFlags(args []string) (config, error) {
 	}
 	if c.rows == 0 {
 		c.rows = defaultRows[c.workload]
+	}
+	if c.limits.MemoryMB == 0 {
+		c.limits.MemoryMB = 10240
+		if c.workload == "tiny" {
+			c.limits.MemoryMB = 2048 // less than the raw rows take
+		}
 	}
 	// Whole tenants only, so that every range has all its rows.
 	if (c.workload == "docs" || c.workload == "tiny") && c.rows%tenantRows != 0 {
@@ -344,11 +347,13 @@ func open(ctx context.Context, a Adapter, r *Report) (err error) {
 // load ingests rows from several clients and then lets the system settle.
 func load(ctx context.Context, s *server, rows, batch int, put func(from, to int) error, settle func(context.Context) error) (*LoadResult, error) {
 	const clients = 8
-	start := time.Now()
+	serverBefore, clientBefore, start := s.cpuTime(), clientCPU(), time.Now()
 	if err := parallel(rows, batch, clients, put); err != nil {
 		return nil, fmt.Errorf("load: %w", err)
 	}
 	ingest := time.Since(start)
+	serverCores := (s.cpuTime() - serverBefore).Seconds() / ingest.Seconds()
+	clientCores := (clientCPU() - clientBefore).Seconds() / ingest.Seconds()
 	logf("loaded %d rows in %.1fs (%.0f rows/s)", rows, ingest.Seconds(), float64(rows)/ingest.Seconds())
 	start = time.Now()
 	if err := settle(ctx); err != nil {
@@ -359,7 +364,7 @@ func load(ctx context.Context, s *server, rows, batch int, put func(from, to int
 	return &LoadResult{
 		Rows: rows, Clients: clients, BatchRows: batch,
 		IngestSeconds: ingest.Seconds(), RowsPerSecond: float64(rows) / ingest.Seconds(),
-		SettleSeconds: settled.Seconds(), Footprint: s.footprint(ctx),
+		SettleSeconds: settled.Seconds(), ServerCores: serverCores, ClientCores: clientCores, Footprint: s.footprint(ctx),
 	}, nil
 }
 

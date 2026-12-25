@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Limits every server runs under, and the client's own CPUs. Keeping them
@@ -47,7 +49,7 @@ type spec struct {
 
 var systems = map[string]spec{
 	"cassandra": {
-		image: "cassandra:5.0", dataDir: "/var/lib/cassandra", args: cassandraArgs,
+		image: "cassandra:5.0.9", dataDir: "/var/lib/cassandra", args: cassandraArgs,
 		log:     regexp.MustCompile(`commitlog|msync\(`), /* the log is memory-mapped */
 		docs:    func(s *server, _ Durability) DocStore { return &cassandra{server: s} },
 		tiny:    func(s *server, _ Durability) TinyStore { return &cassandra{server: s} },
@@ -60,21 +62,23 @@ var systems = map[string]spec{
 		},
 	},
 	"scylladb": {
-		image: "scylladb/scylla:2025.4", dataDir: "/var/lib/scylla", args: scyllaArgs,
+		image: "scylladb/scylla:2025.4.10", dataDir: "/var/lib/scylla", args: scyllaArgs,
 		log:  regexp.MustCompile("commitlog"),
 		docs: func(s *server, _ Durability) DocStore { return &cassandra{server: s, scylla: true} },
 		tiny: func(s *server, _ Durability) TinyStore { return &cassandra{server: s, scylla: true} },
 		notes: []string{
 			"Runs in developer mode because the disk is ext4. ScyllaDB recommends XFS, so its writes may be faster in production.",
+			"Busy-polls its two dedicated CPUs, so its core count says nothing about load. It reserves 80% of the memory limit at start.",
+			"Uses the Apache driver, which is not shard-aware. ScyllaDB's own driver would save it some cross-core hops.",
 			"Has equality indexes only, and no vector search in the self-hosted image.",
 		},
 	},
 	"mongodb": {
-		image: "mongo:8.0", dataDir: "/data/db", args: mongoArgs,
+		image: "mongo:8.0.40", dataDir: "/data/db", args: mongoArgs,
 		log:  regexp.MustCompile("journal"),
 		docs: func(_ *server, d Durability) DocStore { return &mongoDB{durability: d} },
 		notes: []string{
-			"fsync is write concern j: true. default is w: 1 without waiting for the journal.",
+			"fsync is write concern j: true.",
 			"Community edition has no vector index.",
 		},
 	},
@@ -86,7 +90,8 @@ var systems = map[string]spec{
 		ranked:  func(*server, Durability) RankedStore { return &milvus{} },
 		notes: []string{
 			"Standalone, embedded etcd, local storage. Reads use Bounded consistency, its default, and Strong where the workload needs read-your-writes.",
-			"fsync uses the Woodpecker log on local disk. default uses the log a standalone server picks for itself, RocksMQ, which does not sync before it acknowledges.",
+			"fsync uses the Woodpecker log on local disk. default leaves mq.type at default, and that log is not synced before writes are acknowledged.",
+			"Its disk figure includes segments that compaction replaced, which Milvus keeps for three hours.",
 		},
 	},
 }
@@ -126,7 +131,7 @@ func scyllaArgs(d Durability, memoryMB int, _ string) ([]string, []string, error
 	}
 	return []string{"--user", "root", "--entrypoint", "bash"}, []string{"-c", edits +
 		fmt.Sprintf("exec /docker-entrypoint.py --smp 2 --memory %dM ", memoryMB*8/10) +
-		"--overprovisioned 1 --io-setup 0 --disable-version-check " +
+		"--overprovisioned 0 --io-setup 0 --disable-version-check " +
 		"--listen-address 127.0.0.1 --rpc-address 127.0.0.1 --broadcast-address 127.0.0.1 --broadcast-rpc-address 127.0.0.1 --seeds 127.0.0.1"}, nil
 }
 
@@ -249,7 +254,7 @@ func (s *server) pids() []string {
 
 // Footprint is what the server holds after a phase.
 type Footprint struct {
-	RSSBytes  int64 `json:"rss_bytes"`
+	RSSBytes  int64 `json:"anonymous_rss_bytes"` // leaves out mapped and cached files
 	DiskBytes int64 `json:"disk_bytes"`
 }
 
@@ -257,7 +262,7 @@ func (s *server) footprint(ctx context.Context) Footprint {
 	var f Footprint
 	for _, pid := range s.pids() {
 		raw, _ := os.ReadFile("/proc/" + pid + "/status")
-		if m := regexp.MustCompile(`VmRSS:\s+(\d+) kB`).FindSubmatch(raw); m != nil {
+		if m := regexp.MustCompile(`RssAnon:\s+(\d+) kB`).FindSubmatch(raw); m != nil {
 			kb, _ := strconv.ParseInt(string(m[1]), 10, 64)
 			f.RSSBytes += kb << 10
 		}
@@ -389,7 +394,7 @@ func describeMachine(cpus int, workDir string) (Machine, error) {
 		if _, err := f.Write(block); err != nil {
 			return m, err
 		}
-		if err := fdatasync(f); err != nil {
+		if err := unix.Fdatasync(int(f.Fd())); err != nil {
 			return m, err
 		}
 		took = append(took, time.Since(start))

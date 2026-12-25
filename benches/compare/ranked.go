@@ -21,7 +21,7 @@ import (
 
 const (
 	sparseURL = "https://storage.googleapis.com/ann-challenge-sparse-vectors/csr/"
-	wordsURL  = "https://huggingface.co/datasets/BeIR/nq/resolve/main/"
+	wordsURL  = "https://huggingface.co/datasets/BeIR/nq/resolve/b7253e6c379163d024ddb1d6948152a91a2e3b46/"
 	bm25K1    = 1.2
 	bm25B     = 0.75
 )
@@ -393,5 +393,5 @@ func runRanked(ctx context.Context, c config, s *server, store RankedStore, set 
 		result.Runs = append(result.Runs, st)
 	}
 	r.Ranked = result
-	return nil
+	return ctx.Err()
 }

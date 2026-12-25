@@ -26,7 +26,9 @@ func (c *cassandra) Open(ctx context.Context) error {
 	cluster.Timeout = 30 * time.Second
 	cluster.ConnectTimeout = 10 * time.Second
 	cluster.NumConns = 8
-	cluster.DefaultIdempotence = false
+	// The driver holds back every write for 200 µs by default to batch system
+	// calls, which would be charged to the server as latency.
+	cluster.WriteCoalesceWaitTime = 0
 	return waitFor(ctx, 4*time.Minute, func() (err error) {
 		c.session, err = cluster.CreateSession()
 		return err
@@ -198,7 +200,7 @@ func (c *cassandraVectors) SettleVectors(ctx context.Context) error { return c.s
 
 // Efforts are LIMIT values: Cassandra 5.0 has no beam width option and searches
 // wider only when asked for more rows. The harness keeps the first k.
-func (c *cassandraVectors) Efforts() []int { return []int{10, 20, 40, 80, 160, 320, 640} }
+func (c *cassandraVectors) Efforts() []int { return []int{10, 16, 24, 40, 64, 100, 160, 250, 400, 640} }
 
 func (c *cassandraVectors) Search(ctx context.Context, query []float32, k, effort int, filter *Filter) ([]int64, error) {
 	where, args := "", []any{}

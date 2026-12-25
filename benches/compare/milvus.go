@@ -164,7 +164,7 @@ func (m *milvus) settle(ctx context.Context, name string, indexes ...string) err
 // awaitIndexes returns once no rows have been pending for a few polls in a row,
 // because a compaction briefly hides the segments it is about to replace.
 func (m *milvus) awaitIndexes(ctx context.Context, name string, indexes []string) error {
-	for quiet := 0; quiet < 5; {
+	for quiet := 0; quiet < 10; {
 		pending := int64(0)
 		for _, idx := range indexes {
 			d, err := m.client.DescribeIndex(ctx, milvusclient.NewDescribeIndexOption(name, idx))
@@ -178,7 +178,7 @@ func (m *milvus) awaitIndexes(ctx context.Context, name string, indexes []string
 		} else {
 			quiet = 0
 		}
-		time.Sleep(time.Second)
+		time.Sleep(200 * time.Millisecond)
 	}
 	return nil
 }
@@ -309,7 +309,7 @@ func (m *milvus) search(ctx context.Context, option milvusclient.SearchOption) (
 	}
 	ids, ok := sets[0].IDs.(*column.ColumnInt64)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("unexpected id type %T", sets[0].IDs)
 	}
 	return ids.Data(), nil
 }

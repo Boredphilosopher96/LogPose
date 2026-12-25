@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	cohereURL  = "https://huggingface.co/datasets/YoKONCy/Cohere-1M-wikipedia-768d/resolve/main/"
+	cohereURL  = "https://huggingface.co/datasets/YoKONCy/Cohere-1M-wikipedia-768d/resolve/25ad59fd88a30aec3370cbc4c46dcbfc1e19591f/"
 	cohereRows = 1_000_000
 	cohereDims = 768
 	queryCount = 1000
@@ -120,6 +120,9 @@ func mapFloats(path string, n int) ([]float32, error) {
 func loadVectors(ctx context.Context, dir string, rows int) (*vectorSet, error) {
 	if rows > cohereRows {
 		return nil, fmt.Errorf("the dataset has %d rows", cohereRows)
+	}
+	if rows < 1000*topK {
+		return nil, fmt.Errorf("the 0.1%% filter needs at least %d rows", 1000*topK)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -307,13 +310,19 @@ func (n nearest) ids() []int64 {
 	return ids
 }
 
-// recall is |truth ∩ got[:topK]| / |truth|.
-func recall(truth, got []int64) float64 {
-	hits := 0
-	for _, id := range got[:min(len(got), topK)] {
-		if slices.Contains(truth, id) {
-			hits++
+// hits counts returned rows that belong in the exact top k of query q. A row
+// as similar as the last of them belongs too, because the data has duplicates.
+func (v *vectorSet) hits(c, q int, got []int64) int {
+	truth := v.Cases[c].Truth[q]
+	floor := v.similarity(v.query(q), int(truth[topK-1]))
+	n := 0
+	for i, id := range got[:min(len(got), topK)] {
+		if slices.Contains(got[:i], id) || int(id) >= v.Rows || !v.matches(int(id), v.Cases[c].Filter) {
+			continue
+		}
+		if v.similarity(v.query(q), int(id)) >= floor {
+			n++
 		}
 	}
-	return float64(hits) / float64(len(truth))
+	return n
 }

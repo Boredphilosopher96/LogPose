@@ -22,7 +22,7 @@ func report(w io.Writer, paths []string) error {
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
-		key := fmt.Sprintf("%s, %d rows", r.Workload, r.Rows)
+		key := fmt.Sprintf("%s, %d rows, %d MiB server memory on %s", r.Workload, r.Rows, r.Limits.MemoryMB, r.Machine.CPU)
 		groups[key] = append(groups[key], r)
 	}
 	keys := make([]string, 0, len(groups))
@@ -73,35 +73,34 @@ func loadTable(rs []Report) string {
 	for _, r := range rs {
 		l := r.Load
 		rows = append(rows, []string{
-			label(r) + " " + r.Version, count(l.RowsPerSecond), fmt.Sprintf("%.0f", l.SettleSeconds),
+			label(r) + " " + r.Version, count(l.RowsPerSecond) + dagger(l.ClientCores), fmt.Sprintf("%.0f", l.SettleSeconds),
 			fmt.Sprintf("%.2f", float64(l.Footprint.DiskBytes)/1e9), fmt.Sprintf("%.2f", float64(l.Footprint.RSSBytes)/1e9),
 		})
 	}
 	return table([]string{"System", "Rows/s loaded", "Then settling, s", "Disk, GB", "Memory, GB"}, rows)
 }
 
-// peak is the run with the highest throughput among those without errors.
-func peak(runs []Stats) (best Stats, ok bool) {
-	for _, s := range runs {
-		if s.Errors == 0 && s.QPS > best.QPS {
-			best, ok = s, true
-		}
+// dagger marks figures the client may have limited: it kept over 80% of its
+// two CPUs busy.
+func dagger(clientCores float64) string {
+	if clientCores > 1.6 {
+		return "†"
 	}
-	return best, ok
+	return ""
 }
 
-// cell shows peak throughput, p99 at that load, and p50 with one client. A
-// dagger marks runs where the client was busier than the server.
+// cell shows peak throughput, p99 at that load, and p50 with one client.
 func cell(runs []Stats) string {
-	best, ok := peak(runs)
-	if !ok {
-		return "errors"
+	best := slices.MaxFunc(runs, func(a, b Stats) int { return cmp.Compare(a.QPS, b.QPS) })
+	text := fmt.Sprintf("%s/s%s, %.1f, %.2f", count(best.QPS), dagger(best.ClientCores), best.P99, runs[0].P50)
+	errors := 0
+	for _, s := range runs {
+		errors += s.Errors
 	}
-	mark := ""
-	if best.ClientCores > 1.6 && best.ClientCores > best.ServerCores {
-		mark = "†"
+	if errors > 0 {
+		text += fmt.Sprintf(" (%d errors)", errors)
 	}
-	return fmt.Sprintf("%s/s%s, %.1f, %.2f", count(best.QPS), mark, best.P99, runs[0].P50)
+	return text
 }
 
 func count(n float64) string {

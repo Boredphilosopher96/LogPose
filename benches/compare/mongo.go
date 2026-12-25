@@ -28,14 +28,13 @@ type mongoDoc struct {
 }
 
 func (m *mongoDB) Open(ctx context.Context) error {
-	concern := writeconcern.W1()
+	opts := options.Client().ApplyURI("mongodb://127.0.0.1:27017").SetServerSelectionTimeout(2 * time.Second)
 	if m.durability == Fsync {
 		journal := true
-		concern.Journal = &journal
+		opts.SetWriteConcern(&writeconcern.WriteConcern{W: 1, Journal: &journal})
 	}
 	var err error
-	m.client, err = mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:27017").
-		SetWriteConcern(concern).SetServerSelectionTimeout(2 * time.Second))
+	m.client, err = mongo.Connect(opts)
 	if err != nil {
 		return err
 	}
@@ -68,14 +67,14 @@ func (m *mongoDB) CreateDocs(ctx context.Context) error {
 }
 
 func (m *mongoDB) PutDocs(ctx context.Context, rows []Doc) error {
+	if len(rows) == 1 {
+		_, err := m.docs.ReplaceOne(ctx, bson.D{{Key: "_id", Value: rows[0].Key}}, mongoDoc(rows[0]), options.Replace().SetUpsert(true))
+		return err
+	}
 	writes := make([]mongo.WriteModel, len(rows))
 	for i, d := range rows {
 		writes[i] = mongo.NewReplaceOneModel().SetUpsert(true).
 			SetFilter(bson.D{{Key: "_id", Value: d.Key}}).SetReplacement(mongoDoc(d))
-	}
-	if len(rows) == 1 {
-		_, err := m.docs.ReplaceOne(ctx, bson.D{{Key: "_id", Value: rows[0].Key}}, mongoDoc(rows[0]), options.Replace().SetUpsert(true))
-		return err
 	}
 	_, err := m.docs.BulkWrite(ctx, writes, options.BulkWrite().SetOrdered(false))
 	return err

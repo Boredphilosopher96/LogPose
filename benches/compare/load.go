@@ -34,23 +34,29 @@ func clientCPU() time.Duration {
 	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 }
 
+// loops numbers the closed loops of a run, so each one draws its own keys but
+// every system sees the same sequence of them.
+var loops uint64
+
 // closedLoop runs op from clients workers for a warm-up and then a measured
 // window. serverCPU reports the server's total CPU time so far.
 func closedLoop(clients int, warmup, window time.Duration, serverCPU func() time.Duration, op func(rng *rand.Rand) error) Stats {
+	loops++
+	seed := loops
 	var measuring, stop atomic.Bool
+	var completed atomic.Int64
 	latencies := make([][]time.Duration, clients)
 	errors := make([]int, clients)
 	var firstError atomic.Pointer[string]
 	var wg sync.WaitGroup
 	for w := range clients {
 		wg.Go(func() {
-			rng := rand.New(rand.NewPCG(7, uint64(w)))
+			rng := rand.New(rand.NewPCG(seed, uint64(w)))
 			for !stop.Load() {
-				counted := measuring.Load()
 				start := time.Now()
 				err := op(rng)
 				took := time.Since(start)
-				if !counted {
+				if !measuring.Load() {
 					continue
 				}
 				if err != nil {
@@ -59,7 +65,12 @@ func closedLoop(clients int, warmup, window time.Duration, serverCPU func() time
 					firstError.CompareAndSwap(nil, &msg)
 					continue
 				}
+				// A request that outlives the window counts for latency,
+				// where stalls must show, but not for throughput.
 				latencies[w] = append(latencies[w], took)
+				if !stop.Load() {
+					completed.Add(1)
+				}
 			}
 		})
 	}
@@ -72,12 +83,9 @@ func closedLoop(clients int, warmup, window time.Duration, serverCPU func() time
 	stop.Store(true)
 	wg.Wait()
 
-	// Requests still running when the window closed finish a little later, so
-	// throughput counts them over the time until the last one returned.
-	total := time.Since(start)
 	s := summarize(slices.Concat(latencies...))
-	s.Clients, s.Seconds = clients, total.Seconds()
-	s.QPS = float64(s.Ops) / total.Seconds()
+	s.Clients, s.Seconds = clients, elapsed.Seconds()
+	s.QPS = float64(completed.Load()) / elapsed.Seconds()
 	s.ServerCores = serverUsed.Seconds() / elapsed.Seconds()
 	s.ClientCores = clientUsed.Seconds() / elapsed.Seconds()
 	for _, n := range errors {

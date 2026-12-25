@@ -53,7 +53,5 @@ func runTiny(ctx context.Context, c config, s *server, store TinyStore, r *Repor
 		_, err := store.GetTiny(ctx, rng.Int64N(rows))
 		return err
 	}}))
-	after := s.footprint(ctx)
-	r.After = &after
-	return nil
+	return ctx.Err()
 }

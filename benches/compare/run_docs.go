@@ -31,6 +31,9 @@ func runDocs(ctx context.Context, c config, s *server, store DocStore, r *Report
 	}
 	r.Check = &check
 	logf("durability check: %+v", check)
+	if c.durability == Fsync && check.LogSyncs < check.Writes && check.SyncOpenLogs == 0 {
+		return errors.New("the server acknowledged writes it had not synced")
+	}
 
 	r.Load, err = load(ctx, s, c.rows, 100, func(from, to int) error {
 		rows := make([]Doc, 0, to-from)
@@ -69,7 +72,10 @@ func runDocs(ctx context.Context, c config, s *server, store DocStore, r *Report
 		{"point read", func(rng *rand.Rand) error { return get(rng.Int64N(set.rows)) }},
 		{"primary key range, 100 rows", func(rng *rand.Rand) error {
 			from, to := set.randomRange(rng)
-			_, err := store.Scan(ctx, from, to)
+			docs, err := store.Scan(ctx, from, to)
+			if err == nil && len(docs) != resultRows {
+				err = fmt.Errorf("range returned %d rows", len(docs))
+			}
 			return err
 		}},
 		{"index equality, ~100 rows", func(rng *rand.Rand) error {
@@ -103,7 +109,7 @@ func runDocs(ctx context.Context, c config, s *server, store DocStore, r *Report
 	for _, op := range writes {
 		r.Docs = append(r.Docs, measureDocs(c, s, op))
 	}
-	return nil
+	return ctx.Err()
 }
 
 // prime runs an operation unmeasured until caches are warm and just-in-time

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -33,8 +32,8 @@ func runVectors(ctx context.Context, c config, s *server, store VectorStore, set
 		_, err := store.Search(ctx, set.query(rng.IntN(queryCount)), topK, 4*topK, vc.Filter)
 		return err
 	})
-	for _, vc := range set.Cases {
-		result, err := measureCase(ctx, c, s, store, set, vc)
+	for i, vc := range set.Cases {
+		result, err := measureCase(ctx, c, s, store, set, i)
 		if err != nil {
 			return fmt.Errorf("%s: %w", vc.Name, err)
 		}
@@ -48,15 +47,16 @@ func runVectors(ctx context.Context, c config, s *server, store VectorStore, set
 	if r.Freshness, err = measureFreshness(ctx, store, set, effort); err != nil {
 		return fmt.Errorf("freshness: %w", err)
 	}
-	return nil
+	return ctx.Err()
 }
 
 // measureCase raises the effort until the highest recall target is met, then
 // measures throughput at the cheapest effort for each target.
-func measureCase(ctx context.Context, c config, s *server, store VectorStore, set *vectorSet, vc vectorCase) (VectorResult, error) {
+func measureCase(ctx context.Context, c config, s *server, store VectorStore, set *vectorSet, at int) (VectorResult, error) {
+	vc := set.Cases[at]
 	result := VectorResult{Case: vc.Name}
 	for _, effort := range store.Efforts() {
-		point, err := sweep(ctx, store, set, vc, effort)
+		point, err := sweep(ctx, store, set, at, effort)
 		if err != nil {
 			return result, err
 		}
@@ -67,12 +67,12 @@ func measureCase(ctx context.Context, c config, s *server, store VectorStore, se
 		}
 	}
 	for _, target := range recallTargets {
-		at := slices.IndexFunc(result.Sweep, func(p SweepPoint) bool { return p.Recall >= target })
-		met := at >= 0
+		place := slices.IndexFunc(result.Sweep, func(p SweepPoint) bool { return p.Recall >= target })
+		met := place >= 0
 		if !met {
-			at = len(result.Sweep) - 1
+			place = len(result.Sweep) - 1
 		}
-		chosen := result.Sweep[at]
+		chosen := result.Sweep[place]
 		op := OperatingPoint{Target: target, Met: met, Effort: chosen.Effort, Recall: chosen.Recall}
 		if n := len(result.Points); n > 0 && result.Points[n-1].Effort == op.Effort {
 			op.Runs = result.Points[n-1].Runs // same setting, already measured
@@ -92,12 +92,13 @@ func measureCase(ctx context.Context, c config, s *server, store VectorStore, se
 	return result, nil
 }
 
-func sweep(ctx context.Context, store VectorStore, set *vectorSet, vc vectorCase, effort int) (SweepPoint, error) {
+func sweep(ctx context.Context, store VectorStore, set *vectorSet, at, effort int) (SweepPoint, error) {
 	point := SweepPoint{Effort: effort}
+	hits := 0
 	took := make([]time.Duration, queryCount)
 	for q := range queryCount {
 		start := time.Now()
-		ids, err := store.Search(ctx, set.query(q), topK, effort, vc.Filter)
+		ids, err := store.Search(ctx, set.query(q), topK, effort, set.Cases[at].Filter)
 		took[q] = time.Since(start)
 		if err != nil {
 			return point, err
@@ -105,8 +106,9 @@ func sweep(ctx context.Context, store VectorStore, set *vectorSet, vc vectorCase
 		if len(ids) < topK {
 			point.Short++
 		}
-		point.Recall += recall(vc.Truth[q], ids) / queryCount
+		hits += set.hits(at, q, ids)
 	}
+	point.Recall = float64(hits) / (queryCount * topK)
 	st := summarize(took)
 	point.P50, point.P99 = st.P50, st.P99
 	return point, nil
@@ -144,12 +146,12 @@ func measureChurn(ctx context.Context, c config, s *server, store VectorStore, s
 			written.Add(batch)
 		}
 	})
-	var recallSum, searches atomic.Int64
+	var hits, searches atomic.Int64
 	st := closedLoop(clients, warmup, 2*c.window, s.cpuTime, func(rng *rand.Rand) error {
 		q := rng.IntN(queryCount)
 		ids, err := store.Search(ctx, set.query(q), topK, effort, nil)
 		if err == nil {
-			recallSum.Add(int64(math.Round(recall(set.Cases[0].Truth[q], ids) * 1000)))
+			hits.Add(int64(set.hits(0, q, ids)))
 			searches.Add(1)
 		}
 		return err
@@ -162,7 +164,7 @@ func measureChurn(ctx context.Context, c config, s *server, store VectorStore, s
 	}
 	result := &ChurnResult{Effort: effort, TargetWriteRate: rate, AchievedRate: achieved, Search: st}
 	if n := searches.Load(); n > 0 {
-		result.RecallDuringLoad = float64(recallSum.Load()) / 1000 / float64(n)
+		result.RecallDuringLoad = float64(hits.Load()) / topK / float64(n)
 	}
 	logf("churn: %.0f rows/s written, search %.0f/s  p99 %.2f ms  recall %.4f  errors %d %s", achieved, st.QPS, st.P99, result.RecallDuringLoad, st.Errors, st.FirstError)
 	return result, nil
