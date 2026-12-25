@@ -376,7 +376,7 @@ test "a get that meets a dead place looks again" {
             s.publish(v.with() { v => v.next([[0u32]], []) })
             unpin(move v)
             let key = encoded_key(1)?
-            let again = match move s.try_find(lp.keymap.hash(key), key)? {
+            let again = match move s.try_find(key)? {
                 .None => true,
                 .Some(.None) => false,
                 .Some(.Some(f)) => { let Found { version, .. } = move f; unpin(move version); false },

@@ -329,6 +329,14 @@ pub layer Sim(f: Faults): lp.disk.Disk, Power {
         m.with_mutex({ mut s => change(mut s, file, .Data { at, bytes: bytes.to_vec() })? })
     }
     fn read_many(reads: [lp.disk.Read], mut out: std.bytes.Bytes) fails { lp.types.Error } { m.with_mutex({ mut s => read(s, reads, mut out)? }) }
+    /// Misses one time in four.
+    fn read_cached(reads: [lp.disk.Read], mut out: std.bytes.Bytes) -> bool fails { lp.types.Error } {
+        m.with_mutex({ mut s =>
+            for r in reads { if std.hash.mix64(r.at + s.changes + f.seed) % 4 == 0 { return false } }
+            read(s, reads, mut out)?
+            true
+        })
+    }
     fn sync(file: lp.disk.File) fails { lp.types.Error } { m.with_mutex({ mut s => sync(mut s, file)? }) }
     fn truncate(file: lp.disk.File, len: u64) fails { lp.types.Error } { m.with_mutex({ mut s => change(mut s, file, .Cut { len })? }) }
     fn sync_dir(dir: str) fails { lp.types.Error } { m.with_mutex({ mut s => sync_dir(mut s, norm(dir))? }) }

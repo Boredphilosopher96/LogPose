@@ -25,7 +25,7 @@ An error is `{"error": {"code", "message"}}`:
 | 500 | `unknown` | The disk failed during a change, which may or may not have been saved. If the log failed, changes are refused until a restart |
 | 500 | `io`, `corrupt` | The disk failed, or stored bytes are damaged |
 
-A body over 32 MiB gets a 413, and a request that finds 1,024 others waiting or running gets a 503, both without that JSON.
+A body over 32 MiB gets a 413, and a request that finds 1,024 others waiting or running on its connection's thread gets a 503, both without that JSON.
 
 ## Schema
 

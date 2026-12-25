@@ -43,6 +43,12 @@ priv fn story(dir: str, seed: u64, steps: u64) -> Vec<str> needs { lp.disk.Disk 
             }
             let b = std.bytes.Bytes.from_vec([7])
             let r = said(try lp.disk.Disk.read_many(reads, mut b))
+            let c = std.bytes.Bytes.from_vec([7])
+            match try lp.disk.Disk.read_cached(reads, mut c) {
+                .Ok(true) => assert c.view_of() == b.view_of(),
+                .Ok(false) => assert c.len() == 1,
+                .Err(_) => assert r != "ok" && c.len() == 1,
+            }
             "$r ${b.len()} ${std.hash.xxh64(b.view_of(), 0)}"
         } else if what == 9 { said(try lp.disk.Disk.truncate(f, edge)) }
         else if what == 10 { said(try lp.disk.Disk.rename(path, "$dir/a/b/${dice(mut rng, 4)}")) }
@@ -70,9 +76,11 @@ test "the real disk and the simulated one answer alike" {
 
 test "calls on many threads share the rings without mixing their bytes" {
     provide { std.os.Libc, std.sys.SystemFs, Sys } {
-        let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
+        // Not `/tmp`, which may be a memory file system, where `read_cached` never hits.
+        let tmp = std.r#test.TempDir.new_in("/var/tmp", "disk_os")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let bad = std.sync.Atomic.new<u64>(0)
+        let hits = std.sync.Atomic.new<u64>(0)
         provide { Os(2), std.tasks.PoolTasks } {
             let file = lp.disk.Disk.create("${tmp.path()}/a")?
             std.tasks.parallel_for(8, { t => for round in 0..50u64 {
@@ -84,10 +92,11 @@ test "calls on many threads share the rings without mixing their bytes" {
                 // More reads than a ring takes at once.
                 let reads = [lp.disk.Read { file, at: at + i, len: 90 } for i in 0..601u64]
                 let _ = try lp.disk.Disk.read_many(reads, mut b)
-                if b.len() != 601 * 90 || b.view_of() != Vec.filled<u8>(601 * 90, mine[0]).view_of() { let _ = bad.fetch_add(1, .Relaxed) }
+                let n = if (try lp.disk.Disk.read_cached(reads, mut b)) is .Ok(true) { let _ = hits.fetch_add(1, .Relaxed); 1202 } else { 601 }
+                if b.view_of() != Vec.filled<u8>(n * 90, mine[0]).view_of() { let _ = bad.fetch_add(1, .Relaxed) }
             } })
         }
-        assert bad.load(.Relaxed) == 0
+        assert bad.load(.Relaxed) == 0 && hits.load(.Relaxed) > 0
     }
 }
 

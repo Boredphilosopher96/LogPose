@@ -180,7 +180,12 @@ pub layer Engine.Live(move found: Opened): Engine, Upkeep needs { lp.disk.Disk, 
     fn get(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } {
         let t = table_where(e.tables) { t => t.id == id }?
         defer let_go(move t)
-        given(t.with() { t => try get_row(t.store, key, fields) })?
+        given(t.with() { t => try get_row(t.store, key, fields, true) })?
+    }
+    fn get_cached(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } {
+        let t = table_where(e.tables) { t => t.id == id }?
+        defer let_go(move t)
+        provide { Cached } { given(t.with() { t => try get_row(t.store, key, fields, false) })? }
     }
     fn query(id: u32, q: lp.query.Query) -> lp.query.Page fails { lp.types.Error } {
         let t = table_where(e.tables) { t => t.id == id }?
@@ -255,12 +260,19 @@ priv fn shut(move e: Running) needs { lp.disk.Disk } {
     std.sync.Mutex.into_inner(move tables).drain_with() { move t => let_go(move t) }
     lp.disk.Disk.close(lock)
 }
-priv fn get_row(s: lp.collection.Store, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+/// A disk whose reads fail `Busy` rather than wait.
+priv layer Cached: lp.disk.Disk needs { lp.disk.Disk } {
+    fn read_many(reads: [lp.disk.Read], mut out: std.bytes.Bytes) fails { lp.types.Error } { if !lp.disk.Disk.read_cached(reads, mut out)? { fail .Busy } }
+    ..
+}
+priv fn get_row(s: lp.collection.Store, key: [lp.types.Value], fields: [lp.types.FieldId], wait: bool) -> Option<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
     let v = s.pin()
     let checked = v.with() { v => try lp.collection.check_key(v.schema, key) }
     lp.collection.unpin(move v)
     given(move checked)?
-    let .Some(f) = move s.find(encoded(key)?)? else { return .None }
+    let k = encoded(key)?
+    let found = if wait { s.find(k)? } else { s.try_find(k)? ?? fail .Busy }
+    let .Some(f) = move found else { return .None }
     let lp.collection.Found { version, spot } = move f
     defer lp.collection.unpin(move version)
     let rows = given(version.with() { v => v.parts[spot.part.to_u64()].unit.with() { u => try u.fetch([spot.row], fields) } })?
