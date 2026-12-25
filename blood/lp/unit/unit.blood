@@ -86,7 +86,7 @@ pub fn Unit.open(s: lp.types.Schema, path: str, resident: (Section, u64) -> bool
     tail.clear()
     read_range(f, from, size - FOOT_BYTES, mut tail)?
     let sums = tail.view_range(foot.body - from, tail.len())
-    if std.hash.crc32c(sums) != foot.checks_crc { fail .Corrupt { at: "$path page checksums" } }
+    if sum(sums) != foot.checks_crc { fail .Corrupt { at: "$path page checksums" } }
     let checks: Vec<u32> = Vec.from_fn(sums.len / 4) { i => std.bytes.load_u32_le(sums, i * 4) }
     check_pages(tail.view_range(0, foot.body - from), from, checks, foot.id)?
     let meta = take_meta(tail.view_range(foot.meta - from, foot.table - from), foot.rows, s)?

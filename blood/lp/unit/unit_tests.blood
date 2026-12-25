@@ -654,9 +654,9 @@ priv fn reseal(mut b: Vec<u8>) {
     let body = std.bytes.load_u64_le(b, n - 64 + 40)
     let out = std.bytes.Bytes.from_vec(b.clone())
     let at: u64 = 0
-    while at < body { out.put_u32_le(body + at / 4096 * 4, std.hash.crc32c(b[at..std.num.min(at + 4096, body)])); at += 4096 }
-    out.put_u32_le(n - 64 + 48, std.hash.crc32c(out.view_range(body, n - 64)))
-    out.put_u32_le(n - 4, std.hash.crc32c(out.view_range(n - 64, n - 4)))
+    while at < body { out.put_u32_le(body + at / 4096 * 4, lp.unit.sum(b[at..std.num.min(at + 4096, body)])); at += 4096 }
+    out.put_u32_le(n - 64 + 48, lp.unit.sum(out.view_range(body, n - 64)))
+    out.put_u32_le(n - 4, lp.unit.sum(out.view_range(n - 64, n - 4)))
     b = out.into_vec()
 }
 test "a wrong byte under right checksums never traps" (seed: u64) {
@@ -684,6 +684,7 @@ priv fn damage(mut d: Dice, s: lp.types.Schema, move u: lp.unit.Unit, routers: [
     let _ = given(move m)?
     let good = contents("d/u")?
     let body = std.bytes.load_u64_le(good, good.len() - 64 + 40)
+    let opened = 0u64
     for i in 0u64..30 {
         let b = good.clone()
         let at = body - 1 - d.roll(if i % 2 == 0 { 900 } else { body - 64 })
@@ -692,6 +693,7 @@ priv fn damage(mut d: Dice, s: lp.types.Schema, move u: lp.unit.Unit, routers: [
         let f = lp.disk.Disk.create("d/b$i")?
         lp.disk.Disk.write_at(f, 0, b)?
         let .Ok(v) = try lp.unit.Unit.open(s, "d/b$i") { _k, _l => i % 3 == 0 } else { continue }
+        opened += 1
         for _i in 0u64..5 { let _ = try v.select(a_filter(mut d, 1), all_of(v)) }
         let _ = try v.each_hash() { _h, _r => () }
         let _ = try v.keys_from([]) { _a, _b => true }
@@ -707,4 +709,5 @@ priv fn damage(mut d: Dice, s: lp.types.Schema, move u: lp.unit.Unit, routers: [
         let _ = try lp.unit.merge(s, lp.types.UnitId { n: 3 }, again, all, routers, .None)
         again.drain_with() { move x => x.release() }
     }
+    assert opened > 0
 }
