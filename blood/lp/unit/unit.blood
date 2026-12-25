@@ -5,7 +5,7 @@
 /// Row order: with a vector field, rows are sorted by (router node of the first vector field, key).
 /// Without one, by key. `RowSet`s, code blocks and vectors therefore line up in a probed cluster.
 ///
-/// Bytes, all little-endian, each section starting on 4 KiB and covered by a checksum:
+/// Bytes, all little-endian, sections of a page or more starting on 4 KiB, every 4 KiB page covered by a checksum:
 ///   header | blocks | key order | key hashes | per field: index | per vector field: node directory,
 ///   near codes, extended codes, raw vectors | per ranked field: scored index | statistics | section table | footer
 namespace lp.unit
@@ -18,11 +18,22 @@ pub struct Unit { priv id: lp.types.UnitId, priv rows: u32, priv bytes: Vec<u8>,
 
 pub fn Unit.id(u: Unit) -> lp.types.UnitId { u.id }
 pub fn Unit.rows(u: Unit) -> u32 { u.rows }
+/// Size of the whole encoding, held in memory or not.
+pub fn Unit.bytes(u: Unit) -> u64 { u.bytes.len() }
+/// Bytes held in memory.
+pub fn Unit.memory(u: Unit) -> u64 { u.bytes.len() }
+/// The open file behind the unit, or `.None` when it lives in memory only. Whoever drops the last
+/// reference to the unit closes it.
+pub fn Unit.file(u: Unit) -> Option<lp.disk.File> { u.file }
 
 /// Vector fields and what encodes them, passed to every build and merge.
 pub struct Plan { pub schema: lp.types.Schema, pub specs: Vec<lp.quant.Spec> }
 
-/// Builds a unit in memory. Keys are distinct. Vector rows are filed under `ROOT`: routing is left to
+/// What encodes a vector field. It depends on the schema alone, so a query can ask for it too.
+pub fn spec_of(s: lp.types.Schema, field: lp.types.FieldId) -> Option<lp.quant.Spec> { let _ = s.version; let _ = field; .None }
+
+/// Builds a unit in memory. Keys are distinct. Input that is already in `encode_key` order keeps its
+/// order: `rows[i]` becomes row `i`. Vector rows are filed under `ROOT`: routing is left to
 /// the first merge, so a commit never pays for it.
 pub fn build(p: Plan, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit fails { lp.types.Error } {
     let _ = p.specs.len(); let _ = rows.len; Unit { id, rows: 0, bytes: [], file: .None }
@@ -57,25 +68,32 @@ pub fn Unit.open(p: Plan, path: str, resident: (Section, u64) -> bool) -> Unit n
 pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = f is .True; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; lp.rowset.RowSet.full(u.rows)
 }
+/// Whether one row, given as the schema's fields in order, matches `f`. The slow twin of `Unit.select`,
+/// and the check for unindexed conditions on a few candidates.
+pub fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error } {
+    let _ = s.version; let _ = row.len; let _ = f is .True; fail .Invalid { why: "todo" }
+}
 /// Bounds on `select(f).count()` from statistics alone.
 pub fn Unit.estimate(u: Unit, f: lp.types.Filter) -> (u32, u32) { let _ = f is .True; (0, u.rows) }
 
 /// Rows filed under `node` in vector field `field`, as `from..to`. Empty when there are none. For a
 /// second vector field the range indexes that field's own order, mapped by its node directory.
 pub fn Unit.node_rows(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { let _ = field; let _ = node; let _ = u.rows; (0, 0) }
-/// Scores the rows of `node` that are in `keep`.
+/// Scores the rows of `node` that are in `keep`, and returns how many it refined.
 pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.quant.Query, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK)
-    needs { lp.disk.Disk } fails { lp.types.Error }
+    -> u32 needs { lp.disk.Disk } fails { lp.types.Error }
 {
     let _ = field; let _ = node; let _ = lp.rowset.RowSet.rows(keep); let _ = slot; let _ = lp.quant.TopK.bound(top)
     let _ = lp.quant.scan_block(q, [], [], 0, slot, 0, mut top); let _ = u.rows
-    lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+    lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; 0
 }
-/// The bytes of a field's scored index, for `lp.tindex`. Empty when the field has none.
-pub fn Unit.scored(u: Unit, field: lp.types.FieldId) -> [u8] needs { lp.disk.Disk } fails { lp.types.Error } {
-    let _ = field; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; u.bytes
+/// The bytes of a field's scored index, for `lp.tindex`. Empty when the field has none. A section that
+/// is not in memory is read into `got`.
+pub fn Unit.scored(u: Unit, field: lp.types.FieldId, mut got: std.bytes.Bytes) -> [u8] from { u, got } needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = field; got.clear(); lp.disk.Disk.read_many([], mut got)?; u.bytes
 }
-/// Exact distances of `rows`, in order.
+/// Exact distances of `rows`, in order, on the scale of `lp.quant.Hit.dist`: squared L2, `1 - cos`, or
+/// `-dot`. None of the rows has a null vector.
 pub fn Unit.exact(u: Unit, field: lp.types.FieldId, q: [f32], rows: [u32], mut out: Vec<f32>) needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = field; let _ = q.len; let _ = u.rows; for _r in rows { out.push(0.0) }; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
 }
@@ -90,4 +108,21 @@ pub fn Unit.find_key(u: Unit, hash: u64, key: [u8]) -> Option<u32> needs { lp.di
 /// Calls `each` with rows in key order from the first key at or after `from`, until it returns false.
 pub fn Unit.keys_from(u: Unit, from: [u8], each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = u.rows; let _ = each(from, 0); lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+}
+/// Whether `row` holds `key`. Allocates nothing when the key order is in memory.
+pub fn Unit.key_is(u: Unit, row: u32, key: [u8]) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = u.rows; let _ = row; let _ = key.len; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; false
+}
+/// Calls `each` with every row's key hash, as `lp.keymap.hash` gives it, to rebuild the key map.
+pub fn Unit.each_hash(u: Unit, each: (u64, u32) -> ()) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = u.rows; each(0, 0); lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+}
+/// Calls `each` with the rows of `keep` in order of the field's index terms, starting at the term `from`
+/// (inclusive, empty for the beginning) and going up or down, until `each` returns false. Terms compare
+/// across units. Null rows are left out. A JSON array visits its row once per distinct element.
+pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool)
+    needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let _ = u.rows; let _ = field; let _ = path.len(); let _ = desc; let _ = keep.rows(); let _ = each(from, 0)
+    lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
 }

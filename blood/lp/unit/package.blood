@@ -11,6 +11,7 @@ Package {
         Dep { name: "lp.router" }
         Dep { name: "lp.oindex" }
         Dep { name: "lp.tindex" }
+        Dep { name: "lp.keymap" }
         Dep { name: "lp.disk" }
     ]
 }
