@@ -31,7 +31,7 @@ fn Catalog.save(c: Catalog, dir: str) needs { lp.disk.Disk } fails { lp.types.Er
     for n in c.named { out.push_u32_le(n.id); out.push_u32_le(n.name.len().to_u32()); out.push_str(n.name) }
     out.push_u64_le(std.hash.xxh64(out, 0))
     let temp = std.path.join(dir, "catalog.new")
-    lp.disk.Disk.remove(temp) catch { lp.types.Error.NotFound => {}, e => fail e }
+    if (try lp.disk.Disk.remove(temp)) is .Err(e) { if !(e is .NotFound) { fail e } }
     let file = lp.disk.Disk.create(temp)?
     defer lp.disk.Disk.close(file)
     lp.disk.Disk.write_at(file, 0, out)?
