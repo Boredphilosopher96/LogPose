@@ -21,7 +21,7 @@ priv fn group(mut rng: u64, mut id: u64) -> Vec<Frame> {
 }
 priv fn open(from: Lsn, mut got: Got) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
     got = Got { at: [], frames: [] }
-    Wal.open_with("d", from, SMALL, { l, f => got.at.push(l); got.frames.push(Frame { collection: f.collection, seq: f.seq, body: f.body.clone() }) })?
+    Wal.open("d", from, SMALL, { l, f => got.at.push(l); got.frames.push(Frame { collection: f.collection, seq: f.seq, body: f.body.clone() }) })?
 }
 
 /// What a run knows. `acked` holds frames from `base` on, `maybe` the group whose fate is open.

@@ -154,7 +154,7 @@ priv fn step(mut r: Run, s: Store, mut ended: bool) needs { lp.disk.Disk, lp.wal
 
 priv fn opened_log(from: lp.wal.Lsn, mut at: Vec<lp.wal.Lsn>, mut frames: Vec<lp.wal.Frame>) -> lp.wal.Wal needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = lp.disk.Disk.lock("w")?
-    lp.wal.Wal.open_with("w", from, lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 }) { l, f => { at.push(l); frames.push(f.clone()) } }?
+    lp.wal.Wal.open("w", from, lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 }) { l, f => { at.push(l); frames.push(f.clone()) } }?
 }
 /// Opens the log and the collection as an engine would, and lets it work.
 priv fn with_old(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {

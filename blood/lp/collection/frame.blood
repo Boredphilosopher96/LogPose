@@ -41,16 +41,12 @@ priv fn delete_op(move key: Vec<u8>) -> Op { let hash = lp.keymap.hash(key); Op 
 priv fn put_op(s: lp.types.Schema, move row: Vec<lp.types.Value>) -> Op fails { lp.types.Error } {
     let key = std.bytes.Bytes.new()
     for id in s.key {
-        let .Some(i) = field_at(s, id) else { fail .Invalid { why: "a key field is not in the schema" } }
+        let .Some(i) = lp.types.field_at(s, id) else { fail .Invalid { why: "a key field is not in the schema" } }
         lp.types.encode_key(row[i..i + 1], mut key)?
     }
     let bytes = std.bytes.Bytes.into_vec(move key)
     let hash = lp.keymap.hash(bytes)
     Op { key: move bytes, hash, row: .Some(move row) }
-}
-priv fn field_at(s: lp.types.Schema, id: lp.types.FieldId) -> Option<u64> {
-    for i in 0..s.fields.len() { if s.fields[i].id == id { return .Some(i) } }
-    .None
 }
 
 priv fn put_bytes(b: [u8], mut out: std.bytes.Bytes) { out.push_u32_le(b.len.to_u32()); out.push_bytes(b) }

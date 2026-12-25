@@ -153,9 +153,6 @@ priv fn settle(mut s: State, ino: u64) {
     s.inodes[ino].disk = move out
 }
 
-priv fn touches(n: Name, name: str) -> bool {
-    match n { .Bind { name: a, .. } => a == name, .Unbind { name: a } => a == name, .Move { from, to, .. } => from == name || to == name }
-}
 priv fn names_of(n: Name) -> Vec<str> {
     match n { .Bind { name, .. } => [name.clone()], .Unbind { name } => [name.clone()], .Move { from, to, .. } => [from.clone(), to.clone()] }
 }
