@@ -15,6 +15,7 @@ priv const PLAIN_TEXT: lp.types.FieldId = lp.types.FieldId { n: 10 }
 priv const PLAIN_DOC: lp.types.FieldId = lp.types.FieldId { n: 11 }
 priv const BLOB: lp.types.FieldId = lp.types.FieldId { n: 12 }
 priv const WEIGHTS: lp.types.FieldId = lp.types.FieldId { n: 13 }
+priv const BODY: lp.types.FieldId = lp.types.FieldId { n: 14 }
 priv const ABSENT: lp.types.FieldId = lp.types.FieldId { n: 99 }
 
 priv fn field(id: lp.types.FieldId, kind: lp.types.Kind, indexing: lp.types.Indexing) -> lp.types.Field {
@@ -28,6 +29,7 @@ priv fn schema() -> lp.types.Schema {
             field(TEXT, .Str, .Auto), field(FLAG, .Bool, .Auto), field(INTS, .List(.I64), .Auto), field(DOC, .Json, .Auto),
             field(PLAIN_REAL, .F64, .None), field(PLAIN_TEXT, .Str, .None), field(PLAIN_DOC, .Json, .None),
             field(BLOB, .Bytes, .Auto), field(WEIGHTS, .Sparse, .Auto),
+            field(BODY, .Str, .Words),
         ],
     }
 }
@@ -70,6 +72,12 @@ priv fn json(mut d: Dice, depth: u64) -> str {
     }
 }
 
+priv fn some_words(mut d: Dice, most: u64) -> str {
+    let all: [str; 5] = ["Red", "red", "blue", "don't", "3.14"]
+    let s = ""
+    for _i in 0..d.roll(most) { s.push(all[d.roll(5)]); s.push(" ") }
+    s
+}
 priv fn maybe(mut d: Dice, move v: lp.types.Value) -> lp.types.Value { if d.roll(6) == 0 { .Null } else { v } }
 /// A row in schema order. `n` keeps keys apart.
 priv fn a_row(mut d: Dice, n: i64) -> Vec<lp.types.Value> {
@@ -92,6 +100,7 @@ priv fn a_row(mut d: Dice, n: i64) -> Vec<lp.types.Value> {
     row.push(maybe(mut d, .Json(json(mut d, 2))))
     row.push(maybe(mut d, .Bytes([1, 0, 255])))
     row.push(maybe(mut d, .Sparse { dims, weights }))
+    row.push(maybe(mut d, .Str(some_words(mut d, 6))))
     row
 }
 priv fn number(mut d: Dice) -> lp.types.Value {
@@ -106,7 +115,7 @@ priv fn any_path(mut d: Dice) -> str { let all: [str; 6] = ["", "a", "b", "a.b",
 priv fn a_filter(mut d: Dice, depth: u64) -> lp.types.Filter {
     let doc = if d.roll(2) == 0 { DOC } else { PLAIN_DOC }
     let text = if d.roll(2) == 0 { TEXT } else { PLAIN_TEXT }
-    match d.roll(if depth == 0 { 13 } else { 18 }) {
+    match d.roll(if depth == 0 { 14 } else { 19 }) {
         0 => .True,
         1 => .Compare { field: WHOLE, path: "", op: any_cmp(mut d), value: number(mut d) },
         2 => .Compare { field: if d.roll(2) == 0 { REAL } else { PLAIN_REAL }, path: "", op: any_cmp(mut d), value: number(mut d) },
@@ -123,8 +132,9 @@ priv fn a_filter(mut d: Dice, depth: u64) -> lp.types.Filter {
             let at = all[d.roll(10)]
             .IsNull { field: at, path: if at == DOC || at == PLAIN_DOC { any_path(mut d) } else { "" } }
         },
-        13 | 14 => .And([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
-        15 | 16 => .Or([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
+        13 => .Match { field: BODY, words: some_words(mut d, 4), all: d.roll(2) == 0 },
+        14 | 15 => .And([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
+        16 | 17 => .Or([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
         _ => .Not(Box.new(a_filter(mut d, depth - 1))),
     }
 }
@@ -422,13 +432,13 @@ test "bad input is refused" {
 
 priv const FIRST: lp.types.FieldId = lp.types.FieldId { n: 20 }
 priv const SECOND: lp.types.FieldId = lp.types.FieldId { n: 21 }
-/// The key, a vector, a number, and another vector.
+/// The key, a vector, a number, another vector, and words.
 priv fn vector_schema() -> lp.types.Schema {
     lp.types.Schema {
         key: [KEY_B],
         fields: [
             field(KEY_B, .I64, .None), field(FIRST, .Vector { dim: 5, metric: .L2 }, .Auto), field(WHOLE, .I64, .Auto),
-            field(SECOND, .Vector { dim: 9, metric: .Cosine }, .Auto),
+            field(SECOND, .Vector { dim: 9, metric: .Cosine }, .Auto), field(BODY, .Str, .Words),
         ],
     }
 }
@@ -440,7 +450,7 @@ priv fn vector_rows(mut d: Dice, n: u64, first: i64, nulls: bool) -> Vec<Vec<lp.
     Vec.from_fn(n) { i =>
         let a: lp.types.Value = if nulls && d.roll(5) == 0 { .Null } else { .Vector(a_vector(mut d, 5)) }
         let b: lp.types.Value = if nulls && d.roll(5) == 0 { .Null } else { .Vector(a_vector(mut d, 9)) }
-        [.I64(first + ((i * 7919) % (2 * n + 1)).to_i64()), a, .I64(d.roll(4).to_i64()), b]
+        [.I64(first + ((i * 7919) % (2 * n + 1)).to_i64()), a, .I64(d.roll(4).to_i64()), b, .Str(some_words(mut d, 6))]
     }
 }
 /// `r` with every leaf split that has two distinct vectors in a sample.
@@ -460,6 +470,9 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
     let k: u64 = 0
     u.keys_from([]) { _key, row => assert all_same(rows[row.to_u64()], model[k]); k += 1; true }?
     assert k == model.len
+    let f: lp.types.Filter = .Match { field: BODY, words: "blue 3.14", all: true }
+    let said = u.select(f)?
+    for r in 0..rows.len() { assert said.has(r.to_u32()) == lp.unit.matches(s, rows[r], f)? }
     u.each_hash() { hash, row =>
         let b = std.bytes.Bytes.new()
         let .Ok(_) = try lp.types.encode_key([rows[row.to_u64()][0].clone()], mut b) else { assert false; return }

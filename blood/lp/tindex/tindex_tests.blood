@@ -1,0 +1,318 @@
+/// The index against a scorer that visits every posting, on random words and random sparse vectors.
+namespace lp.tindex.tests
+
+/// A unit as plain data: `cells[t]` holds the rows of term `t`, ascending, with their weights.
+priv struct Model { rows: u32, lengths: Vec<u32>, cells: Vec<Vec<(u32, f32)>> }
+
+priv fn name(t: u64) -> Vec<u8> { std.bytes.of_str("t${1000 + t}") }
+
+/// Sizes around the places where a block or a group ends.
+priv fn pick_rows(mut t: std.Tape) -> u32 {
+    match t.pick(5) {
+        0 => 1 + t.pick(5),
+        1 => 254 + t.pick(5),
+        2 => 700 + t.pick(700),
+        3 => 16382 + t.pick(5),
+        _ => 16384 + t.pick(9000),
+    }.to_u32()
+}
+
+priv fn pick_weight(mut t: std.Tape, words: bool, style: u64) -> f32 {
+    if words {
+        return match t.pick(40) { 0 => 200 + t.pick(100), 1 => 5 + t.pick(20), _ => 1 + t.pick(3) }.to_f32()
+    }
+    let w = (1 + t.pick(1000)).to_f32() / 311.0
+    match style { 0 => (1 + t.pick(3)).to_f32(), 1 => w, _ => w * 1.0e6 }
+}
+
+/// Terms range from one row to almost all, and some fill a run of rows without a gap.
+priv fn random_model(mut t: std.Tape, words: bool) -> Model {
+    let rows = pick_rows(mut t)
+    let lengths: Vec<u32> = []
+    if words { for r in 0..rows { lengths.push((1 + t.pick(90)).to_u32()) } }
+    let style = t.pick(3)
+    let cells: Vec<Vec<(u32, f32)>> = []
+    for c in 0..1 + t.pick(7) {
+        let gap = match t.pick(4) { 0 => 1, 1 => 3, 2 => 40, _ => 3000 }
+        let list: Vec<(u32, f32)> = []
+        let row = t.pick(std.num.min(gap, rows.to_u64()))
+        let end = if gap == 1 { row + 600 } else { rows.to_u64() }
+        while row < std.num.min(end, rows.to_u64()) {
+            list.push((row.to_u32(), pick_weight(mut t, words, style)))
+            row += 1 + t.pick(gap)
+        }
+        cells.push(list)
+    }
+    Model { rows, lengths, cells }
+}
+
+priv fn index_of(m: Model) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // A section may start anywhere in a file.
+    out.push_str("before")
+    let b = lp.tindex.Builder.new(m.lengths, m.rows, mut out)
+    for t in 0..m.cells.len() { for (row, weight) in m.cells[t] { b.add(name(t), row, weight, mut out) } }
+    lp.tindex.Builder.finish(move b, mut out)
+    std.bytes.Bytes.from_vec(out.view_of()[6..].to_vec())
+}
+
+/// The specification: every row of `keep` that holds a term, scored by the formula in `Scoring`.
+priv fn full_scan(m: Model, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK) {
+    let order: Vec<u64> = []
+    for i in 0..terms.len { order.push(i) }
+    // Highest weight first, then by term: the order in which rounding is defined.
+    order.sort_by { a, b =>
+        let (x, y) = (terms[a].weight, terms[b].weight)
+        if x != y { if x > y { .Less } else { .Greater } }
+        else { std.slice.cmp(terms[a].term, terms[b].term) }
+    }
+    let sums: Vec<f32> = Vec.filled<f32>(m.rows.to_u64(), 0.0)
+    let held: Vec<bool> = Vec.filled<bool>(m.rows.to_u64(), false)
+    for i in order {
+        for t in 0..m.cells.len() {
+            if !std.bytes.eq(name(t), terms[i].term) { continue }
+            for (row, n) in m.cells[t] {
+                let r = row.to_u64()
+                sums[r] += match how {
+                    .Dot => terms[i].weight * n,
+                    .Bm25 { k1, b, mean_words } => terms[i].weight * (k1 + 1.0) / (1.0 + (k1 * (1.0 - b) + k1 * b / mean_words * m.lengths[r].to_f32()) * (1.0 / n)),
+                }
+                held[r] = true
+            }
+        }
+    }
+    for r in 0..m.rows { if held[r.to_u64()] && keep.has(r) { top.offer(lp.quant.Hit { dist: 0.0 - sums[r.to_u64()], unit: slot, row: r, exact: true }) } }
+}
+
+priv fn same_hits(a: lp.quant.TopK, b: lp.quant.TopK) -> bool {
+    let (x, y) = (a.sorted(), b.sorted())
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i].dist != y[i].dist || x[i].unit != y[i].unit || x[i].row != y[i].row { return false } }
+    true
+}
+
+priv fn random_terms(mut t: std.Tape, m: Model) -> Vec<lp.tindex.Term> {
+    let terms: Vec<lp.tindex.Term> = []
+    for i in 0..1 + t.pick(7) {
+        // Repeats, equal weights and terms that no row holds are all allowed.
+        let w = if t.bool() { 1.5f32 } else { t.pick(4000).to_f32() / 777.0 }
+        terms.push(lp.tindex.Term { term: name(t.pick(m.cells.len() + 1)), weight: w })
+    }
+    terms
+}
+
+priv fn random_keep(mut t: std.Tape, rows: u32) -> lp.rowset.RowSet {
+    if t.bool() { return lp.rowset.RowSet.full(rows) }
+    let s = lp.rowset.RowSet.empty(rows)
+    let gap = match t.pick(3) { 0 => 2, 1 => 50, _ => 1000 }
+    let r = t.pick(gap)
+    while r < rows.to_u64() {
+        s.set(r.to_u32())
+        r += 1 + t.pick(gap)
+    }
+    s
+}
+
+test "ranked search over several units equals scoring every row" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let words = t.bool()
+        let how = if words { lp.tindex.Scoring.Bm25 { k1: t.pick(30).to_f32() / 10.0, b: t.pick(11).to_f32() / 10.0, mean_words: 1.0 + t.pick(90).to_f32() } } else { lp.tindex.Scoring.Dot }
+        let k: u32 = match t.pick(3) { 0 => 1, 1 => 10, _ => 300 }
+        let fast = lp.quant.TopK.new(k)
+        let slow = lp.quant.TopK.new(k)
+        let scratch = lp.tindex.Scratch.new()
+        let first = random_model(mut t, words)
+        let terms = random_terms(mut t, first)
+        let good = true
+        for slot in 0..1 + t.pick(2).to_u32() {
+            let m = if slot == 0 { Model { rows: first.rows, lengths: first.lengths.clone(), cells: first.cells.clone() } } else { random_model(mut t, words) }
+            let keep = random_keep(mut t, m.rows)
+            let index = index_of(m)
+            good = good && (try lp.tindex.search(index, terms, how, keep, slot, mut fast, mut scratch)).is_ok()
+            full_scan(m, terms, how, keep, slot, mut slow)
+        }
+        good && same_hits(fast, slow)
+    }
+}
+
+test "select, holders and totals agree with the postings" {
+    verify.property(seed: 12, trials: 200) { mut t =>
+        let m = random_model(mut t, t.bool())
+        let index = index_of(m)
+        let terms = random_terms(mut t, m)
+        let any = lp.rowset.RowSet.empty(m.rows)
+        let all = lp.rowset.RowSet.empty(m.rows)
+        if (try lp.tindex.select(index, terms, false, mut any)).is_err() || (try lp.tindex.select(index, terms, true, mut all)).is_err() { return false }
+        let counts: Vec<u64> = Vec.filled<u64>(m.rows.to_u64(), 0u64)
+        for i in 0..terms.len() {
+            for c in 0..m.cells.len() { if std.bytes.eq(name(c), terms[i].term) { for (row, _) in m.cells[c] { counts[row.to_u64()] += 1 } } }
+        }
+        let good = true
+        for r in 0..m.rows { good = good && any.has(r) == (counts[r.to_u64()] > 0) && all.has(r) == (counts[r.to_u64()] == terms.len()) }
+        for c in 0..m.cells.len() { good = good && (lp.tindex.holders(index, name(c)) ?? 0).to_u64() == m.cells[c].len() }
+        let sum: u64 = 0
+        for i in 0..m.lengths.len() { sum += m.lengths[i].to_u64() }
+        let all_of = lp.tindex.totals(index) ?? lp.tindex.Totals { rows: 0, words: 0 }
+        good && (lp.tindex.holders(index, name(99)) ?? 1) == 0 && all_of.rows == m.rows.to_u64() && all_of.words == sum
+    }
+}
+
+/// Sends the rows of a unit to random places among `free`, and drops some.
+priv fn scatter(mut t: std.Tape, rows: u32, mut free: Vec<u32>) -> Vec<u32> {
+    let to: Vec<u32> = []
+    for r in 0..rows { to.push(if t.pick(5) == 0 || free.is_empty() { std.u32.MAX } else { free.pop() ?? 0 }) }
+    to
+}
+
+test "a merge writes the bytes of a fresh build" {
+    verify.property(seed: 14, trials: 150) { mut t =>
+        let words = t.bool()
+        let parts: Vec<Model> = []
+        let rows: u32 = 0
+        for i in 0..1 + t.pick(9) {
+            let m = random_model(mut t, words)
+            rows += m.rows
+            parts.push(m)
+        }
+        let free: Vec<u32> = []
+        for r in 0..rows { free.push(r) }
+        // In order, as in a table with no vector, or shuffled, as when rows move between clusters.
+        if t.bool() { free.reverse() } else { for i in 0..rows.to_u64() { free.swap(i, t.pick(rows.to_u64())) } }
+        let joined = Model { rows, lengths: if words { Vec.filled<u32>(rows.to_u64(), 0u32) } else { [] }, cells: Vec.filled<Vec<(u32, f32)>>(8, []) }
+        let indexes: Vec<std.bytes.Bytes> = []
+        let maps: Vec<Vec<u32>> = []
+        for m in parts {
+            let to = scatter(mut t, m.rows, mut free)
+            for r in 0..m.lengths.len() { if to[r] != std.u32.MAX { joined.lengths[to[r].to_u64()] = m.lengths[r] } }
+            for c in 0..m.cells.len() { for (row, w) in m.cells[c] { if to[row.to_u64()] != std.u32.MAX { joined.cells[c].push((to[row.to_u64()], w)) } } }
+            indexes.push(index_of(m))
+            maps.push(to)
+        }
+        for c in 0..8u64 { joined.cells[c].sort_by { a, b => std.Ord.cmp(a.0, b.0) } }
+        let inputs: Vec<lp.tindex.Part> = []
+        for i in 0..indexes.len() { inputs.push(lp.tindex.Part { index: indexes[i], to: maps[i] }) }
+        let out = std.bytes.Bytes.new()
+        (try lp.tindex.merge(inputs, rows, mut out)).is_ok() && std.bytes.eq(out, index_of(joined))
+    }
+}
+
+/// Runs everything that reads an index. The answers may be wrong or errors, but nothing may trap.
+priv fn read_all(index: [u8], rows: u32, terms: [lp.tindex.Term], how: lp.tindex.Scoring, to: [u32], mut s: lp.tindex.Scratch, mut top: lp.quant.TopK, mut out: lp.rowset.RowSet) -> u64 {
+    top.clear()
+    let keep = lp.rowset.RowSet.full(rows)
+    let _ = try lp.tindex.search(index, terms, how, keep, 0, mut top, mut s)
+    let _ = try lp.tindex.select(index, terms, true, mut out)
+    let _ = try lp.tindex.merge([lp.tindex.Part { index, to }], rows, mut std.bytes.Bytes.new())
+    let held = if (try lp.tindex.totals(index)) is .Ok(t) { t.rows } else { 0 }
+    held + (lp.tindex.holders(index, name(0)) ?? 0).to_u64()
+}
+
+/// Every value of every byte, every 8 bytes set to ones, and every shorter length, of a small index with
+/// listed and mapped blocks. Counts and sparse weights each come in one byte and in four.
+test "damaged bytes never trap" { for words in [true, false] { for wide in [true, false] { damage(words, wide) } } }
+priv fn damage(words: bool, wide: bool) {
+    let m = Model { rows: 70, lengths: [], cells: [[], []] }
+    let to: Vec<u32> = []
+    for r in 0..m.rows {
+        to.push(r)
+        if words { m.lengths.push(5 + r % 7) }
+        let w = if wide { 300.5f32 } else { 1.0 }
+        if r % 3 == 0 { m.cells[0].push((r, w)) }
+        if r % 30 == 5 { m.cells[1].push((r, w)) }
+    }
+    let how = if words { lp.tindex.Scoring.Bm25 { k1: 1.2, b: 0.75, mean_words: 8.0 } } else { lp.tindex.Scoring.Dot }
+    let terms: Vec<lp.tindex.Term> = [lp.tindex.Term { term: name(0), weight: 1.0 }, lp.tindex.Term { term: name(1), weight: 2.0 }]
+    let s = lp.tindex.Scratch.new()
+    let top = lp.quant.TopK.new(5)
+    let out = lp.rowset.RowSet.empty(m.rows)
+    let index = index_of(m)
+    assert read_all(index, m.rows, terms, how, to, mut s, mut top, mut out) == 70 + 24
+    for at in 0..index.len() {
+        let old = index.byte(at)
+        for v in 0..256u64 {
+            index.set(at, v.to_u8())
+            let _ = read_all(index, m.rows, terms, how, to, mut s, mut top, mut out)
+        }
+        index.set(at, old)
+    }
+    for at in 0..index.len() - 8 {
+        let old = std.bytes.load_u64_le(index, at)
+        index.put_u64_le(at, std.u64.MAX)
+        let _ = read_all(index, m.rows, terms, how, to, mut s, mut top, mut out)
+        index.put_u64_le(at, old)
+    }
+    for n in 0..index.len() { let _ = read_all(index.view_of()[0..n], m.rows, terms, how, to, mut s, mut top, mut out) }
+}
+
+@budget(max_heap_allocs: 0) priv fn warm_search(index: [u8], terms: [lp.tindex.Term], keep: lp.rowset.RowSet, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch) -> bool {
+    top.clear()
+    (try lp.tindex.search(index, terms, .Bm25 { k1: 1.2, b: 0.75, mean_words: 30.0 }, keep, 0, mut top, mut s)).is_ok()
+}
+
+/// Small and large units in turn, with few hits and with so many that a search takes several rounds.
+test "a search with used memory does not allocate" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for k in [10u32, 20000] {
+        let top = lp.quant.TopK.new(k)
+        let s = lp.tindex.Scratch.new()
+        let models: Vec<Model> = []
+        for i in 0..4 { models.push(random_model(mut t, true)) }
+        let terms = random_terms(mut t, models[0])
+        for warm in [false, true] {
+            for m in models {
+                let index = index_of(m)
+                let keep = lp.rowset.RowSet.full(m.rows)
+                if warm { assert warm_search(index, terms, keep, mut top, mut s) }
+                else {
+                    top.clear()
+                    lp.tindex.search(index, terms, .Bm25 { k1: 1.2, b: 0.75, mean_words: 30.0 }, keep, 0, mut top, mut s)?
+                }
+            }
+        }
+    }
+}
+
+test "wrong calls fail with a reason" {
+    let m = Model { rows: 3, lengths: [4, 5, 6], cells: [[(0, 1.0), (2, 2.0)]] }
+    let index = index_of(m)
+    let terms: Vec<lp.tindex.Term> = [lp.tindex.Term { term: name(0), weight: 1.0 }]
+    let top = lp.quant.TopK.new(2)
+    let keep = lp.rowset.RowSet.full(3)
+    let s = lp.tindex.Scratch.new()
+    assert (try lp.tindex.search(index, terms, .Dot, keep, 0, mut top, mut s)) is .Err(_)
+    assert (try lp.tindex.search(index, terms, .Bm25 { k1: 1.2, b: 0.75, mean_words: 0.0 }, keep, 0, mut top, mut s)) is .Err(_)
+    assert (try lp.tindex.search(index, terms, .Bm25 { k1: 1.2, b: 0.75, mean_words: 5.0 }, lp.rowset.RowSet.full(4), 0, mut top, mut s)) is .Err(_)
+    assert top.sorted().is_empty()
+    assert (lp.tindex.search(index, [], .Bm25 { k1: 1.2, b: 0.75, mean_words: 5.0 }, keep, 0, mut top, mut s)?) == 0
+}
+
+priv fn split(text: str) -> str { std.text.join(lp.tindex.words(text), "|") }
+
+test "words" {
+    assert split("The quick, BROWN fox!") == "the|quick|brown|fox"
+    assert split("") == "" && split(" ... -- ") == ""
+    assert split("don't 'quoted' dogs' it’s") == "don't|quoted|dogs|it's"
+    assert split("pi is 3.14, or 1,000.5. v2.0x a.b") == "pi|is|3.14|or|1,000.5|v2.0x|a|b"
+    assert split("snake_case x86_64 e-mail") == "snake_case|x86_64|e|mail"
+    assert split("Straße ÉCOLE Ωmega Привет") == "straße|école|ωmega|привет"
+    assert split("cafe\u{301}s") == "cafe\u{301}s"
+    assert split("東京タワー2024 ひらがな") == "東|京|タワー2024|ひ|ら|が|な"
+}
+
+test "a very long run becomes bounded terms" {
+    let long = ""
+    for i in 0..1000u64 { long.push("ab") }
+    let total: u64 = 0
+    for w in lp.tindex.words(long) {
+        assert w.len() <= 256
+        total += w.len()
+    }
+    assert total == 2000
+    // One of these marks counts as a letter by itself, the other does not.
+    for mark in ["\u{301}", "\u{345}"] {
+        let marks = "z"
+        for i in 0..90000u64 { marks.push(mark) }
+        let found = lp.tindex.words(marks)
+        assert found.len() == 1 && found[0].len() <= 256
+    }
+}

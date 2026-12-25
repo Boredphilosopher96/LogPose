@@ -155,19 +155,20 @@ priv layer ModelRows(m: view ModelVersion): Rows needs { lp.kern.Ahead } {
             for i in 0..terms.len { if w.view_of().any({ x => std.slice.eq<u8>(x, terms[i].term) }) { holders[i] += 1 } }
         }
     }
-    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u64 fails { lp.types.Error } {
+    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch) -> u64 fails { lp.types.Error } {
+        let _ = s
         let n = 0u64
         let .Bm25 { k1, b, mean_words } = how else { return 0 }
         for r in 0..keep.rows() {
             if !keep.has(r) { continue }
             let w = words_in(m.units[slot.to_u64()].rows[r.to_u64()][place_of(m.schema, field)])
-            let s = 0.0f32
+            let sum = 0.0f32
             for t in terms {
                 let c = 0.0f32
                 for x in w { if std.slice.eq<u8>(x, t.term) { c += 1.0 } }
-                s += t.weight * c * (k1 + 1.0) / (c + k1 * (1.0 - b + b * w.len().to_f32() / mean_words))
+                sum += t.weight * c * (k1 + 1.0) / (c + k1 * (1.0 - b + b * w.len().to_f32() / mean_words))
             }
-            if s > 0.0 { n += 1; let _ = top.offer(lp.quant.Hit { dist: -s, unit: slot, row: r, exact: true }) }
+            if sum > 0.0 { n += 1; let _ = top.offer(lp.quant.Hit { dist: -sum, unit: slot, row: r, exact: true }) }
         }
         n
     }

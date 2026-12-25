@@ -77,7 +77,9 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - A row's score does not depend on which unit holds it: the query sums `totals` and `holders` over all units first.
 - `words` is one function for writes and queries, and its output is part of the file format.
 - The term of a sparse dimension is its number as 4 big-endian bytes, in units and in queries.
-- Proof: compare with a scorer that visits every row, on random text and random sparse vectors.
+- Stored weights are finite and above zero, and query weights are not negative. `lp.codec` refuses other sparse vectors, on the way in and on the way out.
+- `merge` copies postings, so the text is never split again. It writes the same bytes as `build` on the rows that are left.
+- Proof: compare with a scorer that visits every row, on random words and random sparse vectors.
 
 ### keymap
 
@@ -108,7 +110,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 - Rows are in (node, key) order, or key order without a vector field. The node is that of the first vector field, where a node is one contiguous row range. Any other vector field files its rows in an order of its own, and `node_rows` then gives places in that order and not rows.
 - `build` files every row under `ROOT`. A row without a vector stays there, and no scan returns it.
-- After a merge to a path, what was already written is no longer in memory: row blocks, vectors and codes. Open the file again to choose what to hold.
+- After a merge to a path, what was already written is no longer in memory: row blocks, vectors, codes and scored indexes. Open the file again to choose what to hold.
 - A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
 - `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that `check_json` takes its JSON, before the row is logged.
 - When `persist` or `merge` fails, the caller removes the file.
