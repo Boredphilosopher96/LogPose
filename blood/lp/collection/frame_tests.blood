@@ -15,7 +15,7 @@ test "values and schemas read back, and cut bytes fail instead of trapping" {
     for n in 0..b.len() {
         let cut = std.bytes.Reader.new(b.view_of()[0..n])
         let failed = false
-        for _i in 0..row.len() { if !failed { let _ = take_value(mut cut) catch { lp.types.Error.Corrupt { .. } => { failed = true; .Null }, _ => .Null } } }
+        for _i in 0..row.len() { if !failed { let _ = take_value(mut cut) catch { lp.types.Error.Corrupt { .. } => { failed = true; .Null }, _ => ? } } }
         assert failed
     }
     let s = two_fields()
