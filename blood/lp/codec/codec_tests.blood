@@ -175,13 +175,72 @@ test "a damaged page fails or answers, but never traps" {
 test "values that a page cannot hold are refused and leave the output alone" {
     let bad: Vec<Vec<lp.types.Value>> = [
         [.F64(0.0 / 0.0)], [.Vector([1.0f32])], [.I64(1), .Time(1)], [.List([.List([])])], [.List([.F64(0.0 / 0.0)])],
-        [.Sparse { dims: [1u32], weights: [] }], Vec.filled<lp.types.Value>(1025, .Null),
+        [.Sparse { dims: [1u32], weights: [] }], [.Sparse { dims: [1u32], weights: [0.0f32 / 0.0f32] }], Vec.filled<lp.types.Value>(1025, .Null),
     ]
     for values in bad {
         let out = std.bytes.Bytes.new()
         assert (try lp.codec.encode(values, mut out)) is .Err(.Invalid { .. })
         assert out.is_empty()
     }
+}
+
+test "numbers of every bit width read back and compare" {
+    for width in 1u64..=64 {
+        let top = std.u64.MAX >> (64 - width)
+        let values: Vec<lp.types.Value> = []
+        // Distinct enough that a dictionary is never smaller.
+        for i in 0..1024u64 { values.push(.I64(((if i == 0 { 0u64 } else if i == 1 { top } else { i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - width) }) ^ (1u64 << 63)).to_i64())) }
+        let page = encoded(values)?
+        assert page.byte(0) == if width <= 56 { 1u8 } else { 0u8 }
+        for i in 0..values.len() { assert same(lp.codec.get(page, i.to_u32())?, values[i]) }
+        for op in OPS {
+            let got = lp.rowset.RowSet.empty(1024)
+            lp.codec.select(page, op, values[500], 0, mut got)?
+            for i in 0..values.len() { assert got.has(i.to_u32()) == matches(values[i], op, values[500]) }
+        }
+    }
+}
+
+test "strings of 64 KiB together switch to longer offsets" {
+    for total in [65_534u64, 65_535, 65_536, 65_537, 200_000] {
+        for each in [1u64, 200] {
+            // `each` 1 stays plain; 200 repeats of two strings make a dictionary.
+            let long = std.bytes.Bytes.zeroed(total - 1)
+            let values: Vec<lp.types.Value> = []
+            for i in 0..each { values.push(.Bytes([1u8])); values.push(.Bytes(long.view_of().to_vec())) }
+            let page = encoded(values)?
+            assert page.byte(0) == if each == 1 { 0u8 } else { 2u8 }
+            for i in 0..values.len() { assert same(lp.codec.get(page, i.to_u32())?, values[i]) }
+        }
+    }
+}
+
+test "misuse is Invalid, and a number that no encoder writes is Corrupt" {
+    let out = lp.rowset.RowSet.empty(100)
+    let ints = encoded([.I64(1), .I64(5), .I64(900)])?
+    assert (try lp.codec.select(ints, .Eq, .I64(1), 98, mut out)) is .Err(.Invalid { .. })
+    assert (try lp.codec.select(ints, .Eq, .Time(1), 0, mut out)) is .Err(.Invalid { .. })
+    assert (try lp.codec.select(ints, .Eq, .Null, 0, mut out)) is .Err(.Invalid { .. })
+    assert (try lp.codec.select(encoded([.Json("1")])?, .Eq, .Json("1"), 0, mut out)) is .Err(.Invalid { .. })
+
+    // Three names need two bits, so code 3 is free.
+    let names: Vec<lp.types.Value> = []
+    for i in 0..99 { names.push(.Str("name number ${i % 3}")) }
+    let dict = encoded(names)?
+    assert dict.byte(0) == 2
+    dict.set(16, 0xffu8)
+    assert (try lp.codec.get(dict, 0)) is .Err(.Corrupt { .. })
+    assert (try lp.codec.select(dict, .Ne, names[0], 0, mut out)) is .Err(.Corrupt { .. })
+
+    // Distances that run past the largest word.
+    ints.put_u64_le(8, std.u64.MAX)
+    assert (try lp.codec.get(ints, 2)) is .Err(.Corrupt { .. })
+    assert (try lp.codec.select(ints, .Ne, .I64(std.i64.MAX), 0, mut out)) is .Err(.Corrupt { .. })
+
+    let yes = encoded([.Bool(true)])?
+    yes.set(8, 2u8)
+    assert (try lp.codec.get(yes, 0)) is .Err(.Corrupt { .. })
+    assert out.count() == 0
 }
 
 @budget(max_heap_allocs: 0) priv fn hot_select(page: [u8], arg: lp.types.Value, mut out: lp.rowset.RowSet) fails { lp.types.Error } {

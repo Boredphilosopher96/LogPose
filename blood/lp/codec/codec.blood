@@ -7,13 +7,15 @@
 /// | --- | --- | --- |
 /// | `Plain` | 8 bytes each | end offsets, then the bytes |
 /// | `Packed` | distance from the smallest, in `width` bits | not used |
-/// | `Dict` | sorted distinct words, then a code of `width` bits per row | sorted distinct strings, then codes |
+/// | `Dict` | sorted distinct words, then a code of `width` bits per row | codes, then the sorted distinct strings as in `Plain` |
 /// | `Const` | the one word, in the header | the one string |
 ///
 /// Dictionaries are sorted, so every comparison becomes a range of codes, and one loop scans them all.
 ///
 /// Bytes, little-endian: a header of 16, a bitmap of the rows that are not null (left out when none is),
 /// then the encoding's part. Header: encoding, tag, rows `u16`, width, flags, distinct `u16`, base `u64`.
+/// For words, base is the smallest word (`Packed`) or the only one (`Const`). For strings in `Plain` and
+/// `Dict`, it is their total length. A field that an encoding does not use is zero.
 /// End offsets are 2 bytes each when the strings are shorter than 64 KiB together, otherwise 4. Packed
 /// numbers are followed by 8 zero bytes, so that each can be read with one 8-byte load.
 namespace lp.codec
@@ -80,11 +82,11 @@ pub fn select(page: [u8], op: lp.types.Cmp, arg: lp.types.Value, first: u32, mut
         let range = word_range(op, if zero { SIGN - 1 } else { w }, if zero { SIGN } else { w })
         match p.encoding {
             .Const => put_all(p, first, (range is .Some(s) && p.base >= s.lo && p.base <= s.hi) != ne, mut out),
-            .Plain => scan(p, p.body, 64, range, ne, first, mut out),
-            .Packed => scan(p, p.codes, p.width, range.and_then() { move s => below_base(s, p.base) }, ne, first, mut out),
+            .Plain => scan(p, p.body, 64, std.u64.MAX, range, ne, first, mut out)?,
+            .Packed => scan(p, p.codes, p.width, std.u64.MAX - p.base, range.and_then() { move s => below_base(s, p.base) }, ne, first, mut out)?,
             .Dict => {
                 let codes: Option<Span> = if range is .Some(s) { span(words_below(p, s.lo, false), words_below(p, s.hi, true)) } else { .None }
-                scan(p, p.codes, p.width, codes, ne, first, mut out)
+                scan(p, p.codes, p.width, p.count - 1, codes, ne, first, mut out)?
             },
         }
         return
@@ -102,7 +104,7 @@ pub fn select(page: [u8], op: lp.types.Cmp, arg: lp.types.Value, first: u32, mut
                 .Gt => span(up_to, p.count),
                 .Ge => span(below, p.count),
             }
-            scan(p, p.codes, p.width, codes, ne, first, mut out)
+            scan(p, p.codes, p.width, p.count - 1, codes, ne, first, mut out)?
         },
         _ => {
             for r in 0..p.rows {
@@ -126,7 +128,7 @@ priv const SPARSE: u8 = 9
 
 priv const HEADER: u64 = 16
 priv const HAS_NULLS: u8 = 1
-/// Wider numbers do not fit one 8-byte load at every bit offset.
+/// A number must fit one 8-byte load at every bit offset.
 priv const MAX_PACKED: u64 = 56
 priv const SIGN: u64 = 0x8000_0000_0000_0000
 
@@ -177,7 +179,10 @@ priv fn put_bytes(v: lp.types.Value, mut out: std.bytes.Bytes) fails { lp.types.
         .Sparse { dims, weights } => {
             if dims.len() != weights.len() { fail .Invalid { why: "a sparse vector needs one weight per dimension" } }
             for i in 0..dims.len() { out.push_u32_le(dims[i]) }
-            for i in 0..weights.len() { out.push_u32_le(weights[i].to_bits()) }
+            for i in 0..weights.len() {
+                if weights[i].is_nan() { fail .Invalid { why: "NaN is not a value" } }
+                out.push_u32_le(weights[i].to_bits())
+            }
         },
         .List(items) => {
             for i in 0..items.len() {
@@ -413,6 +418,7 @@ priv fn open(b: [u8]) -> Page from { b } fails { lp.types.Error } {
     let base = std.bytes.load_u64_le(b, 8)
     if tag > SPARSE || rows > PAGE_ROWS || b[5] > HAS_NULLS || count > rows { fail corrupt("header") }
     if tag == NULL && encoding != .Const { fail corrupt("header") }
+    if encoding == .Dict && count == 0 { fail corrupt("header") }
     let bitmap = if b[5] == HAS_NULLS { (rows + 63) / 64 * 8 } else { 0u64 }
     if b.len - HEADER < bitmap { fail corrupt("length") }
     let present = b[HEADER..HEADER + bitmap]
@@ -516,8 +522,9 @@ priv fn put_all(p: Page, first: u32, yes: bool, mut out: lp.rowset.RowSet) {
         at += 64
     }
 }
-/// Sets the rows whose number in `nums` is in `s`, or with `not` those whose number is not.
-priv fn scan(p: Page, nums: [u8], width: u64, wanted: Option<Span>, not: bool, first: u32, mut out: lp.rowset.RowSet) {
+/// Sets the rows whose number in `nums` is in `wanted`, or with `not` those whose number is not. A packed
+/// number above `most` is damage.
+priv fn scan(p: Page, nums: [u8], width: u64, most: u64, wanted: Option<Span>, not: bool, first: u32, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
     let .Some(s) = wanted else {
         put_all(p, first, not, mut out)
         return
@@ -526,7 +533,7 @@ priv fn scan(p: Page, nums: [u8], width: u64, wanted: Option<Span>, not: bool, f
     let at: u64 = 0
     while at < p.rows {
         let n = std.num.min(64u64, p.rows - at)
-        let hits = if width == 64 { hits_plain(nums, at, n, s) } else { hits_packed(nums, width, at, n, s) }
+        let hits = if width == 64 { hits_plain(nums, at, n, s) } else { hits_packed(nums, width, most, at, n, s)? }
         out.or_bits(first + at.to_u32(), (hits ^ flip) & live(p, at))
         at += 64
     }
@@ -537,9 +544,15 @@ priv fn scan(p: Page, nums: [u8], width: u64, wanted: Option<Span>, not: bool, f
     for i in 0..n { hits = hits | (if std.bytes.load_u64_le(nums, (at + i) * 8) - s.lo <= wide { 1u64 } else { 0u64 }) << i }
     hits
 }
-@overflow(wrap) priv fn hits_packed(nums: [u8], width: u64, at: u64, n: u64, s: Span) -> u64 {
+@overflow(wrap) priv fn hits_packed(nums: [u8], width: u64, most: u64, at: u64, n: u64, s: Span) -> u64 fails { lp.types.Error } {
     let hits: u64 = 0
     let wide = s.hi - s.lo
-    for i in 0..n { hits = hits | (if unpack(nums, width, at + i) - s.lo <= wide { 1u64 } else { 0u64 }) << i }
+    let top: u64 = 0
+    for i in 0..n {
+        let x = unpack(nums, width, at + i)
+        top = if x > top { x } else { top }
+        hits = hits | (if x - s.lo <= wide { 1u64 } else { 0u64 }) << i
+    }
+    if top > most { fail corrupt("number") }
     hits
 }
