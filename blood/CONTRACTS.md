@@ -46,7 +46,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - Kernel and twin agree exactly for integers, and within 4 units in the last place per 256 dimensions for floats.
 - Results are the same bits on every CPU target, so codes from two machines can be merged.
 - Distances are on one scale everywhere, smaller is nearer: squared L2, `1 - cos`, `-dot`. This holds for `quant.exact`, `Hit.dist`, `TopK.bound` and the router's `Step.key`.
-- A code depends only on (spec, centroid, vector). So a copied code equals a re-encoded one, byte for byte. `copy_row` moves one row's codes between nodes with the same centroid, wherever the row sits in its block.
+- A code depends only on (spec, centroid, vector). So a copied code equals a re-encoded one, byte for byte. `copy_row` copies one row's codes to any place of another node with the same centroid.
 - `Query.aim` takes the plain centroid, as `Router.centroid` returns it. The lookup table does not depend on the node, so aiming costs one distance and no allocation. `Query.set` and `TopK.clear` reuse memory between queries.
 - `encode` and `Query` scale cosine vectors to unit length themselves.
 - `scan_block` drops a row only when its lower bound passes `top.bound()`. On random unit vectors the bound fails for fewer than 1 row in 1,000.
@@ -104,9 +104,11 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 ### unit
 
-- Rows are in (node, key) order, or key order without a vector field. A node is one contiguous row range, starting at any row. Its code blocks count from that start, and only its last block is padded.
+- Rows are in (node, key) order, or key order without a vector field. The node is that of the first vector field, where a node is one contiguous row range. Any other vector field files its rows in an order of its own, and `node_rows` then gives places in that order and not rows.
+- `build` files every row under `ROOT`. A row without a vector stays there, and no scan returns it.
+- After a merge to a path, what was already written is no longer in memory: row blocks, vectors and codes. Open the file again to choose what to hold.
 - A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
-- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that its JSON parses, before the row is logged.
+- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that `check_json` takes its JSON, before the row is logged.
 - When `persist` or `merge` fails, the caller removes the file.
 - Every byte read from a file is checked first, a 4 KiB page at a time, so part of a section can be read on its own.
 - `merge` keeps exactly the live rows, with the same values. `to` maps each input row to its new place or to `DROPPED`.
