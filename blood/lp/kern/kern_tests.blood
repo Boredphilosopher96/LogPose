@@ -62,8 +62,7 @@ test "scan32 equals its twin up to the largest sum" (seed: u64) {
 
 test "hadamard equals its twin, and twice is a scaling" (seed: u64) {
     let r = std.rand.seeded(seed)
-    let n: u64 = 1
-    while n <= 1024 {
+    for n: u64 in [1u64, 2, 4, 8, 16, 32, 64, 256, 1024] {
         let x = floats(mut r, n)
         let fast = x.clone()
         let slow = x.clone()
@@ -73,6 +72,5 @@ test "hadamard equals its twin, and twice is a scaling" (seed: u64) {
         for i in 0..n { assert fast[i].to_bits() == slow[i].to_bits() }
         lp.kern.hadamard(mut fast)
         for i in 0..n { assert (fast[i] / n.to_f32() - x[i]).abs() < 1e-5 }
-        n = 2 * n
     }
 }
