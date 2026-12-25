@@ -70,33 +70,9 @@ pub fn scalar_dot(a: [f32], b: [f32]) -> f32 requires a.len == b.len {
     s
 }
 
-/// Dot product of unsigned and signed bytes. Fast only when `BLOOD_CPU` names a CPU with VNNI.
-@overflow(wrap)
-pub fn dot_u8i8(a: [u8], b: [i8]) -> i32 requires a.len == b.len {
-    let s0 = std.simd.i32x16.splat(0)
-    let s1 = s0
-    let i: u64 = 0
-    while i + 128 <= a.len {
-        s0 = std.simd.u8x64.usdot(s0, std.simd.u8x64.load_slice(a, i), std.simd.i8x64.load_slice(b, i))
-        s1 = std.simd.u8x64.usdot(s1, std.simd.u8x64.load_slice(a, i + 64), std.simd.i8x64.load_slice(b, i + 64))
-        i += 128
-    }
-    let s = (s0 + s1).reduce_add()
-    while i < a.len {
-        s += a[i].to_i32() * b[i].to_i32()
-        i += 1
-    }
-    s
-}
-
-pub fn scalar_dot_u8i8(a: [u8], b: [i8]) -> i32 requires a.len == b.len {
-    let s: i32 = 0
-    for i in 0..a.len { s += a[i].to_i32() * b[i].to_i32() }
-    s
-}
-
 /// Dot product of packed 4-bit numbers and signed bytes. In each run of 64 bytes, byte `i` holds
 /// number `i` in its low half and number `64 + i` in its high half, so a run unpacks in two steps.
+/// Fast only when `BLOOD_CPU` names a CPU with VNNI.
 @overflow(wrap)
 pub fn dot_u4i8(a: [u8], b: [i8]) -> i32 requires a.len % 64 == 0 && b.len == 2 * a.len {
     let s0 = std.simd.i32x16.splat(0)

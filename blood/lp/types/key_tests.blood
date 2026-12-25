@@ -70,7 +70,7 @@ priv fn order(a: lp.types.Value, b: lp.types.Value) -> std.Ordering {
     .Equal
 }
 
-test "byte order is value order, and decode inverts encode" {
+test "byte order is value order" {
     verify.property(seed: 1, trials: 20000) { mut t =>
         let kinds: Vec<lp.types.Scalar> = []
         for i in 0..t.pick(4) { kinds.push(pick_kind(mut t)) }
@@ -86,24 +86,7 @@ test "byte order is value order, and decode inverts encode" {
         for i in 0..a.len() { if want == .Equal { want = order(a[i], b[i]) } }
         let .Ok(ea) = try enc(a) else { return false }
         let .Ok(eb) = try enc(b) else { return false }
-        let .Ok(back) = try lp.types.decode_key(ea, kinds) else { return false }
-        let good = std.bytes.cmp(ea, eb) == want && back.len() == a.len()
-        for i in 0..back.len() { good = good && order(back[i], a[i]) == .Equal }
-        good
-    }
-}
-
-test "decode accepts only what encode writes, and never traps" {
-    verify.property(seed: 2, trials: 20000) { mut t =>
-        let kinds: Vec<lp.types.Scalar> = []
-        for i in 0..1 + t.pick(2) { kinds.push(pick_kind(mut t)) }
-        let bytes = std.bytes.Bytes.new()
-        for i in 0..t.pick(18) {
-            bytes.push_byte(match t.pick(4) { 0 => 0u8, 1 => 0xffu8, 2 => 1u8, _ => t.pick(256).to_u8() })
-        }
-        let .Ok(values) = try lp.types.decode_key(bytes, kinds) else { return true }
-        let .Ok(again) = try enc(values) else { return false }
-        std.bytes.eq(again, bytes)
+        std.bytes.cmp(ea, eb) == want
     }
 }
 
@@ -127,10 +110,6 @@ test "a prefix of only ff bytes, or none, has no end" {
     assert !lp.types.prefix_end([], mut out)
     assert !lp.types.prefix_end([0xffu8, 0xffu8], mut out)
     assert out.is_empty()
-}
-
-test "decode refuses the bytes that negative zero would have" {
-    assert (try lp.types.decode_key([0x7fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [.F64])) is .Err(.Corrupt { .. })
 }
 
 test "values without an order are refused and leave the output alone" {

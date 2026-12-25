@@ -31,13 +31,8 @@ test "float kernels agree with their twins at every length" (seed: u64) {
     }
 }
 
-test "integer kernels equal their twins" (seed: u64) {
+test "the integer kernel equals its twin" (seed: u64) {
     let r = std.rand.seeded(seed)
-    for n in 0..300u64 {
-        let a = bytes(mut r, n)
-        let b = signed(mut r, n)
-        assert lp.kern.dot_u8i8(a, b) == lp.kern.scalar_dot_u8i8(a, b)
-    }
     for k in 0..9u64 {
         let a = bytes(mut r, 64 * k)
         let b = signed(mut r, 128 * k)
