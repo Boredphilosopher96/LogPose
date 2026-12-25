@@ -243,19 +243,24 @@ priv fn score_matches(v: lp.collection.Version, keep: [lp.rowset.RowSet], field:
 
 /// Recall by `beta` on the reference run in CONTRACTS.md, for a field that was not calibrated yet.
 priv const REFERENCE: [(f32, f32); 4] = [(0.884, 0.0), (0.944, 0.05), (0.982, 0.1), (0.997, 0.2)]
-/// The `beta` for a recall, on the line between the two nearest measurements, or the widest measured when
-/// none reached the recall. None asks to compare every match.
+/// The `beta` for a recall, or None to compare every match. Calibration asks with stored rows, and real
+/// queries lie further from the rows than those do from each other. So it can only widen the search that
+/// the reference run needed.
 priv fn beta_for(betas: [Beta], field: lp.types.FieldId, recall: f32) -> Option<f32> {
     if recall >= 1.0 { return .None }
     let known = [(b.recall, b.beta) for b in betas if b.field == field]
-    if known.is_empty() { for r in REFERENCE { known.push(r) } }
+    let least = beta_on(REFERENCE, recall)
+    .Some(if known.is_empty() { least } else { std.f32.max(least, beta_on(known, recall)) })
+}
+/// The `beta` on the line between the two nearest measurements, or the widest when none reached the recall.
+priv fn beta_on(known: [(f32, f32)], recall: f32) -> f32 {
     let low = known[0]
-    if recall <= low.0 { return .Some(low.1) }
+    if recall <= low.0 { return low.1 }
     for b in known {
-        if recall <= b.0 { return .Some(low.1 + (b.1 - low.1) * (recall - low.0) / (b.0 - low.0)) }
+        if recall <= b.0 { return low.1 + (b.1 - low.1) * (recall - low.0) / (b.0 - low.0) }
         low = b
     }
-    .Some(low.1)
+    low.1
 }
 
 /// The betas `calibrate` tries.

@@ -130,6 +130,17 @@ test "a range of keys gives what the whole filter gives, and reads little" (seed
                 q.after = move page.next
             }
             assert got == want
+            // A page that holds every match reads its fields another way than one that is cut short.
+            if want.len() > 1 {
+                q.after = .None
+                q.fields = [PRICE, ID, NAME]
+                q.limit = want.len().to_u32()
+                let all = run(v, [], q)?
+                q.limit -= 1
+                let most = run(v, [], q)?
+                assert all.next is .None && most.next is .Some(_) && all.rows.len() == most.rows.len() + 1
+                for i in 0..most.rows.len() { assert "${all.rows[i].values}" == "${most.rows[i].values}" }
+            }
         }
         let page = run(v, [], ask(.Compare { field: TENANT, path: "", op: .Eq, value: .Str("a") }, 5))?
         assert told(page)?.access is .KeyOrder && told(page)?.matches <= 4 * 6
@@ -393,5 +404,7 @@ test "a recall between two measurements lies between their betas" {
     assert (between - 0.2).abs() < 1.0e-5
     assert (beta_for(known, PLACE, 0.1) ?? 0.0) == 0.1
     assert (beta_for(known, PLACE, 0.99) ?? 0.0) == 0.3 && beta_for(known, PLACE, 1.0) is .None
-    assert (beta_for([], PLACE, 0.944) ?? 0.0) == 0.05
+    // Easy samples never narrow the search below the reference run.
+    let easy = [Beta { field: PLACE, recall: 1.0, beta: 0.0 }]
+    assert (beta_for([], PLACE, 0.944) ?? 0.0) == 0.05 && (beta_for(easy, PLACE, 0.944) ?? 0.0) == 0.05
 }

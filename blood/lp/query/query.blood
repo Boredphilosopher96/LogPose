@@ -77,8 +77,8 @@ priv fn answer(v: lp.collection.Version, betas: [Beta], q: Query) -> (Page, Expl
         }
     }
     if q.rank.is_empty() {
-        let (found, next) = in_order(v, q, mut t)?
-        return (Page { seq: v.seq, rows: fetch(v, found, q.fields)?, next, explain: .None }, t)
+        let (rows, next) = in_order(v, q, mut t)?
+        return (Page { seq: v.seq, rows: move rows, next, explain: .None }, t)
     }
     let found = ranked(v, betas, q, mut t)?
     (Page { seq: v.seq, rows: fetch(v, found, q.fields)?, next: .None, explain: .None }, t)
