@@ -23,7 +23,7 @@ priv const EMFILE: i32 = 24
 priv const EFBIG: i32 = 27
 priv const AT_EMPTY_PATH: i32 = 0x1000
 priv const STATX_INO: u32 = 0x100
-/// The longest read that goes through the page cache.
+/// A call whose reads are all this long at most goes through the page cache.
 priv const SMALL: u32 = 65536
 /// POSIX_FADV_RANDOM: the kernel reads no more than it is asked for.
 priv const ADVICE: i32 = 1
@@ -161,7 +161,27 @@ priv fn drain(mut l: Lane, mut out: std.bytes.Bytes) needs { Sys } fails { Fault
         let _ = Sys.load(mut out.slice_mut(at, at + s.len), s.buf, s.len)
     }
 }
+/// Reads through the page cache, straight into `out`.
+priv fn read_small(t: Table, mut l: Lane, reads: [lp.disk.Read], mut out: std.bytes.Bytes) needs { Sys } fails { Fault } {
+    let was = out.len()
+    let total: u64 = 0
+    for r in reads { total += r.len.to_u64() }
+    out.resize(was + total, 0)
+    // Copying nothing returns the address of the bytes. They stay in place, because `run` ends every request.
+    let to = Sys.load(mut out.slice_mut(was, was + total), l.buf, 0)
+    for r in reads {
+        let f = t.get(r.file)?
+        if r.at > MAX || r.len == 0 && r.at > size(t, r.file)? { fail Fault { code: ENDED, file: f.n, at: r.at } }
+        if r.len == 0 { continue }
+        if l.pieces.len() == DEPTH.to_u64() { run(mut l, OP_READ)?; l.pieces.clear() }
+        let len = r.len.to_u64()
+        l.pieces.push(Piece { fd: f.plain, plain: f.plain, off: r.at, buf: to, len, need: len, file: f.n })
+        to += len
+    }
+    run(mut l, OP_READ)?
+}
 priv fn read_many(t: Table, mut l: Lane, reads: [lp.disk.Read], mut out: std.bytes.Bytes) needs { Sys } fails { Fault } {
+    if reads.all({ r => r.len <= SMALL }) { return read_small(t, mut l, reads, mut out)? }
     for r in reads {
         let f = t.get(r.file)?
         if r.at > MAX || r.len == 0 && r.at > size(t, r.file)? { fail Fault { code: ENDED, file: f.n, at: r.at } }
@@ -185,7 +205,7 @@ priv fn read_many(t: Table, mut l: Lane, reads: [lp.disk.Read], mut out: std.byt
             let len = (to - from + ALIGN - 1) / ALIGN * ALIGN
             if !fits(l, len) { drain(mut l, mut out)? }
             l.slices.push(Slice { buf: l.buf + l.used + (at - from), len: to - at })
-            push(mut l, f, if r.len <= SMALL { f.plain } else { f.direct }, from, len, to - from)
+            push(mut l, f, f.direct, from, len, to - from)
             at = to
         }
     }

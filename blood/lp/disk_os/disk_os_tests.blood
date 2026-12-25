@@ -81,8 +81,10 @@ test "calls on many threads share the rings without mixing their bytes" {
                 let mine = Vec.filled<u8>(ALIGN, (t * 50 + round).to_u8())
                 let b = std.bytes.Bytes.new()
                 let _ = try lp.disk.Disk.write_at(file, at, mine)
-                let _ = try lp.disk.Disk.read_many([lp.disk.Read { file, at, len: 4096 }, lp.disk.Read { file, at: at + 9, len: 90 }], mut b)
-                if b.len() != 4186 || b.view_of()[..4096] != mine || b.view_of()[4096..] != mine[..90] { let _ = bad.fetch_add(1, .Relaxed) }
+                // More reads than a ring takes at once.
+                let reads = [lp.disk.Read { file, at: at + i, len: 90 } for i in 0..601u64]
+                let _ = try lp.disk.Disk.read_many(reads, mut b)
+                if b.len() != 601 * 90 || b.view_of() != Vec.filled<u8>(601 * 90, mine[0]).view_of() { let _ = bad.fetch_add(1, .Relaxed) }
             } })
         }
         assert bad.load(.Relaxed) == 0
