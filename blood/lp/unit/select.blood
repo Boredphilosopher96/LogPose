@@ -132,7 +132,7 @@ priv fn leaf_ranges(k: lp.types.Kind, f: lp.types.Filter) -> Vec<lp.oindex.Range
     match f {
         .Compare { path, op, value, .. } => if compare_range(k, path, op, value)? is .Some(r) { out.push(r) },
         .In { path, values, .. } => {
-            if !(k is .Json) { no_path(path)?; if scalar_of(k) is .None { fail unfit() } }
+            if !(k is .Json) { no_path(path)?; if lp.types.scalar_of(k) is .None { fail unfit() } }
             for v in values { if compare_range(k, path, .Eq, v)? is .Some(r) { out.push(r) } }
         },
         .Contains { value, .. } => if contains_range(k, value)? is .Some(r) { out.push(r) },
@@ -150,8 +150,8 @@ priv fn Unit.scan_column(u: Unit, c: u64, f: lp.types.Filter, within: lp.rowset.
     let kind = u.columns[c].kind
     // Comparisons on a scalar run on the encoded page. Everything else looks at one value at a time.
     let tests: Vec<(lp.types.Cmp, lp.types.Value)> = []
-    let on_page = scalar_of(kind) is .Some(_) && f is .Compare { .. } | .In { .. }
-    if scalar_of(kind) is .Some(of) {
+    let on_page = lp.types.scalar_of(kind) is .Some(_) && f is .Compare { .. } | .In { .. }
+    if lp.types.scalar_of(kind) is .Some(of) {
         if f is .Compare { op, value, .. } { if restate(of, op, value)? is .Some(t) { tests.push(t) } }
         if f is .In { values, .. } { for v in values { if restate(of, .Eq, v)? is .Some(t) { tests.push(t) } } }
     }
@@ -240,7 +240,7 @@ pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: 
     let kind = u.columns[c].kind
     let r = if kind is .Json { json_ordered(path) } else {
         no_path(path)?
-        if scalar_of(kind) is .None { fail unfit() }
+        if lp.types.scalar_of(kind) is .None { fail unfit() }
         everything()
     }
     if from.len > 0 {

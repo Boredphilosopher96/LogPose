@@ -26,6 +26,13 @@ pub const MAX_DIM: u32 = 16384
     Sparse,
 }
 @derive(Copy, Eq, Show) pub enum Scalar { Bool, I64, F64, Time, Str }
+/// The scalar a field of this kind holds, or `.None` for bytes, JSON, lists and vectors.
+pub fn scalar_of(k: Kind) -> Option<Scalar> {
+    match k {
+        .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), .Time => .Some(.Time), .Str => .Some(.Str),
+        .Bytes | .Json | .List { .. } | .Vector { .. } | .Sparse => .None,
+    }
+}
 
 /// `Auto` indexes every scalar, list, sparse vector and JSON path. `Words` does that for a string and
 /// also indexes its words. `None` leaves a field to block scans.
@@ -37,6 +44,11 @@ pub const MAX_DIM: u32 = 16384
 /// Fixed when the collection is created: a JSON field takes the keys that come later.
 /// `key` is an ordered list of scalar fields: one for a document id, several for a wide-row table.
 @derive(Eq, Show) pub struct Schema { pub key: Vec<FieldId>, pub fields: Vec<Field> }
+/// The position of a field in schema order.
+pub fn field_at(s: Schema, id: FieldId) -> Option<u64> {
+    for i in 0..s.fields.len() { if s.fields[i].id == id { return .Some(i) } }
+    .None
+}
 
 pub enum Value {
     Null, Bool { v: bool }, I64 { v: i64 }, F64 { v: f64 }, Time { v: i64 }, Str { v: str },

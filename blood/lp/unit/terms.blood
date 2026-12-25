@@ -239,9 +239,6 @@ fn restate(of: lp.types.Scalar, op: lp.types.Cmp, v: lp.types.Value) -> Option<(
         _ => fail .Invalid { why: "the filter compares a field with a value of another type" },
     }
 }
-fn scalar_of(k: lp.types.Kind) -> Option<lp.types.Scalar> {
-    match k { .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), .Time => .Some(.Time), .Str => .Some(.Str), _ => .None }
-}
 fn no_path(path: str) fails { lp.types.Error } {
     if !path.is_empty() { fail .Invalid { why: "only a JSON field has paths" } }
 }
@@ -270,7 +267,7 @@ fn compare_range(k: lp.types.Kind, path: str, op: lp.types.Cmp, v: lp.types.Valu
         return .Some(cut(under(move start), op, term.into_vec()))
     }
     no_path(path)?
-    let .Some(of) = scalar_of(k) else { fail unfit() }
+    let .Some(of) = lp.types.scalar_of(k) else { fail unfit() }
     let .Some(now) = restate(of, op, v)? else { return .None }
     .Some(cut(everything(), now.0, key_of(now.1)?))
 }
@@ -417,7 +414,7 @@ fn leaf_matches(k: lp.types.Kind, words: bool, v: lp.types.Value, f: lp.types.Fi
 priv fn compare_one(k: lp.types.Kind, v: lp.types.Value, path: str, op: lp.types.Cmp, arg: lp.types.Value) -> bool fails { lp.types.Error } {
     if k is .Json { return if v is .Json(text) { json_asks(text, path, .Holds { op, arg: arg.clone() })? } else { false } }
     no_path(path)?
-    let .Some(of) = scalar_of(k) else { fail unfit() }
+    let .Some(of) = lp.types.scalar_of(k) else { fail unfit() }
     check_type(of, arg)?
     holds(v, op, arg)
 }
