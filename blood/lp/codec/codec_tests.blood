@@ -1,0 +1,261 @@
+/// Pages against the values they were made from.
+namespace lp.codec.tests
+
+/// How the values of a page are spread, which decides its encoding.
+priv fn pick_num(mut t: std.Tape, spread: u64) -> i64 {
+    match spread {
+        0 => 7,
+        1 => t.int_span(-20, 20),
+        2 => [std.i64.MIN, -1i64, 0, std.i64.MAX][t.pick(4)],
+        3 => t.pick(1 << 40).to_i64(),
+        _ => t.draw<u64>().to_i64(),
+    }
+}
+priv fn pick_str(mut t: std.Tape, spread: u64) -> str {
+    match spread {
+        0 => "same",
+        1 => "${t.pick(9)}",
+        2 => if t.bool() { "" } else { "a long string that is stored once $" },
+        3 => "é${t.pick(100000)}",
+        _ => {
+            let s = ""
+            for i in 0..t.pick(4) { s.push(if t.bool() { "\0" } else { "b" }) }
+            s
+        },
+    }
+}
+priv fn pick_f64(mut t: std.Tape, spread: u64) -> f64 {
+    match spread {
+        0 => -0.0,
+        1 => t.int_span(-3, 3).to_f64() / 2.0,
+        2 => [0.0f64, -0.0, 1.0 / 0.0, -1.0 / 0.0][t.pick(4)],
+        _ => { let f = std.f64.from_bits(t.draw<u64>()); if f.is_nan() { -0.0 } else { f } },
+    }
+}
+priv fn pick_scalar(mut t: std.Tape, kind: u64, spread: u64) -> lp.types.Value {
+    match kind {
+        0 => .Bool(spread > 0 && t.bool()),
+        1 => .I64(pick_num(mut t, spread)),
+        2 => .Time(pick_num(mut t, spread)),
+        3 => .F64(pick_f64(mut t, spread)),
+        _ => .Str(pick_str(mut t, spread)),
+    }
+}
+/// Kinds 0 to 5 can be compared.
+priv fn pick_value(mut t: std.Tape, kind: u64, spread: u64) -> lp.types.Value {
+    match kind {
+        5 => .Bytes(std.bytes.of_str(pick_str(mut t, spread))),
+        6 => .Json(pick_str(mut t, spread)),
+        7 => {
+            let items: Vec<lp.types.Value> = []
+            let of = t.pick(5)
+            for i in 0..t.pick(4) { items.push(if t.pick(5) == 4 { .Null } else { pick_scalar(mut t, of, spread) }) }
+            .List(items)
+        },
+        8 => {
+            let dims: Vec<u32> = []
+            let weights: Vec<f32> = []
+            for i in 0..t.pick(4) { dims.push(t.pick(1000).to_u32()); weights.push(t.int_span(-9, 9).to_f32()) }
+            .Sparse { dims, weights }
+        },
+        _ => pick_scalar(mut t, kind, spread),
+    }
+}
+priv fn pick_page(mut t: std.Tape, kind: u64, spread: u64) -> Vec<lp.types.Value> {
+    let n = match t.pick(4) { 0 => t.pick(4), 1 => 63 + t.pick(3), 2 => t.pick(200), _ => lp.codec.PAGE_ROWS - t.pick(2) }
+    let nulls = t.pick(3)
+    let out: Vec<lp.types.Value> = []
+    for i in 0..n { out.push(if nulls == 1 && t.pick(4) == 0 { .Null } else { pick_value(mut t, kind, spread) }) }
+    out
+}
+
+/// Same kind and same bits.
+priv fn same(a: lp.types.Value, b: lp.types.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool(x) => if b is .Bool(y) { x == y } else { false },
+        .I64(x) => if b is .I64(y) { x == y } else { false },
+        .Time(x) => if b is .Time(y) { x == y } else { false },
+        .F64(x) => if b is .F64(y) { x.to_bits() == y.to_bits() } else { false },
+        .Str(x) => if b is .Str(y) { x == y } else { false },
+        .Json(x) => if b is .Json(y) { x == y } else { false },
+        .Bytes(x) => if b is .Bytes(y) { std.bytes.eq(x, y) } else { false },
+        .List(x) => {
+            if b is .List(y) {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+                true
+            } else { false }
+        },
+        .Sparse { dims, weights } => {
+            if b is .Sparse { dims: d, weights: w } { dims == d && weights == w } else { false }
+        },
+        .Vector(_) => false,
+    }
+}
+
+priv fn holds(op: lp.types.Cmp, less: bool, equal: bool) -> bool {
+    match op { .Eq => equal, .Ne => !equal, .Lt => less, .Le => less || equal, .Gt => !less && !equal, .Ge => !less }
+}
+/// `v <op> arg` on the values themselves. A null is never a match.
+priv fn matches(v: lp.types.Value, op: lp.types.Cmp, arg: lp.types.Value) -> bool {
+    match v {
+        .Bool(x) => if arg is .Bool(y) { holds(op, !x && y, x == y) } else { false },
+        .I64(x) => if arg is .I64(y) { holds(op, x < y, x == y) } else { false },
+        .Time(x) => if arg is .Time(y) { holds(op, x < y, x == y) } else { false },
+        .F64(x) => if arg is .F64(y) { holds(op, x < y, x == y) } else { false },
+        .Str(x) => if arg is .Str(y) { let o = std.bytes.cmp(x, y); holds(op, o == .Less, o == .Equal) } else { false },
+        .Bytes(x) => if arg is .Bytes(y) { let o = std.bytes.cmp(x, y); holds(op, o == .Less, o == .Equal) } else { false },
+        _ => false,
+    }
+}
+
+priv const OPS: [lp.types.Cmp; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+
+/// Appended after other bytes, as a unit does it.
+priv fn encoded(values: [lp.types.Value]) -> std.bytes.Bytes fails { lp.types.Error } {
+    let page = std.bytes.Bytes.new()
+    page.push_str("before")
+    lp.codec.encode(values, mut page)?
+    page.consume(6)
+    page
+}
+
+priv fn agrees(mut t: std.Tape, mut seen: [bool; 4]) -> bool fails { lp.types.Error } {
+    let kind = t.pick(9)
+    let spread = t.pick(5)
+    let values = pick_page(mut t, kind, spread)
+    let page = encoded(values)?
+    seen[page.byte(0).to_u64()] = true
+    for i in 0..values.len() { if !same(lp.codec.get(page, i.to_u32())?, values[i]) { return false } }
+    if !((try lp.codec.get(page, values.len().to_u32())) is .Err(.Invalid { .. })) { return false }
+    if kind > 5 { return true }
+    let first = t.pick(130).to_u32()
+    let rows = first + values.len().to_u32() + t.pick(3).to_u32()
+    for op in OPS {
+        let arg = if !values.is_empty() && t.bool() { values[t.pick(values.len())].clone() } else { pick_value(mut t, kind, spread) }
+        if arg is .Null { continue }
+        let got = lp.rowset.RowSet.empty(rows)
+        let want = lp.rowset.RowSet.empty(rows)
+        // Rows already in `out` stay.
+        if rows > 0 { got.set(0); want.set(0) }
+        for i in 0..values.len() { if matches(values[i], op, arg) { want.set(first + i.to_u32()) } }
+        lp.codec.select(page, op, arg, first, mut got)?
+        if !std.slice.eq(got.words(), want.words()) { return false }
+    }
+    true
+}
+
+test "get returns what was encoded, and select equals a scan, in every encoding" {
+    let seen = [false; 4]
+    verify.property(seed: 10, trials: 3000) { mut t => agrees(mut t, mut seen) ?? false }
+    assert seen[0] && seen[1] && seen[2] && seen[3]
+}
+
+test "a damaged page fails or answers, but never traps" {
+    verify.property(seed: 11, trials: 20000) { mut t =>
+        let kind = t.pick(9)
+        let spread = t.pick(5)
+        let values: Vec<lp.types.Value> = []
+        for i in 0..1 + t.pick(70) { values.push(if t.pick(6) == 5 { .Null } else { pick_value(mut t, kind, spread) }) }
+        let .Ok(page) = try encoded(values) else { return false }
+        for i in 0..1 + t.pick(3) {
+            let at = t.pick(if t.bool() { std.num.min(page.len(), 32) } else { page.len() })
+            page.set(at, match t.pick(3) { 0 => 0u8, 1 => 0xffu8, _ => t.pick(256).to_u8() })
+        }
+        if t.pick(4) == 0 { page.truncate(t.pick(page.len() + 1)) }
+        for i in 0..values.len() { let _ = try lp.codec.get(page, i.to_u32()) }
+        let out = lp.rowset.RowSet.empty(lp.codec.PAGE_ROWS.to_u32())
+        let arg = pick_value(mut t, kind, spread)
+        for op in OPS { let _ = try lp.codec.select(page, op, arg, 0, mut out) }
+        true
+    }
+}
+
+test "values that a page cannot hold are refused and leave the output alone" {
+    let bad: Vec<Vec<lp.types.Value>> = [
+        [.F64(0.0 / 0.0)], [.Vector([1.0f32])], [.I64(1), .Time(1)], [.List([.List([])])], [.List([.F64(0.0 / 0.0)])],
+        [.Sparse { dims: [1u32], weights: [] }], [.Sparse { dims: [1u32], weights: [0.0f32 / 0.0f32] }], Vec.filled<lp.types.Value>(1025, .Null),
+    ]
+    for values in bad {
+        let out = std.bytes.Bytes.new()
+        assert (try lp.codec.encode(values, mut out)) is .Err(.Invalid { .. })
+        assert out.is_empty()
+    }
+}
+
+test "numbers of every bit width read back and compare" {
+    for width in 1u64..=64 {
+        let top = std.u64.MAX >> (64 - width)
+        let values: Vec<lp.types.Value> = []
+        // Distinct enough that a dictionary is never smaller.
+        for i in 0..1024u64 { values.push(.I64(((if i == 0 { 0u64 } else if i == 1 { top } else { i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - width) }) ^ (1u64 << 63)).to_i64())) }
+        let page = encoded(values)?
+        assert page.byte(0) == if width <= 56 { 1u8 } else { 0u8 }
+        for i in 0..values.len() { assert same(lp.codec.get(page, i.to_u32())?, values[i]) }
+        for op in OPS {
+            let got = lp.rowset.RowSet.empty(1024)
+            lp.codec.select(page, op, values[500], 0, mut got)?
+            for i in 0..values.len() { assert got.has(i.to_u32()) == matches(values[i], op, values[500]) }
+        }
+    }
+}
+
+test "strings of 64 KiB together switch to longer offsets" {
+    for total in [65_534u64, 65_535, 65_536, 65_537, 200_000] {
+        for each in [1u64, 200] {
+            // `each` 1 stays plain; 200 repeats of two strings make a dictionary.
+            let long = std.bytes.Bytes.zeroed(total - 1)
+            let values: Vec<lp.types.Value> = []
+            for i in 0..each { values.push(.Bytes([1u8])); values.push(.Bytes(long.view_of().to_vec())) }
+            let page = encoded(values)?
+            assert page.byte(0) == if each == 1 { 0u8 } else { 2u8 }
+            for i in 0..values.len() { assert same(lp.codec.get(page, i.to_u32())?, values[i]) }
+        }
+    }
+}
+
+test "misuse is Invalid, and a number that no encoder writes is Corrupt" {
+    let out = lp.rowset.RowSet.empty(100)
+    let ints = encoded([.I64(1), .I64(5), .I64(900)])?
+    assert (try lp.codec.select(ints, .Eq, .I64(1), 98, mut out)) is .Err(.Invalid { .. })
+    assert (try lp.codec.select(ints, .Eq, .Time(1), 0, mut out)) is .Err(.Invalid { .. })
+    assert (try lp.codec.select(ints, .Eq, .Null, 0, mut out)) is .Err(.Invalid { .. })
+    assert (try lp.codec.select(encoded([.Json("1")])?, .Eq, .Json("1"), 0, mut out)) is .Err(.Invalid { .. })
+
+    // Three names need two bits, so code 3 is free.
+    let names: Vec<lp.types.Value> = []
+    for i in 0..99 { names.push(.Str("name number ${i % 3}")) }
+    let dict = encoded(names)?
+    assert dict.byte(0) == 2
+    dict.set(16, 0xffu8)
+    assert (try lp.codec.get(dict, 0)) is .Err(.Corrupt { .. })
+    assert (try lp.codec.select(dict, .Ne, names[0], 0, mut out)) is .Err(.Corrupt { .. })
+
+    // Distances that run past the largest word.
+    ints.put_u64_le(8, std.u64.MAX)
+    assert (try lp.codec.get(ints, 2)) is .Err(.Corrupt { .. })
+    assert (try lp.codec.select(ints, .Ne, .I64(std.i64.MAX), 0, mut out)) is .Err(.Corrupt { .. })
+
+    let yes = encoded([.Bool(true)])?
+    yes.set(8, 2u8)
+    assert (try lp.codec.get(yes, 0)) is .Err(.Corrupt { .. })
+    assert out.count() == 0
+}
+
+@budget(max_heap_allocs: 0) priv fn hot_select(page: [u8], arg: lp.types.Value, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
+    for op in OPS { lp.codec.select(page, op, arg, 0, mut out)? }
+}
+
+test "select does not allocate" {
+    for kind in 0u64..6 {
+        for spread in 0u64..5 {
+            let t = std.tape.fresh(kind * 5 + spread)
+            let values: Vec<lp.types.Value> = []
+            for i in 0..1000 { values.push(pick_value(mut t, kind, spread)) }
+            let out = lp.rowset.RowSet.empty(1000)
+            hot_select(encoded(values)?, values[0], mut out)?
+            assert out.count() > 0
+        }
+    }
+}

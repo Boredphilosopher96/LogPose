@@ -1,0 +1,76 @@
+namespace lp.kern.tests
+
+priv fn floats(mut r: std.rand.Rng, n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _i in 0..n { v.push(r.normal_f32()) }
+    v
+}
+priv fn bytes(mut r: std.rand.Rng, n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _i in 0..n { v.push(r.below(256).to_u8()) }
+    v
+}
+priv fn signed(mut r: std.rand.Rng, n: u64) -> Vec<i8> {
+    let v = Vec.with_capacity<i8>(n)
+    for _i in 0..n { v.push((r.below(256).to_i64() - 128).to_i8()) }
+    v
+}
+
+test "float kernels agree with their twins at every length" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for n in 0..300u64 {
+        let a = floats(mut r, n)
+        let b = floats(mut r, n)
+        // The sum of absolute terms bounds the rounding of either order of addition.
+        let size = 0.0f32
+        for i in 0..n { size += (a[i] * b[i]).abs() }
+        let room = 4.0 * std.f32.EPSILON * (1.0 + n.to_f32() / 256.0)
+        assert (lp.kern.dot(a, b) - lp.kern.scalar_dot(a, b)).abs() <= room * size * 4.0
+        let want = lp.kern.scalar_l2(a, b)
+        assert (lp.kern.l2(a, b) - want).abs() <= room * want * 4.0
+    }
+}
+
+test "integer kernels equal their twins" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for n in 0..300u64 {
+        let a = bytes(mut r, n)
+        let b = signed(mut r, n)
+        assert lp.kern.dot_u8i8(a, b) == lp.kern.scalar_dot_u8i8(a, b)
+    }
+    for k in 0..9u64 {
+        let a = bytes(mut r, 64 * k)
+        let b = signed(mut r, 128 * k)
+        assert lp.kern.dot_u4i8(a, b) == lp.kern.scalar_dot_u4i8(a, b)
+    }
+}
+
+test "scan32 equals its twin up to the largest sum" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let out: [u16; 32] = [0; 32]
+    for dim: u32 in [1u32, 64, 65, 768, 1024, 1536, 4096] {
+        let n = lp.kern.block_bytes(dim)
+        let block = bytes(mut r, n)
+        let lut = bytes(mut r, n)
+        let top = std.num.min(255, 65535 / (n / 16))
+        // The first seed uses the largest entries everywhere, so sums reach the limit.
+        for i in 0..n { lut[i] = if seed == 0 { top.to_u8() } else { (lut[i].to_u64() % (top + 1)).to_u8() } }
+        lp.kern.scan32(lut, block, mut out)
+        for k in 0..32u64 { assert out[k] == lp.kern.scalar_scan1(lut, block, k) }
+    }
+}
+
+test "hadamard equals its twin, and twice is a scaling" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for n: u64 in [1u64, 2, 4, 8, 16, 32, 64, 256, 1024] {
+        let x = floats(mut r, n)
+        let fast = x.clone()
+        let slow = x.clone()
+        lp.kern.hadamard(mut fast)
+        lp.kern.scalar_hadamard(mut slow)
+        // Same additions in the same order, so the bits are equal.
+        for i in 0..n { assert fast[i].to_bits() == slow[i].to_bits() }
+        lp.kern.hadamard(mut fast)
+        for i in 0..n { assert (fast[i] / n.to_f32() - x[i]).abs() < 1e-5 }
+    }
+}
