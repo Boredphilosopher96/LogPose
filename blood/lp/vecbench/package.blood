@@ -1,0 +1,12 @@
+/// Measures the vector index alone, on one machine, against exact answers.
+Package {
+    name: "lp.vecbench"
+    entry: "lp.vecbench.main"
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "lp.kern" }
+        Dep { name: "lp.quant" }
+        Dep { name: "lp.router" }
+        Dep { name: "lp.types" }
+    ]
+}

@@ -22,8 +22,6 @@ namespace lp.quant
 /// when the data sits far from the origin: they hold while `|q|` is within 5 times `|q - centroid|`.
 @derive(Copy, Eq, Show) pub struct Spec { pub dim: u32, pub metric: lp.types.Metric, pub seed: u64, pub ext_bits: u8 = 4 }
 
-/// The widest vector. Beyond it the lookup table has too few steps to be useful.
-pub const MAX_DIM: u32 = 16384
 /// Standard errors a lower bound leaves below the estimate. 3.3 is one row in 2,000.
 priv const ERRORS: f32 = 3.3
 /// Rotation rounds. Each mixes every dimension with at least half of the others.
@@ -132,7 +130,7 @@ priv const STEPS: [f32; 8] = [1.596, 0.9957, 0.5860, 0.3352, 0.1881, 0.1041, 0.0
 /// Squared lengths must be finite. To add rows to a node that already has some, encode them into
 /// buffers of their own and `copy_row` them over.
 pub fn encode(s: Spec, centroid: [f32], vectors: [f32], mut near: std.bytes.Bytes, mut ext: std.bytes.Bytes)
-    requires centroid.len == s.dim.to_u64() && s.dim > 0 && s.dim <= MAX_DIM && s.ext_bits < 8 && vectors.len % s.dim.to_u64() == 0
+    requires centroid.len == s.dim.to_u64() && s.dim > 0 && s.dim <= lp.types.MAX_DIM && s.ext_bits < 8 && vectors.len % s.dim.to_u64() == 0
 {
     let dim = s.dim.to_u64()
     let rows = vectors.len / dim
@@ -338,7 +336,7 @@ pub struct Query {
     priv base: f32, priv away: f32,
 }
 
-pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() && s.dim > 0 && s.dim <= MAX_DIM && s.ext_bits < 8 {
+pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() && s.dim > 0 && s.dim <= lp.types.MAX_DIM && s.ext_bits < 8 {
     let made = Query {
         spec: s, turn: rotation(s), plain: [], rotated: [], lut: Vec.filled(lp.kern.block_bytes(s.dim), 0),
         step: 0.0, zero: 0.0, slack: 0.0, small: [], small_step: 0.0, ext_step: 0.0, ext_zero: 0.0, base: 0.0, away: 0.0,

@@ -1,0 +1,181 @@
+/// The one builder. `build` feeds it new rows and `merge` feeds it rows of older units.
+namespace lp.unit
+
+/// Keys in row order, back to back.
+struct Keys { priv bytes: std.bytes.Bytes, priv ends: Vec<u64> }
+fn Keys.new() -> Keys { Keys { bytes: std.bytes.Bytes.new(), ends: [] } }
+fn Keys.key(k: Keys, i: u64) -> [u8] from { k } { k.bytes.view_range(if i == 0 { 0 } else { k.ends[i - 1] }, k.ends[i]) }
+fn Keys.push(mut k: Keys, key: [u8]) { k.bytes.push_bytes(key); k.ends.push(k.bytes.len()) }
+fn Keys.clear(mut k: Keys) { k.bytes.clear(); k.ends.clear() }
+/// The length that every key has, or 0 when they differ.
+priv fn Keys.width(k: Keys) -> u32 {
+    let n = k.ends.len()
+    if n == 0 { return 0 }
+    let w = k.ends[0]
+    for i in 1..n { if k.ends[i] - k.ends[i - 1] != w { return 0 } }
+    w.to_u32()
+}
+
+struct Builder {
+    priv sink: Sink, priv rows: u32, priv done: u32,
+    priv fields: Vec<lp.types.Field>, priv columns: Vec<Column>, priv nulls: Vec<lp.rowset.RowSet>, priv terms: Vec<Terms>, priv scored: Vec<Scored>,
+    priv blocks: Vec<u64>,
+}
+/// Postings of one field for its scored index.
+struct Scored { priv postings: Vec<lp.tindex.Posting>, priv lengths: Vec<u32> }
+
+priv fn has_index(f: lp.types.Field) -> bool {
+    !(f.indexing is .None) && match f.kind { .Bytes | .Sparse | .Vector { .. } => false, _ => true }
+}
+priv fn has_scores(f: lp.types.Field) -> bool {
+    match f.kind { .Sparse => !(f.indexing is .None), .Str => f.indexing is .Words, _ => false }
+}
+fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
+    for f in s.fields {
+        if f.kind is .Vector { .. } { fail .Invalid { why: "units do not store vector fields yet" } }
+    }
+}
+fn check_rows(n: u64) fails { lp.types.Error } {
+    if n > lp.keymap.MAX_ROWS.to_u64() { fail .Invalid { why: "too many rows for one unit" } }
+}
+
+fn Builder.new(s: lp.types.Schema, rows: u32, file: Option<lp.disk.File>) -> Builder {
+    let b = Builder { sink: Sink.new(file), rows, done: 0, fields: s.fields.clone(), columns: [], nulls: [], terms: [], scored: [], blocks: [0] }
+    for f in s.fields {
+        b.columns.push(Column { id: f.id, kind: f.kind, nulls: 0, null_rows: .None })
+        b.nulls.push(lp.rowset.RowSet.empty(rows))
+        b.terms.push(Terms.new())
+        b.scored.push(Scored { postings: [], lengths: [] })
+    }
+    b.sink.begin(.Blocks, NO_FIELD)
+    b
+}
+/// Appends the next block: for each field, the values of the same `BLOCK_ROWS` rows (fewer in the last).
+fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types.Error } {
+    let rows = if values.len == 0 { 0u64 } else { values[0].len() }
+    let start = b.sink.buf.len()
+    // A page's place inside its block, and after the last page its end.
+    b.sink.buf.resize(start + 4 * (values.len + 1), 0u8)
+    for c in 0..values.len {
+        // Wraps past 4 GiB, which fails below.
+        let at = (b.sink.buf.len() - start) & 0xffff_ffff
+        b.sink.buf.put_u32_le(start + 4 * c, at.to_u32())
+        lp.codec.encode(values[c], mut b.sink.buf)?
+        for i in 0..rows {
+            let row = b.done + i.to_u32()
+            if is_null(values[c][i])? {
+                b.columns[c].nulls += 1
+                b.nulls[c].set(row)
+            }
+            if has_index(b.fields[c]) { b.terms[c].add(values[c], i, row)? }
+            if has_scores(b.fields[c]) { b.scored[c].add(values[c][i], row) }
+        }
+    }
+    if b.sink.buf.len() - start >= 1u64 << 32 { fail .Invalid { why: "1,024 rows in key order take 4 GiB or more" } }
+    let end = (b.sink.buf.len() - start).to_u32()
+    b.sink.buf.put_u32_le(start + 4 * values.len, end)
+    b.done += rows.to_u32()
+    b.blocks.push(b.blocks[b.blocks.len() - 1] + end.to_u64())
+}
+/// A JSON `null` counts as null, like an absent value.
+priv fn is_null(v: lp.types.Value) -> bool fails { lp.types.Error } {
+    match v { .Null => true, .Json(text) => json_is_null(text)?, _ => false }
+}
+fn Scored.add(mut s: Scored, v: lp.types.Value, row: u32) {
+    match v {
+        .Str(text) => {
+            let words = lp.tindex.words(text)
+            s.lengths.push(words.len().to_u32())
+            words.sort()
+            let i: u64 = 0
+            while i < words.len() {
+                let j = i + 1
+                while j < words.len() && words[j] == words[i] { j += 1 }
+                s.postings.push(lp.tindex.Posting { term: std.bytes.of_str(words[i]), row, weight: (j - i).to_f32() })
+                i = j
+            }
+        },
+        .Sparse { dims, weights } => for i in 0..dims.len() {
+            let term: Vec<u8> = []
+            term.push_u32_be(dims[i])
+            s.postings.push(lp.tindex.Posting { term, row, weight: weights[i] })
+        },
+        _ => s.lengths.push(0),
+    }
+}
+
+/// Writes everything that follows the blocks. `keys` are in row order and ascend.
+fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys) -> Unit fails { lp.types.Error } {
+    let Builder { sink, rows, fields, columns, nulls, terms, scored, blocks, .. } = move b
+    let s = move sink
+    s.end()
+
+    let width = keys.width()
+    s.begin(.KeyOrder, NO_FIELD)
+    if width == 0 {
+        if keys.bytes.len() >= 1u64 << 32 { fail .Invalid { why: "the keys of one unit take 4 GiB or more" } }
+        s.buf.push_u32_le(0)
+        for e in keys.ends { s.buf.push_u32_le(e.to_u32()) }
+    }
+    s.buf.push_bytes(keys.bytes)
+    s.end()
+
+    for c in 0..fields.len() {
+        if has_index(fields[c]) {
+            let t = terms[c].sorted()
+            s.begin(.Index, fields[c].id)
+            lp.oindex.build(t.bytes, t.ends, t.rows, rows, mut s.buf)
+            s.end()
+        }
+        if has_scores(fields[c]) {
+            scored[c].postings.sort_by() { x, y => match std.bytes.cmp(x.term, y.term) { .Equal => x.row.cmp(y.row), o => o } }
+            s.begin(.Scored, fields[c].id)
+            let lengths: [u32] = if fields[c].kind is .Sparse { [] } else { scored[c].lengths }
+            lp.tindex.build(scored[c].postings, lengths, rows, mut s.buf)
+            s.end()
+        }
+    }
+    for c in 0..columns.len() { if columns[c].nulls > 0 && columns[c].nulls < rows { columns[c].null_rows = .Some(nulls[c].clone()) } }
+    s.finish(id, rows, width, move columns, move blocks)
+}
+
+/// Builds a unit in memory. The caller has checked that every row fits the schema. Keys are distinct. Input that is already in `encode_key` order keeps its
+/// order: `rows[i]` becomes row `i`. Vector rows are filed under `ROOT`: routing is left to the first
+/// merge, so a commit never pays for it.
+pub fn build(p: Plan, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit fails { lp.types.Error } {
+    check_schema(p.schema)?
+    check_rows(rows.len)?
+    let at: Vec<u64> = []
+    for k in p.schema.key { at.push(place_of(p.schema, k)?) }
+    let keys = Keys.new()
+    let key: Vec<lp.types.Value> = []
+    for row in rows {
+        key.clear()
+        for i in at { key.push(row[i].clone()) }
+        lp.types.encode_key(key, mut keys.bytes)?
+        keys.ends.push(keys.bytes.len())
+    }
+    let order: Vec<u32> = Vec.from_fn(rows.len) { i => i.to_u32() }
+    let sorted = true
+    for i in 1..rows.len { if !(std.bytes.cmp(keys.key(i - 1), keys.key(i)) is .Less) { sorted = false; break } }
+    if !sorted {
+        order.sort_by() { a, b => std.bytes.cmp(keys.key(a.to_u64()), keys.key(b.to_u64())) }
+        let moved = Keys.new()
+        for i in order { moved.push(keys.key(i.to_u64())) }
+        keys = move moved
+        for i in 1..rows.len { if std.bytes.eq(keys.key(i - 1), keys.key(i)) { fail .Invalid { why: "two rows share a key" } } }
+    }
+    let b = Builder.new(p.schema, rows.len.to_u32(), .None)
+    let from: u64 = 0
+    while from < rows.len {
+        let to = std.num.min(from + BLOCK_ROWS.to_u64(), rows.len)
+        let values: Vec<Vec<lp.types.Value>> = Vec.from_fn(p.schema.fields.len()) { c => Vec.from_fn(to - from) { i => rows[order[from + i].to_u64()][c].clone() } }
+        b.block(values)?
+        from = to
+    }
+    Builder.finish(move b, id, keys)?
+}
+priv fn place_of(s: lp.types.Schema, id: lp.types.FieldId) -> u64 fails { lp.types.Error } {
+    for i in 0..s.fields.len() { if s.fields[i].id == id { return i } }
+    fail .Invalid { why: "a key field is not in the schema" }
+}

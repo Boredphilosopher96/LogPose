@@ -1,10 +1,10 @@
 # LogPose engine: module contracts
 
-The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.0.22 (`blood check`), and the bodies are stubs or slow reference versions. This page gives what a signature can't: who owns what, the invariants, the tests that prove a module, and the build order. The reasons are in the design doc, "LogPose engine design".
+The interfaces are the `.blood` files under `lp/`, and each `package.blood` lists what its package may use. This page gives what a signature can't: the invariants, and the tests that prove them.
 
 ## Rules for every module
 
-1. Change bodies and `priv` items freely. A change to a `pub` item, in your own package or another, goes in a pull request of its own that updates this file first, because other lanes build against it. `lp.types` is the strictest case: every package depends on it.
+1. Everything needs a caller. Delete a `pub` item, file section, option or test once nothing uses it, and add none for later. When you change a `pub` item, fix its callers and this page in the same pull request.
 2. Only `lp.disk_os` touches files, and only it and `lp.engine` may start threads. Everything else takes `Disk` or `Tasks` through `needs`.
 3. Everything published to readers is immutable. The key map is the only structure that readers and the committer share and that changes in place.
 4. A hot path does not allocate after warm-up. Prove it with `@budget(max_heap_allocs: 0)` on a test wrapper.
@@ -24,33 +24,13 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 | Key map | Primary key to the row's current place |
 | Committer | The one task per collection that applies writes and installs merges |
 
-## Modules
-
-| Package | Does | Depends on |
-| --- | --- | --- |
-| `lp.types` | Ids, schema, values, filters, batches, errors, key encoding | none |
-| `lp.rowset` | Row bitsets, copy-on-write dead rows | none |
-| `lp.kern` | SIMD kernels and scalar twins | none |
-| `lp.quant` | Vector codes, block scan, top-k | kern, types |
-| `lp.router` | Centroid tree: assign, walk, split | kern, types |
-| `lp.codec` | Column pages | types, rowset |
-| `lp.oindex` | Ordered index for all non-vector fields | types, rowset |
-| `lp.tindex` | Scored index for words and sparse vectors | types, rowset, quant (`TopK` only) |
-| `lp.keymap` | Key to place | types |
-| `lp.disk` | The disk service | types |
-| `lp.disk_os`, `lp.disk_sim` | Real and simulated disks | disk, types |
-| `lp.wal` | The shared log | disk, types |
-| `lp.unit` | Build, read, merge, persist units | rowset, kern, quant, router, codec, oindex, tindex, disk |
-| `lp.collection` | Versions, commits, merges, flush, manifest, recovery | unit, wal, keymap, router, rowset, disk |
-| `lp.query` | Plan, run, explain | unit, collection (types and service only), router, quant, oindex, tindex |
-| `lp.engine` | Catalog, memory budget, background work | collection, query, wal, disk |
-
 ## Invariants and proofs
 
 ### types
 
-- Byte order of `encode_key` equals value order, for tuples of the same kinds. `decode_key` inverts it and accepts nothing else. `-0.0` equals `0.0`; NaN is refused at validation.
+- Byte order of `encode_key` equals value order, for tuples of the same kinds. Different tuples have different bytes. `-0.0` equals `0.0`; NaN is refused at validation.
 - Only the `Scalar` kinds can be a key or an index term. The byte layout is in the comment on `encode_key`. `prefix_end` turns a string prefix into a range.
+- A vector field has at most `MAX_DIM` dimensions. Validation refuses a vector whose squared length is not finite, so distances never overflow.
 - Proof: property test over random tuples, including empty strings, embedded zero bytes and integer limits.
 
 ### rowset
@@ -76,6 +56,9 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 - Ids are never reused, and a split keeps every other node unchanged.
 - `walk` yields each leaf once, in ascending key order.
+- An infinite `beta` puts every key at minus infinity, so a scan never stops early and is exact.
+- `ROOT` is a leaf, and a step of `walk`, until its first split.
+- To split many nodes, `cluster` each on its own, in parallel if wanted, and `grow` once. A sample without two distinct vectors leaves its node a leaf.
 - For any vector, each older router's assigned node is a leaf of the newer router or an ancestor of leaves there.
 - Proof: random split sequences against a plain array model.
 
@@ -92,6 +75,7 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - `search` returns the same scores and rows as scoring every row in `keep`. Pruning never changes a result.
 - A row's score does not depend on which unit holds it: the query sums `totals` and `holders` over all units first.
 - `words` is one function for writes and queries, and its output is part of the file format.
+- The term of a sparse dimension is its number as 4 big-endian bytes, in units and in queries.
 - Proof: compare with a scorer that visits every row, on random text and random sparse vectors.
 
 ### keymap
@@ -122,10 +106,16 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 ### unit
 
 - Rows are in (node, key) order, or key order without a vector field. A node is one contiguous row range, starting at any row. Its code blocks count from that start, and only its last block is padded.
-- A persisted unit has the same bytes as the in-memory one.
+- A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
+- `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that its JSON parses, before the row is logged.
+- When `persist` or `merge` fails, the caller removes the file.
+- Every byte read from a file is checked first, a 4 KiB page at a time, so part of a section can be read on its own.
 - `merge` keeps exactly the live rows, with the same values. `to` maps each input row to its new place or to `DROPPED`.
 - `merge` re-encodes a row only if its node was split or is `ROOT`.
-- Proof: `merge` against a sorted-map model; `select` against evaluating the filter on fetched rows.
+- A merge fails `Invalid` if two live rows share a key.
+- Filters: `Ne` is the complement of `Eq` and `Not` of its operand, so null rows match both. Any other comparison with a null, or with `Null` as its argument, is false. `I64` and `F64` compare by exact value. Other mismatched types fail `Invalid` on a declared field and are false inside JSON.
+- A JSON path is object keys joined by `.`. An array files its elements under its own path. A missing path and a JSON `null` are both null. The empty path is the whole document.
+- Proof: `merge` against a sorted-map model; `select` against `matches` on fetched rows.
 
 ### collection
 
@@ -141,27 +131,12 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - Deleted and filtered rows never reach `TopK`, so a result cannot be short while matches exist.
 - The scan visits a node's rows in all units, plus rows filed under its ancestors, each once per query. `ROOT` rows are always scanned.
 - `estimate`s and actuals both appear in `Explain`.
+- `run`, `count` and `calibrate` check the whole request, also on an empty collection. Callers don't repeat it.
+- The engine stores what `calibrate` returns, for all vector fields in one list, and passes the list to `run`.
+- A higher `Row.score` is always better. `next` holds the order value and the key, so a scroll survives merges and restarts.
 - Proof: with `beta` large enough to visit everything, results equal an exact scan for random filters.
 
-## Build order
-
-Work in one lane does not touch another lane's files.
-
-| Lane | Packages | Can start | Done when |
-| --- | --- | --- | --- |
-| A | `disk_os`, `disk_sim`, `wal` | now | crash tests pass; group commit reaches the raw sync rate of the disk |
-| B | `types`, `rowset`, `codec`, `oindex` | now | twin tests pass; a range over 1M rows selects in under 1 ms |
-| C | `kern`, `quant`, `router` | now | recall and speed targets below, on real embeddings |
-| D | `keymap`, `collection` | now, with a stub unit | protocol and crash tests pass |
-| E | `unit` | now for scalar rows; vector part when C has encode and scan | merge and select match their models |
-| F | `query` | now, with an in-memory `Collection` layer | exact when `beta` is large; the recall table below |
-| G | `engine`, HTTP server, CLI | when D and F run together | every operation in `Engine` works over HTTP while a model checks its answers across restarts |
-| H | Benchmarks against Milvus and Cassandra | now | one command reruns every comparison |
-| I | `tindex` | now | results equal the full scorer; ranked queries beat Milvus on the same text |
-
-Lane B lands `encode_key` and `RowSet` first, because D, E and F use them. The kernels here already work, slowly.
-
-## Targets for lane C and F
+## Vector search targets
 
 Reference run: 549,000 real 768-dimension embeddings (arXiv abstracts, InstructorXL), recall at 10, 120 queries, 1,100 clusters, exact distances.
 
@@ -175,24 +150,9 @@ Reference run: 549,000 real 768-dimension embeddings (arXiv abstracts, Instructo
 - `scan32`: at most 10 ns per 768-dimension code from memory on AVX2, 6 ns on AVX-512.
 - One core at recall 0.95 on 1M x 768: 2,500 queries per second or more.
 
-## Settled by measurement
-
-Measured with Blood 0.0.22 on a 4-core AVX-512 Xeon.
-
-| Choice | Decision | Why |
-| --- | --- | --- |
-| `disk_os` layer | io_uring only | 4 KiB random reads: 20,000 to 22,000 per second one at a time, 154,000 to 169,000 with 32 in flight |
-| Log files | Preallocated, overwritten with `O_DIRECT`, then `fdatasync` | about 19,000 commits per second against 5,000 to 7,000 when appending |
-| Committer | A pool task that never yields its slot | group commit reached 385,000 to 448,000 records per second, and 0.0.22 has no dedicated threads |
-| CPU target | Release builds set `BLOOD_CPU` | an int8 dot product takes 6.5 ns with VNNI and 88 ns on the default target |
-| Large in-memory tables | Huge pages | random loads over 4 GiB take 214 ns instead of 420 |
-
-The test disk is mounted without write barriers. Sync rates there are upper limits, and real power loss is untested.
-
 ## Open until measured
 
 | Choice | Default now | Changes if |
 | --- | --- | --- |
 | `ext_bits` | 4 | recall without raw vectors is below 0.98 at 4, or equal at 3 |
 | Key map for tables of tiny rows | in memory for every collection | Cassandra stores more rows per node than fit at 16 bytes per key in the benchmark's memory |
-| Request format | HTTP, JSON for control, raw little-endian floats for vectors | parsing takes more than 5% of a query |
