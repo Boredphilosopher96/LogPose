@@ -10,8 +10,6 @@ pub shareable service Engine {
     fn list() -> Vec<str>;
     fn schema(name: str) -> lp.types.Schema fails { lp.types.Error };
     fn write(name: str, move b: lp.types.Batch) -> lp.types.Seq fails { lp.types.Error };
-    /// Rewrites matching rows. Reads, then commits with `Write.Replace`, retrying rows that moved.
-    fn update_where(name: str, f: lp.types.Filter, set: [(lp.types.FieldId, lp.types.Value)]) -> u64 fails { lp.types.Error };
     fn delete_where(name: str, f: lp.types.Filter) -> u64 fails { lp.types.Error };
     fn get(name: str, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error };
     fn query(name: str, q: lp.query.Query) -> lp.query.Page fails { lp.types.Error };

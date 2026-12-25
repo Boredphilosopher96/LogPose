@@ -1,0 +1,10 @@
+/// Scored index: words and sparse vectors, ranked best first.
+Package {
+    name: "lp.tindex"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.rowset" }
+        Dep { name: "lp.quant" }
+    ]
+}

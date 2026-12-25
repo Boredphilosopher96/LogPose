@@ -20,11 +20,14 @@ pub const ROOT: NodeId = NodeId { n: 0u32 }
     Bool, I64, F64, Time, Str, Bytes, Json,
     List { of: Scalar },
     Vector { dim: u32, metric: Metric },
+    /// Weights on a few of many dimensions, scored by dot product.
+    Sparse,
 }
 @derive(Copy, Eq, Show) pub enum Scalar { Bool, I64, F64, Time, Str }
 
-/// `Auto` indexes every scalar, list and declared JSON path. `None` leaves a field to block scans.
-@derive(Copy, Eq, Show) pub enum Indexing { Auto, None }
+/// `Auto` indexes every scalar, list, sparse vector and JSON path. `Words` does that for a string and
+/// also indexes its words. `None` leaves a field to block scans.
+@derive(Copy, Eq, Show) pub enum Indexing { Auto, Words, None }
 
 @derive(Eq, Show) pub struct Field {
     pub id: FieldId, pub name: str, pub kind: Kind, pub nullable: bool = true, pub indexing: Indexing = .Auto,
@@ -35,6 +38,8 @@ pub const ROOT: NodeId = NodeId { n: 0u32 }
 pub enum Value {
     Null, Bool { v: bool }, I64 { v: i64 }, F64 { v: f64 }, Time { v: i64 }, Str { v: str },
     Bytes { v: Vec<u8> }, Json { v: str }, List { v: Vec<Value> }, Vector { v: Vec<f32> },
+    /// `dims` ascend and are distinct; weights are positive.
+    Sparse { dims: Vec<u32>, weights: Vec<f32> },
 }
 
 @derive(Copy, Eq, Show) pub enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
@@ -47,6 +52,8 @@ pub enum Filter {
     Contains { field: FieldId, value: Value },
     Prefix { field: FieldId, path: str, prefix: str },
     IsNull { field: FieldId, path: str },
+    /// Rows holding all of the words, or any of them. Needs `Indexing.Words`.
+    Match { field: FieldId, words: str, all: bool },
     And { of: Vec<Filter> },
     Or { of: Vec<Filter> },
     Not { of: Box<Filter> },

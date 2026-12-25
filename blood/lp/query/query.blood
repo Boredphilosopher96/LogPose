@@ -3,17 +3,23 @@
 /// plausibly improve the result.
 namespace lp.query
 
-pub struct Near { pub field: lp.types.FieldId, pub vector: Vec<f32>, pub recall: f32 = 0.95 }
+/// One way to rank rows. `Words` and `Sparse` are exact; `Near` reaches the asked recall.
+pub enum Rank {
+    Near { field: lp.types.FieldId, vector: Vec<f32>, recall: f32 },
+    Words { field: lp.types.FieldId, words: str },
+    Sparse { field: lp.types.FieldId, dims: Vec<u32>, weights: Vec<f32> },
+}
 @derive(Copy, Show) pub struct Order { pub field: lp.types.FieldId, pub desc: bool }
-/// With `near`, results are by distance. Else by `order`, or by key. `after` resumes a scroll.
+/// With one `rank`, results are by its score. With several, each finds its own best `limit * 4` rows and
+/// the lists are joined by reciprocal rank. With none, by `order`, or by key. `after` resumes a scroll.
 pub struct Query {
-    pub near: Option<Near>, pub filter: lp.types.Filter, pub order: Option<Order>, pub limit: u32,
+    pub rank: Vec<Rank>, pub filter: lp.types.Filter, pub order: Option<Order>, pub limit: u32,
     pub fields: Vec<lp.types.FieldId>, pub after: Option<Vec<u8>>, pub explain: bool = false,
 }
 pub struct Row { pub loc: lp.types.Loc, pub score: f32, pub values: Vec<lp.types.Value> }
 pub struct Page { pub seq: lp.types.Seq, pub rows: Vec<Row>, pub next: Option<Vec<u8>>, pub explain: Option<Explain> }
 
-@derive(Copy, Eq, Show) pub enum Access { Probe, ScoreMatches, IndexOrder, KeyOrder, SortMatches }
+@derive(Copy, Eq, Show) pub enum Access { Probe, Postings, ScoreMatches, IndexOrder, KeyOrder, SortMatches }
 /// What ran, with the estimate beside the actual.
 @derive(Show) pub struct Explain {
     pub access: Access, pub matches_low: u64, pub matches_high: u64, pub matches: u64, pub clusters: u64, pub codes: u64, pub refined: u64,
