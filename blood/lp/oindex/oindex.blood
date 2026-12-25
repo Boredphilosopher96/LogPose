@@ -1,6 +1,6 @@
 /// One index shape for every non-vector field. Terms are order-preserving bytes, sorted. A field with
 /// few distinct terms keeps one posting set per term. A field with many keeps its rows in term order,
-/// and a bitmap for each eighth or so of them, so a wide range is an OR of whole bitmaps plus two
+/// and a bitmap for each run as long as an eighth of the unit, so a wide range is an OR of whole bitmaps plus two
 /// partial runs of single rows. JSON terms are `path 0x00 kind value`; list fields file a row under
 /// each item.
 ///
@@ -14,7 +14,7 @@
 /// | starts: the first pair of each term, then `M` | `4 * (D + 1)`, or none when `D == M` |
 /// | few terms: one set per term | a bitmap of `R` bits, or `W` per row if that is smaller |
 /// | many terms: rows in term order | `W * M` |
-/// | many terms: one bitmap per `span` pairs | `R` bits each |
+/// | many terms: one bitmap per whole `span(R)` pairs | `R` bits each |
 /// | padding, so that a row number can be read as a `u32` | 4 |
 ///
 /// In a block, a term is the length it shares with the term before it, the length of the rest, and the
@@ -70,8 +70,6 @@ pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std
     starts.push(pairs.to_u32())
     let count = spans.len()
     let few = count <= FEW_TERMS
-    // Few terms or few pairs need no bitmaps over the ordered rows.
-    let span = if few || pairs < MIN_SPANNED { 0u64 } else { (std.num.min(pairs, unit_rows.to_u64()) + SPANS - 1) / SPANS }
 
     let base = out.len()
     out.push_u32_le(MAGIC)
@@ -79,7 +77,6 @@ pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std
     out.push_u32_le(count.to_u32())
     out.push_u32_le(pairs.to_u32())
     out.push_u32_le(max_per_row)
-    out.push_u32_le(span.to_u32())
     out.push_u64_le(if one_len && count > 0 { spans[0].to - spans[0].from } else { MIXED })
     out.push_u64_le(0u64)
     out.push_u64_le(0u64)
@@ -88,7 +85,7 @@ pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std
     if one_len && count > 0 {
         for i in 0..count { out.push_bytes(terms[spans[i].from..spans[i].to]) }
     } else { put_blocks(terms, spans, mut out) }
-    out.put_u64_le(base + 32, out.len() - terms_at)
+    out.put_u64_le(base + 28, out.len() - terms_at)
     if count != pairs { for i in 0..starts.len() { out.push_u32_le(starts[i]) } }
 
     let w = width_for(unit_rows)
@@ -102,18 +99,12 @@ pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std
         }
     } else {
         put_rows(kept, w, mut out)
-        if span > 0 {
-            let bits = lp.rowset.RowSet.empty(unit_rows)
-            let a: u64 = 0
-            while a < pairs {
-                let b = std.num.min(a + span, pairs)
-                put_bitmap(kept[a..b], mut bits, mut out)
-                a = b
-            }
-        }
+        let bits = lp.rowset.RowSet.empty(unit_rows)
+        let each = span(unit_rows)
+        for s in 0..pairs / each { put_bitmap(kept[s * each..(s + 1) * each], mut bits, mut out) }
     }
     out.push_u32_le(0)
-    out.put_u64_le(base + 40, out.len() - base)
+    out.put_u64_le(base + 36, out.len() - base)
 }
 
 @derive(Copy) pub enum Bound { Open, At { incl: bool } }
@@ -141,22 +132,17 @@ pub fn select(index: [u8], r: Range, mut out: lp.rowset.RowSet) fails { lp.types
     let from = start(x, first)?
     let to = start(x, last)?
     if from > to { fail corrupt("starts") }
-    if x.span > 0 {
-        let a = (from + x.span - 1) / x.span
-        let b = if to == x.pairs { (to + x.span - 1) / x.span } else { to / x.span }
-        if a < b {
-            or_rows(x, x.sets_at + from * x.w, a * x.span - from, mut out)?
-            let size = bitmap_bytes(x.rows)
-            for s in a..b {
-                let at = x.spans_at + s * size
-                out.or_bytes(x.bytes[at..at + size])
-            }
-            let tail = std.num.min(b * x.span, to)
-            or_rows(x, x.sets_at + tail * x.w, to - tail, mut out)?
-            return
-        }
+    let each = span(x.rows)
+    let a = (from + each - 1) / each
+    let b = to / each
+    if a >= b { return or_rows(x, x.sets_at + from * x.w, to - from, mut out)? }
+    or_rows(x, x.sets_at + from * x.w, a * each - from, mut out)?
+    let size = bitmap_bytes(x.rows)
+    for s in a..b {
+        let at = x.spans_at + s * size
+        out.or_bytes(x.bytes[at..at + size])
     }
-    or_rows(x, x.sets_at + from * x.w, to - from, mut out)?
+    or_rows(x, x.sets_at + b * each * x.w, to - b * each, mut out)?
 }
 
 /// Lower and upper bound on how many rows `select` would add. Reads the terms and starts, no rows. The
@@ -215,20 +201,18 @@ pub fn walk(index: [u8], r: Range, desc: bool, keep: lp.rowset.RowSet, each: ([u
 
 /// Up to this many terms, a set per term costs less than ordered rows and reads as fast.
 priv const FEW_TERMS: u64 = 16
-/// Below this many pairs, setting single rows is as fast as reading bitmaps.
-priv const MIN_SPANNED: u64 = 4096
-/// Bitmaps for each unit's worth of pairs. Each costs one bit per row, and the pairs that a range has
-/// to add one by one are at most two in `SPANS`.
-priv const SPANS: u64 = 8
+/// How many pairs one bitmap covers. A bitmap has a bit per row, so an eighth of the rows makes it cost
+/// one byte per pair, however few rows have the field. A range adds fewer than two spans one by one.
+@inline priv fn span(rows: u32) -> u64 { std.num.max(rows.to_u64() / 8, 1) }
 priv const BLOCK_TERMS: u64 = 16
-priv const HEADER: u64 = 48
+priv const HEADER: u64 = 44
 priv const MAGIC: u32 = 0x3149_504c
 priv const MIXED: u64 = 0xffff_ffff_ffff_ffff
 priv const NO_BLOCK: u64 = 0xffff_ffff_ffff_ffff
 
 /// A section whose sizes have been checked, so that every part lies inside `bytes`.
 @derive(Copy) priv struct Open {
-    bytes: [u8], rows: u32, count: u64, pairs: u64, max_per_row: u32, span: u64,
+    bytes: [u8], rows: u32, count: u64, pairs: u64, max_per_row: u32,
     /// The length of every term, or `MIXED`.
     term_len: u64,
     few: bool, w: u64, starts_at: u64, sets_at: u64, spans_at: u64,
@@ -244,10 +228,9 @@ priv fn open(b: [u8]) -> Open from { b } fails { lp.types.Error } {
     let count = std.bytes.load_u32_le(b, 8).to_u64()
     let pairs = std.bytes.load_u32_le(b, 12).to_u64()
     let max_per_row = std.bytes.load_u32_le(b, 16)
-    let span = std.bytes.load_u32_le(b, 20).to_u64()
-    let term_len = std.bytes.load_u64_le(b, 24)
-    let term_bytes = std.bytes.load_u64_le(b, 32)
-    if std.bytes.load_u64_le(b, 40) != b.len || term_bytes > b.len { fail corrupt("length") }
+    let term_len = std.bytes.load_u64_le(b, 20)
+    let term_bytes = std.bytes.load_u64_le(b, 28)
+    if std.bytes.load_u64_le(b, 36) != b.len || term_bytes > b.len { fail corrupt("length") }
     if count > pairs || (count == 0) != (pairs == 0) || (pairs > 0 && max_per_row == 0) { fail corrupt("counts") }
     if term_len == MIXED { if term_bytes < (count + BLOCK_TERMS - 1) / BLOCK_TERMS * 8 { fail corrupt("terms") } }
     else if term_len > b.len / std.num.max(count, 1) || term_bytes != count * term_len { fail corrupt("terms") }
@@ -256,12 +239,12 @@ priv fn open(b: [u8]) -> Open from { b } fails { lp.types.Error } {
     let starts_at = HEADER + term_bytes
     let sets_at = starts_at + if count == pairs { 0u64 } else { (count + 1) * 4 }
     let spans_at = if few { sets_at } else { sets_at + pairs * w }
-    let spans = if span == 0 { 0u64 } else { (pairs + span - 1) / span }
+    let spans = if few { 0u64 } else { pairs / span(rows) }
     let size = bitmap_bytes(rows)
     if spans_at + 4 > b.len || (size > 0 && spans > b.len / size) { fail corrupt("length") }
     // A few-term section ends with sets whose sizes come from `starts`; `set_bytes` checks each.
     if !few && spans_at + spans * size + 4 != b.len { fail corrupt("length") }
-    Open { bytes: b, rows, count, pairs, max_per_row, span, term_len, few, w, starts_at, sets_at, spans_at }
+    Open { bytes: b, rows, count, pairs, max_per_row, term_len, few, w, starts_at, sets_at, spans_at }
 }
 
 @inline priv fn width_for(rows: u32) -> u64 { if rows <= 0x100 { 1 } else if rows <= 0x1_0000 { 2 } else if rows <= 0x100_0000 { 3 } else { 4 } }

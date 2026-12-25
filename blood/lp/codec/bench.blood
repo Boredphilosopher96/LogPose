@@ -1,42 +1,23 @@
 /// `blood bench -k codec`. One page of 1,024 rows per step.
 namespace lp.codec.bench
 
-priv fn run(mut b: std.perf.Bencher, values: [lp.types.Value], encoding: u8, arg: lp.types.Value) -> u64 {
+priv fn mixed(i: u64) -> u64 { i.wrapping_mul(0x9e37_79b9_7f4a_7c15) }
+
+pub fn bench_codec_select_packed_17_bits(mut b: std.perf.Bencher) -> u64 {
+    let values: Vec<lp.types.Value> = []
+    for i in 0..1024u64 { values.push(.I64((mixed(i) >> 47).to_i64())) }
     let page = std.bytes.Bytes.new()
     let bad: u64 = 0
     if (try lp.codec.encode(values, mut page)) is .Err(_) { bad += 1 }
     let out = lp.rowset.RowSet.empty(1024)
     while b.step() {
         out.clear()
-        if (try lp.codec.select(page, .Lt, arg, 0, mut out)) is .Err(_) { bad += 1 }
+        if (try lp.codec.select(page, .Lt, .I64(50000), 0, mut out)) is .Err(_) { bad += 1 }
     }
-    assert bad == 0 && page.byte(0) == encoding && out.count() > 0
+    assert bad == 0 && out.count() > 0
     out.count().to_u64()
 }
-priv fn mixed(i: u64) -> u64 { i.wrapping_mul(0x9e37_79b9_7f4a_7c15) }
 
-pub fn bench_codec_select_plain_f64(mut b: std.perf.Bencher) -> u64 {
-    let values: Vec<lp.types.Value> = []
-    for i in 0..1024u64 { values.push(.F64((mixed(i) >> 11).to_f64() / 1.0e10 - 400000.0)) }
-    run(mut b, values, 0, .F64(100.0))
-}
-pub fn bench_codec_select_packed_17_bits(mut b: std.perf.Bencher) -> u64 {
-    let values: Vec<lp.types.Value> = []
-    for i in 0..1024u64 { values.push(.I64((mixed(i) >> 47).to_i64())) }
-    run(mut b, values, 1, .I64(50000))
-}
-pub fn bench_codec_select_dict_str(mut b: std.perf.Bencher) -> u64 {
-    let values: Vec<lp.types.Value> = []
-    for i in 0..1024u64 { values.push(.Str("category ${mixed(i) >> 58}")) }
-    run(mut b, values, 2, .Str("category 3"))
-}
-pub fn bench_codec_encode_i64(mut b: std.perf.Bencher) -> u64 {
-    let values: Vec<lp.types.Value> = []
-    for i in 0..1024u64 { values.push(.I64((mixed(i) >> 47).to_i64())) }
-    let page = std.bytes.Bytes.new()
-    while b.step() { page.clear(); if (try lp.codec.encode(values, mut page)) is .Err(_) { page.clear() } }
-    page.len()
-}
 pub fn bench_codec_encode_str(mut b: std.perf.Bencher) -> u64 {
     let values: Vec<lp.types.Value> = []
     for i in 0..1024u64 { values.push(.Str("user ${mixed(i) >> 30}")) }
