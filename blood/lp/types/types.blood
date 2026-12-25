@@ -9,12 +9,14 @@ namespace lp.types
 /// A node of the router tree. Never reused. `ROOT` holds rows that were not routed yet.
 @derive(Copy, Eq, Ord, Hash, Show) pub struct NodeId { pub n: u32 }
 pub const ROOT: NodeId = NodeId { n: 0u32 }
-/// Stable for the life of a field: a rename keeps it, a drop retires it.
+/// A field of one schema.
 @derive(Copy, Eq, Ord, Hash, Show) pub struct FieldId { pub n: u16 }
 /// Where a row lives now. Rows are dense `0..unit.rows`.
 @derive(Copy, Eq, Hash, Show) pub struct Loc { pub unit: UnitId, pub row: u32 }
 
 @derive(Copy, Eq, Show) pub enum Metric { L2, Cosine, Dot }
+/// The widest vector field. Beyond it the lookup tables of `lp.quant` have too few steps.
+pub const MAX_DIM: u32 = 16384
 
 @derive(Copy, Eq, Show) pub enum Kind {
     Bool, I64, F64, Time, Str, Bytes, Json,
@@ -32,8 +34,9 @@ pub const ROOT: NodeId = NodeId { n: 0u32 }
 @derive(Eq, Show) pub struct Field {
     pub id: FieldId, pub name: str, pub kind: Kind, pub nullable: bool = true, pub indexing: Indexing = .Auto,
 }
+/// Fixed when the collection is created: a JSON field takes the keys that come later.
 /// `key` is an ordered list of scalar fields: one for a document id, several for a wide-row table.
-@derive(Eq, Show) pub struct Schema { pub version: u32, pub key: Vec<FieldId>, pub fields: Vec<Field> }
+@derive(Eq, Show) pub struct Schema { pub key: Vec<FieldId>, pub fields: Vec<Field> }
 
 pub enum Value {
     Null, Bool { v: bool }, I64 { v: i64 }, F64 { v: f64 }, Time { v: i64 }, Str { v: str },
@@ -62,17 +65,14 @@ pub enum Filter {
 /// A write batch is atomic. Columns are row-major `Value`s in schema field order.
 pub enum Write {
     Put { row: Vec<Value> },
-    /// The row the caller read and changed. Refused with `Conflict` if `seen` is no longer the row's place.
-    Replace { row: Vec<Value>, seen: Loc },
     Delete { key: Vec<Value> },
 }
-pub struct Batch { pub schema: u32, pub writes: Vec<Write> }
+pub struct Batch { pub writes: Vec<Write> }
 
 /// One error type from the disk to the wire.
 @derive(Show) pub enum Error {
     Invalid { why: str },
     NotFound,
-    Conflict,
     /// Memory or flush backlog is full. Retry after a delay.
     Busy,
     /// Stored bytes failed a checksum. `at` names the file and offset.
@@ -133,44 +133,7 @@ pub fn prefix_end(prefix: [u8], mut out: std.bytes.Bytes) -> bool {
     true
 }
 
-/// The inverse of `encode_key`. Accepts only bytes that `encode_key` can write for `kinds`, so two
-/// different byte strings never decode to equal tuples. Anything else fails `Corrupt`.
-pub fn decode_key(bytes: [u8], kinds: [Scalar]) -> Vec<Value> fails { Error } {
-    let out: Vec<Value> = Vec.with_capacity(kinds.len)
-    let at: u64 = 0
-    for k in 0..kinds.len {
-        match kinds[k] {
-            .Bool => {
-                if at >= bytes.len || bytes[at] > 1 { fail bad_key(at) }
-                out.push(.Bool(bytes[at] == 1))
-                at += 1
-            },
-            .I64 => out.push(.I64((take_word(bytes, mut at)? ^ SIGN).to_i64())),
-            .Time => out.push(.Time((take_word(bytes, mut at)? ^ SIGN).to_i64())),
-            .F64 => {
-                let from = at
-                let w = take_word(bytes, mut at)?
-                let v = std.f64.from_bits(if w & SIGN != 0 { w ^ SIGN } else { ~w })
-                if v.is_nan() || w == ~SIGN { fail bad_key(from) }
-                out.push(.F64(v))
-            },
-            .Str => out.push(.Str(take_escaped(bytes, mut at)?)),
-        }
-    }
-    if at != bytes.len { fail bad_key(at) }
-    out
-}
-
 priv const SIGN: u64 = 0x8000_0000_0000_0000
-
-priv fn bad_key(at: u64) -> Error { .Corrupt { at: "key byte $at" } }
-
-priv fn take_word(bytes: [u8], mut at: u64) -> u64 fails { Error } {
-    if bytes.len - at < 8 { fail bad_key(at) }
-    let w = std.bytes.load_u64_be(bytes, at)
-    at += 8
-    w
-}
 
 priv fn push_escaped(s: [u8], mut out: std.bytes.Bytes) {
     let from: u64 = 0
@@ -182,21 +145,4 @@ priv fn push_escaped(s: [u8], mut out: std.bytes.Bytes) {
         from = zero + 1
     }
     out.push_u16_be(0u16)
-}
-
-priv fn take_escaped(bytes: [u8], mut at: u64) -> str fails { Error } {
-    let from = at
-    let text = std.bytes.Bytes.new()
-    loop {
-        let zero = std.bytes.find_byte(bytes, at, bytes.len, 0u8)
-        if bytes.len - zero < 2 { fail bad_key(zero) }
-        text.push_bytes(bytes[at..zero])
-        at = zero + 2
-        match bytes[zero + 1] {
-            0 => break,
-            0xff => text.push_byte(0u8),
-            _ => fail bad_key(zero + 1),
-        }
-    }
-    text.into_str() catch { std.Malformed { .. } => fail bad_key(from) }
 }

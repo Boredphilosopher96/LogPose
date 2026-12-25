@@ -22,7 +22,7 @@ priv fn field(id: lp.types.FieldId, kind: lp.types.Kind, indexing: lp.types.Inde
 }
 priv fn schema() -> lp.types.Schema {
     lp.types.Schema {
-        version: 1, key: [KEY_A, KEY_B],
+        key: [KEY_A, KEY_B],
         fields: [
             field(WHOLE, .I64, .Auto), field(KEY_A, .Str, .Auto), field(KEY_B, .I64, .None), field(REAL, .F64, .Auto),
             field(TEXT, .Str, .Auto), field(FLAG, .Bool, .Auto), field(INTS, .List(.I64), .Auto), field(DOC, .Json, .Auto),
