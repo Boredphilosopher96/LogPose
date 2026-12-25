@@ -57,6 +57,7 @@ type LoadResult struct {
 	IngestSeconds float64   `json:"ingest_seconds"`
 	RowsPerSecond float64   `json:"rows_per_second"`
 	SettleSeconds float64   `json:"settle_seconds"`
+	IdleCores     float64   `json:"idle_cores"` // still busy when measuring began
 	ServerCores   float64   `json:"server_cores"`
 	ClientCores   float64   `json:"client_cores"`
 	Footprint     Footprint `json:"footprint"`
@@ -359,12 +360,15 @@ func load(ctx context.Context, s *server, rows, batch int, put func(from, to int
 	if err := settle(ctx); err != nil {
 		return nil, fmt.Errorf("settle: %w", err)
 	}
-	settled := time.Since(start)
+	settled, idle, err := s.awaitIdle(ctx, start)
+	if err != nil {
+		return nil, fmt.Errorf("settle: %w", err)
+	}
 	logf("settled in %.1fs", settled.Seconds())
 	return &LoadResult{
 		Rows: rows, Clients: clients, BatchRows: batch,
 		IngestSeconds: ingest.Seconds(), RowsPerSecond: float64(rows) / ingest.Seconds(),
-		SettleSeconds: settled.Seconds(), ServerCores: serverCores, ClientCores: clientCores, Footprint: s.footprint(ctx),
+		SettleSeconds: settled.Seconds(), IdleCores: idle, ServerCores: serverCores, ClientCores: clientCores, Footprint: s.footprint(ctx),
 	}, nil
 }
 

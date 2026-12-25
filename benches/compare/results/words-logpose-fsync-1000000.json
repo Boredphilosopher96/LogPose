@@ -1,0 +1,91 @@
+{
+  "system": "logpose",
+  "image": "debian:trixie-slim",
+  "version": "2026-12-25T21:18Z",
+  "workload": "words",
+  "durability": "fsync",
+  "rows": 1000000,
+  "started": "2026-12-25T21:30:30.879309197Z",
+  "harness_commit": "fdba6ab79f8a",
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpus": 4,
+    "memory_bytes": 16868495360,
+    "kernel": "6.18.44-fc-v5705",
+    "filesystem": "ext2/ext3",
+    "mount_options": "rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534",
+    "fdatasync_4k_p50_ms": 0.10573,
+    "fdatasync_4k_p99_ms": 0.346017,
+    "load_average_before": "3.87 5.86 5.60"
+  },
+  "limits": {
+    "server_cpus": "0,1",
+    "client_cpus": "2,3",
+    "server_memory_mb": 10240
+  },
+  "notes": [
+    "Speaks JSON over HTTP, which costs both sides more than the binary protocols of the others."
+  ],
+  "load": {
+    "rows": 1000000,
+    "clients": 8,
+    "batch_rows": 500,
+    "ingest_seconds": 21.403563176,
+    "rows_per_second": 46721.19271810353,
+    "settle_seconds": 3.824002237,
+    "idle_cores_after_settling": 0.009359454333333333,
+    "server_cores": 1.5410399324531607,
+    "client_cores": 0.08262941947830005,
+    "footprint": {
+      "anonymous_rss_bytes": 2663133184,
+      "disk_bytes": 1150373888
+    }
+  },
+  "ranked": {
+    "recall": 0.9997999999999999,
+    "runs": [
+      {
+        "clients": 1,
+        "seconds": 8.000459753,
+        "ops": 4742,
+        "errors": 0,
+        "qps": 592.5909443169472,
+        "p50_ms": 1.4367150000000002,
+        "p95_ms": 3.379699,
+        "p99_ms": 4.575779000000001,
+        "p999_ms": 6.087409,
+        "max_ms": 6.932485000000001,
+        "server_cores": 0.6896071743790948,
+        "client_cores": 0.14490129764921272
+      },
+      {
+        "clients": 4,
+        "seconds": 8.000975945,
+        "ops": 12972,
+        "errors": 0,
+        "qps": 1620.802273265677,
+        "p50_ms": 2.154579,
+        "p95_ms": 5.128557,
+        "p99_ms": 6.961514,
+        "p999_ms": 9.69376,
+        "max_ms": 13.606076999999999,
+        "server_cores": 1.614720706425021,
+        "client_cores": 0.25911226508505647
+      },
+      {
+        "clients": 16,
+        "seconds": 8.000464255,
+        "ops": 16760,
+        "errors": 0,
+        "qps": 2092.8785463338086,
+        "p50_ms": 6.5887530000000005,
+        "p95_ms": 16.640556,
+        "p99_ms": 24.509687,
+        "p999_ms": 37.002127,
+        "max_ms": 59.157538,
+        "server_cores": 1.9454444633350843,
+        "client_cores": 0.24508065251020858
+      }
+    ]
+  }
+}
