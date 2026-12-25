@@ -23,6 +23,9 @@ pub shareable service Power {
     /// Cuts the power now and restarts: unsynced changes land or vanish by `seed`, and every open
     /// handle and lock is gone.
     fn crash(seed: u64);
+    /// Kills the process but not the machine: handles and locks are gone, unsynced changes stay visible
+    /// and unsynced, and power is back if a cut took it.
+    fn kill();
     /// Power fails during the `at`th change counted from now (1 is the next one). That call and all
     /// later ones fail `Io` until `crash`. 0 disarms.
     fn cut(at: u64);
@@ -201,6 +204,11 @@ priv fn crash(mut s: State, seed: u64) {
     s.names.clear()
     s.bad_dirs = Set.new()
     s.live = s.disk.clone()
+    kill(mut s)
+}
+priv fn kill(mut s: State) {
+    for n in mut s.inodes { n.failed = false }
+    s.bad_dirs = Set.new()
     for h in mut s.handles { h = .None }
     s.dead = false
     s.cut_at = 0
@@ -363,6 +371,7 @@ pub layer Sim(f: Faults): lp.disk.Disk, Power {
     }
     fn lock(dir: str) -> lp.disk.File fails { lp.types.Error } { m.with_mutex({ mut s => lock(mut s, norm(dir))? }) }
     fn crash(seed: u64) { m.with_mutex({ mut s => crash(mut s, seed) }) }
+    fn kill() { m.with_mutex({ mut s => kill(mut s) }) }
     fn cut(at: u64) { m.with_mutex({ mut s => s.cut_at = if at == 0 { 0 } else { s.changes.saturating_add(at) } }) }
     fn changes() -> u64 { m.with_mutex({ mut s => s.changes }) }
     fn syncs() -> u64 { m.with_mutex({ mut s => s.syncs }) }

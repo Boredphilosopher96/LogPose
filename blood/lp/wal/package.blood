@@ -2,8 +2,10 @@
 Package {
     name: "lp.wal"
     caps: []
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "lp.types" }
         Dep { name: "lp.disk" }
     ]
+    test_deps: [Dep { name: "lp.disk_sim" }]
 }

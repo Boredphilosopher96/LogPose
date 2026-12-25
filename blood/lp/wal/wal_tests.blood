@@ -1,0 +1,283 @@
+namespace lp.wal
+
+/// Small enough that a short run rolls files, runs out of zeros and trims.
+priv const SMALL: Options = Options { segment_bytes: 24_576, ahead: 8192 }
+
+priv struct Got { at: Vec<Lsn>, frames: Vec<Frame> }
+priv fn same(a: Frame, b: Frame) -> bool { a.collection == b.collection && a.seq == b.seq && a.body == b.body }
+
+/// A frame that names itself, so a lost, repeated or reordered one shows.
+priv fn frame(mut rng: u64, id: u64) -> Frame {
+    rng = std.rand.splitmix_mix(rng + 1)
+    let n = [0u64, 7, 90, 4000, 4096, 9000][rng % 6] + rng / 8 % 5
+    let body = Vec.with_capacity<u8>(n)
+    for i in 0..n { body.push((rng >> (i % 8 * 8)).to_u8()) }
+    Frame { collection: (rng % 5).to_u32(), seq: lp.types.Seq { n: id }, body }
+}
+priv fn group(mut rng: u64, mut id: u64) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for _i in 0..1 + rng % 3 { out.push(frame(mut rng, id)); id += 1 }
+    out
+}
+priv fn open(from: Lsn, mut got: Got) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
+    got = Got { at: [], frames: [] }
+    Wal.open_with("d", from, SMALL, { l, f => got.at.push(l); got.frames.push(Frame { collection: f.collection, seq: f.seq, body: f.body.clone() }) })?
+}
+
+/// What a run knows. `acked` holds frames from `base` on, `maybe` the group whose fate is open.
+priv struct Run { acked: Vec<Frame>, base: Lsn, next: Lsn, maybe: Vec<Frame>, rng: u64, id: u64 }
+
+/// Commits and trims until the log closes or `steps` are done. A commit that fails `Io` promises its
+/// frames are gone; `Unknown` promises nothing.
+priv fn work(mut r: Run, mut w: Wal, steps: u64) needs { lp.disk.Disk } {
+    r.maybe = []
+    for _i in 0..steps {
+        let g = group(mut r.rng, mut r.id)
+        if r.rng % 7 == 0 {
+            // A checkpoint: everything so far is stored elsewhere.
+            r.base = r.next
+            r.acked = []
+            let _ = try w.trim(r.base)
+        }
+        match try w.commit(g) {
+            .Ok(l) => { r.next = l; std.Vec.append_move(mut r.acked, move g) }
+            .Err(e) => if e is .Unknown { .. } { r.maybe = move g; return }
+        }
+    }
+}
+/// The log must hold exactly `acked`, or `acked` and the whole of `maybe`.
+priv fn judge(mut r: Run, got: Got) -> bool {
+    let n = r.acked.len()
+    if got.frames.len() != n && got.frames.len() != n + r.maybe.len() { return false }
+    for i in 0..got.frames.len() {
+        if !same(got.frames[i], if i < n { r.acked[i] } else { r.maybe[i - n] }) { return false }
+        if i > 0 && got.at[i] <= got.at[i - 1] { return false }
+    }
+    if got.frames.len() > n { std.Vec.append_move(mut r.acked, std.mem.take(mut r.maybe)) }
+    true
+}
+
+/// Lives through `rounds` of work, each ended by a power cut at a seeded change, or by a killed
+/// process followed by a power cut. The opening itself is cut too.
+priv fn survives(seed: u64, rounds: u64, faults: lp.disk_sim.Faults, first_cut: u64) -> bool fails { lp.types.Error } {
+    provide { lp.disk_sim.Sim(faults) } {
+        let r = Run { acked: [], base: Lsn { n: 0 }, next: Lsn { n: 0 }, maybe: [], rng: seed, id: 0 }
+        let got = Got { at: [], frames: [] }
+        for round in 0..rounds {
+            let dice = std.rand.splitmix_mix(seed * 100 + round)
+            let _ = lp.disk.Disk.lock("d")?
+            lp.disk_sim.Power.cut(if round == 0 && first_cut != 0 { first_cut } else { 1 + dice % 40 })
+            match try open(r.base, mut got) {
+                .Ok(opened) => {
+                    let w = move opened
+                    if !judge(mut r, got) { Wal.close(move w); return false }
+                    r.next = w.next()
+                    work(mut r, mut w, 12)
+                    Wal.close(move w)
+                }
+                .Err(e) => if e is .Corrupt { .. } { return false }
+            }
+            if dice % 3 == 0 {
+                // What a restarted process reads and accepts must survive the next power cut.
+                lp.disk_sim.Power.kill()
+                if dice % 2 == 0 { lp.disk_sim.Power.cut(1 + dice / 4096 % 12) }
+                match try open(r.base, mut got) {
+                    .Ok(opened) => {
+                        let w = move opened
+                        let ok = judge(mut r, got)
+                        r.next = w.next()
+                        if ok { work(mut r, mut w, dice / 64 % 4) }
+                        Wal.close(move w)
+                        if !ok { return false }
+                    }
+                    .Err(e) => if e is .Corrupt { .. } { return false }
+                }
+            }
+            lp.disk_sim.Power.crash(dice)
+        }
+        lp.disk_sim.Power.faults(lp.disk_sim.Faults { seed })
+        let _ = lp.disk.Disk.lock("d")?
+        let w = open(r.base, mut got)?
+        errdefer Wal.close(move w)
+        let ok = judge(mut r, got) && w.commit([frame(mut r.rng, r.id)])? > r.base
+        Wal.close(move w)
+        ok
+    }
+}
+
+test "every power cut in a run keeps exactly the acknowledged groups" {
+    for cut in 1u64..60 { for seed in 0u64..24 {
+        assert survives(seed, 2, lp.disk_sim.Faults { seed }, cut)?
+    } }
+}
+
+test "thousands of random runs survive repeated power cuts" {
+    for seed in 0u64..3000 { assert survives(seed, 5, lp.disk_sim.Faults { seed }, 0)? }
+}
+
+test "failed syncs and full disks lose nothing acknowledged" {
+    for seed in 0u64..1500 {
+        assert survives(seed, 5, lp.disk_sim.Faults { seed, fail_sync_every: 3 + (seed % 11).to_u32() }, 0)?
+        assert survives(seed, 5, lp.disk_sim.Faults { seed, fail_write_every: 2 + (seed % 7).to_u32() }, 0)?
+    }
+}
+
+priv fn refuses(from: Lsn) -> bool needs { lp.disk.Disk } {
+    let got = Got { at: [], frames: [] }
+    match try open(from, mut got) { .Ok(x) => { Wal.close(move x); false }, .Err(e) => e is .Corrupt { .. } }
+}
+
+test "a flipped bit in any durable group but the last is corruption" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let got = Got { at: [], frames: [] }
+        let w = open(Lsn { n: 0 }, mut got)?
+        let id: u64 = 0
+        let ends: Vec<u64> = []
+        for _i in 0..16u64 { let l = w.commit([Frame { collection: 1, seq: lp.types.Seq { n: id }, body: [1, 2, 3] }]) ?? Lsn { n: 0 }; ends.push(l.n); id += 1 }
+        Wal.close(move w)
+        let names = [n.clone() for n in lp.disk.Disk.list("d")? if start_of(n) is .Some(_)]
+        assert names.len() > 2
+        for i in 0..ends.len() - 1 {
+            let begin = if i == 0 { 0 } else { ends[i - 1] }
+            let file: u64 = 0
+            for n in names { let s = start_of(n) ?? 0; if s <= begin { file = s } }
+            for at in [0u64, 8, 16, 24, 28, 32] {
+                lp.disk_sim.Power.flip(path_of("d", file), begin - file + at)?
+                assert refuses(Lsn { n: 0 })
+                lp.disk_sim.Power.flip(path_of("d", file), begin - file + at)?
+            }
+        }
+        let fine = open(Lsn { n: 0 }, mut got)?
+        Wal.close(move fine)
+        assert got.frames.len() == 16
+        // Damage to the whole tail, or a tail in another format version, is not a torn commit.
+        let last = start_of(names[names.len() - 1]) ?? 0
+        let tail = ends[ends.len() - 3] - last
+        for at in [HEAD, 7] {
+            for i in 0..2u64 { lp.disk_sim.Power.flip(path_of("d", last), tail + i * BLOCK + at)? }
+            assert refuses(Lsn { n: 0 })
+            for i in 0..2u64 { lp.disk_sim.Power.flip(path_of("d", last), tail + i * BLOCK + at)? }
+        }
+        // So is a file under another's name: its groups state where they belong.
+        let (a, b) = (path_of("d", start_of(names[0]) ?? 0), path_of("d", start_of(names[1]) ?? 0))
+        lp.disk.Disk.rename(a, "d/tmp")?
+        lp.disk.Disk.rename(b, a)?
+        lp.disk.Disk.rename("d/tmp", b)?
+        assert refuses(Lsn { n: 0 })
+        lp.disk.Disk.rename(a, "d/tmp")?
+        lp.disk.Disk.rename(b, a)?
+        lp.disk.Disk.rename("d/tmp", b)?
+        // A lost file is corruption too, unless the reader starts after it.
+        lp.disk.Disk.remove(path_of("d", start_of(names[1]) ?? 0))?
+        assert refuses(Lsn { n: 0 })
+        let later = open(Lsn { n: start_of(names[2]) ?? 0 }, mut got)?
+        Wal.close(move later)
+        assert refuses(Lsn { n: 1 << 40 })
+    }
+}
+
+test "a file cut inside the last group's padding opens without it" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let got = Got { at: [], frames: [] }
+        let w = open(Lsn { n: 0 }, mut got)?
+        assert (try w.commit([Frame { collection: 1, seq: lp.types.Seq { n: 1 }, body: Vec.filled<u8>(5000, 7) }])) is .Ok(_)
+        Wal.close(move w)
+        let f = lp.disk.Disk.open(path_of("d", 0))?
+        lp.disk.Disk.truncate(f, 6000)?
+        lp.disk.Disk.sync(f)?
+        let again = open(Lsn { n: 0 }, mut got)?
+        Wal.close(move again)
+        assert got.frames.is_empty()
+    }
+}
+
+test "frames made of the log's own marks replay, and a torn one is not mistaken for a group" {
+    let forged = std.bytes.Bytes.new()
+    add(mut forged, [Frame { collection: 7, seq: lp.types.Seq { n: 7 }, body: [1, 2, 3] }])?
+    seal(mut forged, Lsn { n: BLOCK })
+    for seed in 0u64..200 {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+            let _ = lp.disk.Disk.lock("d")?
+            let got = Got { at: [], frames: [] }
+            let w = open(Lsn { n: 0 }, mut got)?
+            // Lands a whole forged group exactly on the second block, and marks on later ones.
+            let body = Vec.filled<u8>(BLOCK - HEAD - FRAME_HEAD, 9)
+            body.push_bytes(forged)
+            for _i in 0..2 * BLOCK / 8 { body.push_bytes(forged.view_range(0, 8)) }
+            let mine = Frame { collection: 1, seq: lp.types.Seq { n: 1 }, body }
+            lp.disk_sim.Power.cut(if seed % 2 == 0 { 1 } else { 3 })
+            let ok = (try w.commit([Frame { collection: 1, seq: mine.seq, body: mine.body.clone() }])) is .Ok(_)
+            Wal.close(move w)
+            lp.disk_sim.Power.crash(seed)
+            let _ = lp.disk.Disk.lock("d")?
+            let again = open(Lsn { n: 0 }, mut got)?
+            Wal.close(move again)
+            assert got.frames.len() == 1 || got.frames.is_empty() && !ok
+            if got.frames.len() == 1 { assert same(got.frames[0], mine) }
+        }
+    }
+}
+
+test "building a group in a warm buffer does not allocate" {
+    let out = std.bytes.Bytes.new()
+    let rng: u64 = 3
+    let g = [frame(mut rng, 1), frame(mut rng, 2), frame(mut rng, 3)]
+    add(mut out, g)?
+    seal(mut out, Lsn { n: 0 })
+    let first = out.view_of().to_vec()
+    rebuild(mut out, g)
+    assert first == out.view_of().to_vec()
+}
+@budget(max_heap_allocs: 0) priv fn rebuild(mut out: std.bytes.Bytes, g: [Frame]) {
+    out.clear()
+    add(mut out, g) ?? ()
+    seal(mut out, Lsn { n: 0 })
+}
+
+test "committers on many threads share syncs, and each group's frames replay" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), std.tasks.PoolTasks } {
+        let _ = lp.disk.Disk.lock("d")?
+        let got = Got { at: [], frames: [] }
+        let w = open(Lsn { n: 0 }, mut got)?
+        let bad = std.sync.Atomic.new<u64>(0)
+        provide { Log.Grouped(move w) } {
+            std.tasks.parallel_for(8, { t =>
+                let last = Lsn { n: 0 }
+                for i in 0..200u64 {
+                    let two: Vec<Frame> = [Frame { collection: t.to_u32(), seq: lp.types.Seq { n: i * 2 }, body: [1] }, Frame { collection: t.to_u32(), seq: lp.types.Seq { n: i * 2 + 1 }, body: [2] }]
+                    let l = Log.commit(two) ?? Lsn { n: 0 }
+                    if l <= last { let _ = bad.fetch_add(1, .Relaxed) }
+                    last = l
+                }
+            })
+        }
+        assert bad.load(.Relaxed) == 0
+        let again = open(Lsn { n: 0 }, mut got)?
+        Wal.close(move again)
+        assert got.frames.len() == 3200
+        let next = Vec.filled<u64>(8, 0)
+        for f in got.frames { let c = f.collection.to_u64(); assert f.seq.n == next[c]; next[c] += 1 }
+    }
+}
+
+test "every caller of a failed group hears it" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), std.tasks.PoolTasks } {
+        let _ = lp.disk.Disk.lock("d")?
+        let got = Got { at: [], frames: [] }
+        let w = open(Lsn { n: 0 }, mut got)?
+        lp.disk_sim.Power.cut(30)
+        let good = std.sync.Atomic.new<u64>(0)
+        provide { Log.Grouped(move w) } {
+            std.tasks.parallel_for(6, { t => for i in 0..50u64 {
+                if (try Log.commit([Frame { collection: t.to_u32(), seq: lp.types.Seq { n: i }, body: [] }])) is .Ok(_) { let _ = good.fetch_add(1, .Relaxed) }
+            } })
+        }
+        lp.disk_sim.Power.crash(4)
+        let _ = lp.disk.Disk.lock("d")?
+        let again = open(Lsn { n: 0 }, mut got)?
+        Wal.close(move again)
+        assert good.load(.Relaxed) < 300 && got.frames.len() >= good.load(.Relaxed)
+    }
+}
