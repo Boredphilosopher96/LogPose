@@ -1,0 +1,12 @@
+/// Collections, memory budget, background scheduling.
+Package {
+    name: "lp.engine"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.wal" }
+        Dep { name: "lp.collection" }
+        Dep { name: "lp.query" }
+        Dep { name: "lp.disk" }
+    ]
+}

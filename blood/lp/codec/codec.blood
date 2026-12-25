@@ -1,0 +1,14 @@
+/// Column pages of up to 1,024 rows. Every encoding answers a single row without decoding the page.
+namespace lp.codec
+
+pub const PAGE_ROWS: u64 = 1024
+/// Encodings are part of the file format. New ones are appended; numbers are never reused.
+@derive(Copy, Eq, Show) @repr(u8) pub enum Encoding { Plain, Packed, Dict, Const }
+
+/// Encodes `values` (one field, at most `PAGE_ROWS`) with the smallest encoding and appends the page.
+pub fn encode(values: [lp.types.Value], mut out: std.bytes.Bytes) fails { lp.types.Error } { let _ = values.len; let _ = out.len(); fail .Invalid { why: "todo" } }
+pub fn get(page: [u8], row: u32) -> lp.types.Value fails { lp.types.Error } { let _ = page.len; let _ = row; fail .Invalid { why: "todo" } }
+/// Sets `first + i` in `out` for each row `i` of the page where `value <op> arg` holds.
+pub fn select(page: [u8], op: lp.types.Cmp, arg: lp.types.Value, first: u32, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
+    let _ = page.len; let _ = op; let _ = arg is .Null; let _ = first; let _ = lp.rowset.RowSet.rows(out); fail .Invalid { why: "todo" }
+}

@@ -1,0 +1,42 @@
+/// One collection: an immutable `Version` that readers pin, one committer that replaces it, and
+/// background merges.
+namespace lp.collection
+
+/// A unit as one version sees it. The unit is shared between versions; its dead rows are not.
+pub linear struct Part { pub unit: std.sync.Shared<lp.unit.Unit>, pub dead: lp.rowset.Dead }
+/// All a query needs. Immutable. Holding it keeps its units' files alive; the last holder deletes
+/// files that no manifest names.
+pub linear struct Version {
+    pub seq: lp.types.Seq, pub schema: lp.types.Schema,
+    pub routers: Vec<std.sync.Shared<lp.router.Router>>, pub parts: Vec<Part>, pub moved: Vec<std.sync.Shared<Moved>>,
+}
+/// Where a merge put the rows of an input unit. A version carries it from the merge's install until
+/// the key map no longer names `from`, so a place read from the map always resolves.
+pub struct Moved { pub from: lp.types.UnitId, pub to: lp.types.UnitId, pub rows: Vec<u32> }
+
+/// Counts for `explain`, admission and tests.
+@derive(Copy, Show) pub struct Stats { pub rows: u64, pub dead: u64, pub units: u32, pub memory: u64, pub unflushed: u64, pub merge_debt: u64 }
+
+@derive(Copy, Show) pub struct Options {
+    pub flush_bytes: u64 = 268_435_456, pub fanout: u32 = 4, pub max_unit_rows: u32 = 4_194_304,
+    pub node_rows: u32 = 256, pub node_max_rows: u32 = 768,
+}
+
+/// The collection as others use it. A service, so the query and engine packages build and test against
+/// a small in-memory layer before the real one exists.
+pub shareable service Collection {
+    /// The latest published version.
+    fn pin() -> std.sync.Shared<Version>;
+    /// Returns after the batch is durable and visible to the next `pin`.
+    fn write(move b: lp.types.Batch) -> lp.types.Seq fails { lp.types.Error };
+    /// The row for an encoded key. Never older than anything a scan could see when the call began.
+    /// It reads the key map, then pins, then resolves through `moved`, and retries only when the
+    /// pinned version lacks the place. `protocol_tests` checks that order over every interleaving.
+    fn locate(key: [u8]) -> Option<lp.types.Loc> fails { lp.types.Error };
+    fn alter(move s: lp.types.Schema) -> lp.types.Seq fails { lp.types.Error };
+    /// Persists every row committed so far and returns once the manifest names them.
+    fn flush() fails { lp.types.Error };
+    /// Runs the most valuable merge or split, if any is due. Returns false when nothing is.
+    fn maintain() -> bool fails { lp.types.Error };
+    fn stats() -> Stats;
+}

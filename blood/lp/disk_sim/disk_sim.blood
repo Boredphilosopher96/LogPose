@@ -1,0 +1,5 @@
+/// Simulated disk for crash tests. After `crash`, each file holds its synced bytes plus a seeded
+/// choice of its unsynced sectors, and each directory its synced entries.
+namespace lp.disk_sim
+
+@derive(Copy, Show) pub struct Faults { pub seed: u64, pub fail_sync_every: u32 = 0, pub tear: bool = true }

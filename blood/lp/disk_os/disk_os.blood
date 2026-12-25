@@ -1,0 +1,6 @@
+/// The real disk, over io_uring: 32 random 4 KiB reads in flight run about seven times as many per
+/// second as one at a time. Log segments are preallocated and overwritten with `O_DIRECT`, then
+/// `fdatasync`, because a commit that grows its file is about three times slower.
+namespace lp.disk_os
+
+pub const ALIGN: u64 = 4096

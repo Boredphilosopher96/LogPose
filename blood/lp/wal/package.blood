@@ -1,0 +1,9 @@
+/// The one write-ahead log of an engine.
+Package {
+    name: "lp.wal"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.disk" }
+    ]
+}

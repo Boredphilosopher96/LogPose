@@ -1,0 +1,9 @@
+/// RaBitQ codes: encode, block scan, refine, and the top-k heap.
+Package {
+    name: "lp.quant"
+    caps: []
+    deps: [
+        Dep { name: "lp.kern" }
+        Dep { name: "lp.types" }
+    ]
+}

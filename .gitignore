@@ -1,9 +1,5 @@
-/target
-/book
 /.DS_Store
-/coverage
 /.idea
 /.vscode
-/docs/superpowers/
 /.worktrees/
-/.logpose/
+.blood/

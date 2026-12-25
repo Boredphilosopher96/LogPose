@@ -1,0 +1,45 @@
+/// Sets of rows inside one unit. Every filter, every index lookup and every delete becomes a
+/// `RowSet`, so they combine with word-wide AND/OR and the vector scan reads them 32 rows at a time.
+namespace lp.rowset
+
+/// Dense bitset over `0..rows`. Bits at or past `rows` are always zero.
+pub struct RowSet { priv rows: u32, priv words: Vec<u64> }
+
+pub fn RowSet.empty(rows: u32) -> RowSet { RowSet { rows, words: Vec.filled<u64>((rows.to_u64() + 63) / 64, 0u64) } }
+pub fn RowSet.full(rows: u32) -> RowSet { let s = RowSet.empty(rows); RowSet.set_range(mut s, 0, rows); s }
+pub fn RowSet.rows(s: RowSet) -> u32 { s.rows }
+pub fn RowSet.words(s: RowSet) -> [u64] from { s } { s.words.view_of() }
+pub fn RowSet.set(mut s: RowSet, row: u32) requires row < s.rows {
+    let w = (row >> 6).to_u64()
+    s.words[w] = s.words[w] | (1u64 << (row & 63).to_u64())
+}
+pub fn RowSet.set_range(mut s: RowSet, from: u32, to: u32) requires from <= to && to <= s.rows {
+    for r in from..to { RowSet.set(mut s, r) }
+}
+pub fn RowSet.has(s: RowSet, row: u32) -> bool requires row < s.rows {
+    (s.words[(row >> 6).to_u64()] >> (row & 63).to_u64()) & 1u64 == 1u64
+}
+/// Bit `i` says whether row `from + i` is set, for the 32 rows from `from`. Rows past the end read as
+/// zero. `from` needs no alignment: a cluster starts at any row, and its code blocks count from there.
+pub fn RowSet.mask32(s: RowSet, from: u32) -> u32 requires from < s.rows {
+    let w = (from >> 6).to_u64()
+    let sh = (from & 63).to_u64()
+    let lo = s.words[w] >> sh
+    let hi = if sh > 32 && w + 1 < s.words.len() { s.words[w + 1] << (64 - sh) } else { 0u64 }
+    ((lo | hi) & 0xffff_ffffu64).to_u32()
+}
+pub fn RowSet.and_with(mut s: RowSet, o: RowSet) requires s.rows == o.rows { for i in 0..s.words.len() { s.words[i] = s.words[i] & o.words[i] } }
+pub fn RowSet.or_with(mut s: RowSet, o: RowSet) requires s.rows == o.rows { for i in 0..s.words.len() { s.words[i] = s.words[i] | o.words[i] } }
+pub fn RowSet.minus(mut s: RowSet, o: RowSet) requires s.rows == o.rows { for i in 0..s.words.len() { s.words[i] = s.words[i] & ~o.words[i] } }
+pub fn RowSet.count(s: RowSet) -> u32 { RowSet.count_range(s, 0, s.rows) }
+/// How many rows of `from..to` are set. Gives the exact number of matches in a cluster.
+pub fn RowSet.count_range(s: RowSet, from: u32, to: u32) -> u32 requires from <= to && to <= s.rows {
+    let n = 0u32
+    for r in from..to { if RowSet.has(s, r) { n += 1 } }
+    n
+}
+
+/// Rows of a unit that were replaced or deleted. Immutable: `with` copies only the 8 KiB pages it
+/// changes and shares the rest, so publishing a small group over a large unit stays cheap.
+pub linear struct Dead { priv rows: u32, priv count: u32, priv pages: Vec<std.sync.Shared<DeadPage>> }
+pub struct DeadPage { priv words: Vec<u64> }

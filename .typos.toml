@@ -1,5 +1,2 @@
-[files]
-extend-exclude = ["yamllint-*", "crates/logpose-storage/tests/golden/"]
-
 [default]
 extend-ignore-re = ["LogPose"]

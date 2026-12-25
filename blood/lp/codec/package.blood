@@ -1,0 +1,9 @@
+/// Column pages: encode, point read, predicate evaluation.
+Package {
+    name: "lp.codec"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.rowset" }
+    ]
+}

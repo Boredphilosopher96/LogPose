@@ -1,0 +1,9 @@
+/// Ordered index: term to rows, for equality, ranges, prefixes, lists, JSON paths, order-by.
+Package {
+    name: "lp.oindex"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.rowset" }
+    ]
+}

@@ -1,0 +1,35 @@
+/// The centroid tree. One per vector field and collection, immutable, replaced as a whole. All units
+/// share it, so a query routes once however many units there are, and merges copy unchanged clusters.
+namespace lp.router
+
+/// `radius` is the mean distance of the node's rows to its centroid.
+@derive(Copy, Show) pub struct Node { pub id: lp.types.NodeId, pub parent: lp.types.NodeId, pub leaf: bool, pub radius: f32 }
+pub struct Router { priv dim: u32, priv metric: lp.types.Metric, priv nodes: Vec<Node>, priv centroids: Vec<f32> }
+
+/// Only `ROOT`, whose centroid is the origin.
+pub fn Router.new(dim: u32, metric: lp.types.Metric) -> Router { Router { dim, metric, nodes: [], centroids: [] } }
+/// The nearest leaf of each vector.
+pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) { let _ = vectors.len; let _ = r.dim; out.push(lp.types.ROOT) }
+pub fn Router.centroid(r: Router, id: lp.types.NodeId) -> [f32] from { r } { let _ = id; r.centroids.view_of() }
+/// `id`'s ancestors up to and including `ROOT`. A unit written before a split still files rows under them.
+pub fn Router.ancestors(r: Router, id: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) { let _ = r.dim; if id != lp.types.ROOT { out.push(lp.types.ROOT) } }
+
+/// Leaves in the order a query should visit them: ascending `dist(q, centroid) - beta * radius`.
+pub struct Walk { priv keys: Vec<f32>, priv ids: Vec<lp.types.NodeId>, priv at: u64 }
+@derive(Copy, Show) pub struct Step { pub id: lp.types.NodeId, pub key: f32 }
+pub fn Router.walk(r: Router, q: [f32], beta: f32) -> Walk { let _ = r.dim; let _ = q.len; let _ = beta; Walk { keys: [], ids: [], at: 0 } }
+/// The scan stops at the first step whose `key` is past the current k-th distance.
+pub fn Walk.next(mut w: Walk) -> Option<Step> {
+    if w.at >= w.ids.len() { return .None }
+    let s = Step { id: w.ids[w.at], key: w.keys[w.at] }
+    w.at += 1
+    .Some(s)
+}
+
+/// A router where `id` gained `fanout` children found by k-means over `sample`. Other nodes keep
+/// their ids and centroids.
+pub fn Router.split(r: Router, id: lp.types.NodeId, sample: [f32], fanout: u32, seed: u64) -> Router requires fanout >= 2 {
+    let _ = id; let _ = sample.len; let _ = seed; Router { dim: r.dim, metric: r.metric, nodes: r.nodes.clone(), centroids: r.centroids.clone() }
+}
+pub fn Router.encode(r: Router, mut out: std.bytes.Bytes) { out.push_u32_le(r.dim) }
+pub fn Router.decode(bytes: [u8]) -> Router fails { lp.types.Error } { let _ = bytes.len; fail .Invalid { why: "todo" } }

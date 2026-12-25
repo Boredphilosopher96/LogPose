@@ -1,0 +1,7 @@
+/// SIMD kernels, each with a scalar twin that tests compare it against.
+Package {
+    name: "lp.kern"
+    caps: []
+    deps: [
+    ]
+}

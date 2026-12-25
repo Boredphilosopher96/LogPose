@@ -1,0 +1,18 @@
+/// A data directory: its collections, the shared log, the memory budget and the background workers.
+/// The network server is a thin caller of this service.
+namespace lp.engine
+
+@derive(Show) pub struct Options { pub dir: str, pub memory: u64, pub merge_workers: u32 = 2 }
+
+pub shareable service Engine {
+    fn create(name: str, move s: lp.types.Schema) fails { lp.types.Error };
+    fn drop(name: str) fails { lp.types.Error };
+    fn list() -> Vec<str>;
+    fn schema(name: str) -> lp.types.Schema fails { lp.types.Error };
+    fn write(name: str, move b: lp.types.Batch) -> lp.types.Seq fails { lp.types.Error };
+    fn delete_where(name: str, f: lp.types.Filter) -> u64 fails { lp.types.Error };
+    fn get(name: str, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error };
+    fn query(name: str, q: lp.query.Query) -> lp.query.Page fails { lp.types.Error };
+    fn count(name: str, f: lp.types.Filter) -> u64 fails { lp.types.Error };
+    fn stats(name: str) -> lp.collection.Stats fails { lp.types.Error };
+}

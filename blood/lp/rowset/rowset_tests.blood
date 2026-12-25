@@ -1,0 +1,17 @@
+namespace lp.rowset.tests
+
+test "range counts and block masks agree with single-row reads" (seed: u64) {
+    let rows = 200u32 + (seed * 37).to_u32()
+    let s = lp.rowset.RowSet.empty(rows)
+    for r in 0..rows { if (r.to_u64() * (seed + 3)) % 5 < 2 { lp.rowset.RowSet.set(mut s, r) } }
+    let n = 0u32
+    for r in 40..rows { if lp.rowset.RowSet.has(s, r) { n += 1 } }
+    assert lp.rowset.RowSet.count_range(s, 40, rows) == n
+    for from in 0..rows {
+        let m = lp.rowset.RowSet.mask32(s, from)
+        for i in 0..32u32 {
+            let want = from + i < rows && lp.rowset.RowSet.has(s, from + i)
+            assert (((m >> i) & 1) == 1) == want
+        }
+    }
+}

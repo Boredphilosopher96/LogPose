@@ -1,0 +1,9 @@
+/// The versioned centroid tree shared by every unit of a collection.
+Package {
+    name: "lp.router"
+    caps: []
+    deps: [
+        Dep { name: "lp.types" }
+        Dep { name: "lp.kern" }
+    ]
+}

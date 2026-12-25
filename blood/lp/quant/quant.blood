@@ -1,0 +1,40 @@
+/// RaBitQ codes. A code depends only on the vector, its node's centroid and a fixed random rotation,
+/// never on other rows, so nothing is trained and a merge copies codes whose node did not change.
+namespace lp.quant
+
+/// Fixed per vector field when the field is created. `ext_bits` is 0 to 7 extra bits per dimension.
+@derive(Copy, Eq, Show) pub struct Spec { pub dim: u32, pub metric: lp.types.Metric, pub seed: u64, pub ext_bits: u8 = 4 }
+
+/// Bytes the codes of one row take: the 1-bit code with its factors, then the extended code.
+pub fn Spec.near_bytes(s: Spec) -> u64 { ((s.dim.to_u64() + 63) / 64) * 8 + 12 }
+pub fn Spec.ext_bytes(s: Spec) -> u64 { (s.dim.to_u64() * s.ext_bits.to_u64() + 7) / 8 + 8 }
+
+/// Encodes `rows * dim` floats against one centroid. Appends whole 32-row blocks to `near` (the last
+/// is padded) and `rows` extended codes to `ext`.
+pub fn encode(s: Spec, centroid: [f32], vectors: [f32], mut near: std.bytes.Bytes, mut ext: std.bytes.Bytes) requires centroid.len == s.dim.to_u64() {
+    let _ = vectors.len; near.push_byte(0); ext.push_byte(0)
+}
+
+/// A query prepared once per collection (rotation), then once per probed node (lookup table).
+pub struct Query { priv spec: Spec, priv rotated: Vec<f32>, priv lut: Vec<u8>, priv scale: f32, priv base: f32 }
+pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() {
+    Query { spec: s, rotated: q.to_vec(), lut: [], scale: 1.0, base: 0.0 }
+}
+pub fn Query.aim(mut q: Query, rotated_centroid: [f32]) { let _ = rotated_centroid.len; q.base = 0.0 }
+
+/// A candidate. `dist` is an estimate until `exact` is true. Ties order by unit, then row.
+@derive(Copy, Show) pub struct Hit { pub dist: f32, pub unit: u32, pub row: u32, pub exact: bool }
+/// The best `k` hits seen. `bound()` is the k-th distance, or infinity while fewer than `k` are held.
+pub struct TopK { priv k: u32, priv hits: Vec<Hit> }
+pub fn TopK.new(k: u32) -> TopK requires k > 0 { TopK { k, hits: [] } }
+pub fn TopK.bound(t: TopK) -> f32 { if t.hits.len() < t.k.to_u64() { 3.0e38f32 } else { t.hits[0].dist } }
+pub fn TopK.offer(mut t: TopK, h: Hit) -> bool { if h.dist < TopK.bound(t) { t.hits.push(h); true } else { false } }
+
+/// Scores the rows of one block whose bit is set in `mask`. A row whose error-bounded lower estimate
+/// is at or past `top.bound()` is dropped; the rest are refined with their extended code and offered.
+/// Returns how many rows it refined.
+pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, first_row: u32, mut top: TopK) -> u32 {
+    let _ = near.len; let _ = ext.len; let _ = q.base
+    if mask != 0 { TopK.offer(mut top, Hit { dist: 0.0, unit, row: first_row, exact: false }) }
+    0
+}

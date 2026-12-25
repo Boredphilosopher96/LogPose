@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are prioritized for the latest supported release line.
+LogPose has no supported release yet. Security fixes go to the main branch.
 
 ## Reporting A Vulnerability
 
@@ -14,7 +14,3 @@ Please report security issues privately to `security@logpose.dev`. Include:
 - Any suggested mitigations
 
 Do not open public issues for suspected vulnerabilities.
-
-## Security Practices
-
-The repository includes dependency, advisory, and lint-driven quality checks in CI. Release workflows should only be promoted from passing commits.

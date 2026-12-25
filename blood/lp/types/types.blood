@@ -1,0 +1,88 @@
+/// Shared vocabulary. Every other package depends on this one, so a change here needs
+/// the owner of the engine contract to agree.
+namespace lp.types
+
+/// Commit sequence number: one per acknowledged group, per collection, strictly increasing.
+@derive(Copy, Eq, Ord, Hash, Show) pub struct Seq { pub n: u64 }
+/// An immutable unit of rows (in memory or on disk). Never reused.
+@derive(Copy, Eq, Ord, Hash, Show) pub struct UnitId { pub n: u64 }
+/// A node of the router tree. Never reused. `ROOT` holds rows that were not routed yet.
+@derive(Copy, Eq, Ord, Hash, Show) pub struct NodeId { pub n: u32 }
+pub const ROOT: NodeId = NodeId { n: 0u32 }
+/// Stable for the life of a field: a rename keeps it, a drop retires it.
+@derive(Copy, Eq, Ord, Hash, Show) pub struct FieldId { pub n: u16 }
+/// Where a row lives now. Rows are dense `0..unit.rows`.
+@derive(Copy, Eq, Hash, Show) pub struct Loc { pub unit: UnitId, pub row: u32 }
+
+@derive(Copy, Eq, Show) pub enum Metric { L2, Cosine, Dot }
+
+@derive(Copy, Eq, Show) pub enum Kind {
+    Bool, I64, F64, Time, Str, Bytes, Json,
+    List { of: Scalar },
+    Vector { dim: u32, metric: Metric },
+    /// Weights on a few of many dimensions, scored by dot product.
+    Sparse,
+}
+@derive(Copy, Eq, Show) pub enum Scalar { Bool, I64, F64, Time, Str }
+
+/// `Auto` indexes every scalar, list, sparse vector and JSON path. `Words` does that for a string and
+/// also indexes its words. `None` leaves a field to block scans.
+@derive(Copy, Eq, Show) pub enum Indexing { Auto, Words, None }
+
+@derive(Eq, Show) pub struct Field {
+    pub id: FieldId, pub name: str, pub kind: Kind, pub nullable: bool = true, pub indexing: Indexing = .Auto,
+}
+/// `key` is an ordered list of scalar fields: one for a document id, several for a wide-row table.
+@derive(Eq, Show) pub struct Schema { pub version: u32, pub key: Vec<FieldId>, pub fields: Vec<Field> }
+
+pub enum Value {
+    Null, Bool { v: bool }, I64 { v: i64 }, F64 { v: f64 }, Time { v: i64 }, Str { v: str },
+    Bytes { v: Vec<u8> }, Json { v: str }, List { v: Vec<Value> }, Vector { v: Vec<f32> },
+    /// `dims` ascend and are distinct; weights are positive.
+    Sparse { dims: Vec<u32>, weights: Vec<f32> },
+}
+
+@derive(Copy, Eq, Show) pub enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
+/// Three-valued logic is not used: a comparison with a null field is false, and `Not` is its complement
+/// over live rows. `path` selects inside a JSON field and is empty otherwise.
+pub enum Filter {
+    True,
+    Compare { field: FieldId, path: str, op: Cmp, value: Value },
+    In { field: FieldId, path: str, values: Vec<Value> },
+    Contains { field: FieldId, value: Value },
+    Prefix { field: FieldId, path: str, prefix: str },
+    IsNull { field: FieldId, path: str },
+    /// Rows holding all of the words, or any of them. Needs `Indexing.Words`.
+    Match { field: FieldId, words: str, all: bool },
+    And { of: Vec<Filter> },
+    Or { of: Vec<Filter> },
+    Not { of: Box<Filter> },
+}
+
+/// A write batch is atomic. Columns are row-major `Value`s in schema field order.
+pub enum Write {
+    Put { row: Vec<Value> },
+    /// The row the caller read and changed. Refused with `Conflict` if `seen` is no longer the row's place.
+    Replace { row: Vec<Value>, seen: Loc },
+    Delete { key: Vec<Value> },
+}
+pub struct Batch { pub schema: u32, pub writes: Vec<Write> }
+
+/// One error type from the disk to the wire.
+@derive(Show) pub enum Error {
+    Invalid { why: str },
+    NotFound,
+    Conflict,
+    /// Memory or flush backlog is full. Retry after a delay.
+    Busy,
+    /// Stored bytes failed a checksum. `at` names the file and offset.
+    Corrupt { at: str },
+    Io { code: i32, at: str },
+    /// The write may or may not be durable. The collection is read-only until reopened.
+    Unknown { at: str },
+}
+
+/// Order-preserving encoding: `cmp(encode(a), encode(b))` as bytes equals the order of the values.
+/// Appends to `out`. Used for keys and index terms, so its bytes are part of the file format.
+pub fn encode_key(values: [Value], mut out: std.bytes.Bytes) fails { Error } { let _ = values.len(); fail .Invalid { why: "todo" } }
+pub fn decode_key(bytes: [u8], kinds: [Scalar]) -> Vec<Value> fails { Error } { let _ = kinds.len(); let _ = bytes.len(); fail .Invalid { why: "todo" } }

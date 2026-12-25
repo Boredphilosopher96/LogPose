@@ -1,0 +1,23 @@
+/// One log per engine, shared by all collections, so concurrent writers of many small collections
+/// still share one sync.
+namespace lp.wal
+
+/// Position in the log. Monotonic across files.
+@derive(Copy, Eq, Ord, Show) pub struct Lsn { pub n: u64 }
+pub struct Frame { pub collection: u32, pub seq: lp.types.Seq, pub body: Vec<u8> }
+pub linear struct Wal { priv dir: str, priv file: lp.disk.File, priv next: Lsn }
+
+/// Opens the log and calls `each` for every durable frame at or after `from`, in order. Cuts a torn
+/// tail. Damage before a later whole frame fails `Corrupt`, because it is not a crash artifact.
+pub fn Wal.open(dir: str, from: Lsn, each: (Lsn, Frame) -> ()) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = from; each(Lsn { n: 0 }, Frame { collection: 0, seq: lp.types.Seq { n: 0 }, body: [] })
+    Wal { dir: dir.clone(), file: lp.disk.Disk.open(dir)?, next: Lsn { n: 0 } }
+}
+/// Appends the frames and syncs once. On return all are durable. On `Io` none are, and the tail was
+/// cut and synced. On `Unknown` the log is closed for writing.
+pub fn Wal.commit(mut w: Wal, frames: [Frame]) -> Lsn needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = frames.len; lp.disk.Disk.sync(w.file)?; w.next
+}
+/// Deletes files whose every frame is before `below`.
+pub fn Wal.trim(mut w: Wal, below: Lsn) needs { lp.disk.Disk } fails { lp.types.Error } { let _ = below; w.next = w.next; lp.disk.Disk.sync_dir(w.dir)? }
+pub fn Wal.close(move w: Wal) needs { lp.disk.Disk } { let Wal { file, .. } = move w; lp.disk.Disk.close(file) }

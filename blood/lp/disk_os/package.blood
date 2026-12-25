@@ -1,0 +1,6 @@
+/// The real-disk layer of `lp.disk.Disk`, over io_uring.
+Package {
+    name: "lp.disk_os"
+    caps: [.Fs, .Scheduler]
+    deps: [Dep { name: "lp.types" }, Dep { name: "lp.disk" }]
+}
