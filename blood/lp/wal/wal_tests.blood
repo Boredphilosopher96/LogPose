@@ -236,7 +236,7 @@ test "building a group in a warm buffer does not allocate" {
     seal(mut out, Lsn { n: 0 })
 }
 
-test "committers on many threads share syncs, and each group's frames replay" {
+test "commits from many threads all replay, each thread's in order" {
     provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), std.tasks.PoolTasks } {
         let _ = lp.disk.Disk.lock("d")?
         let got = Got { at: [], frames: [] }
@@ -254,13 +254,44 @@ test "committers on many threads share syncs, and each group's frames replay" {
             })
         }
         assert bad.load(.Relaxed) == 0
-        // Needs two CPUs: on one, no commit arrives while another is being written.
-        assert lp.disk_sim.Power.syncs() < 1200
         let again = open(Lsn { n: 0 }, mut got)?
         Wal.close(move again)
         assert got.frames.len() == 3200
         let next = Vec.filled<u64>(8, 0)
         for f in got.frames { let c = f.collection.to_u64(); assert f.seq.n == next[c]; next[c] += 1 }
+    }
+}
+
+/// Keeps the file until `n` commits have joined the group that waits for it.
+priv fn hold(w: std.sync.Shared<std.sync.Mutex<Wal>>, q: std.sync.Shared<std.sync.Mutex<Queue>>, held: std.sync.Latch, n: u64) {
+    w.with_mutex({ mut _file =>
+        held.count_down()
+        while q.with_mutex({ mut s => s.callers }).to_u64() < n {}
+    })
+}
+
+test "commits that wait for the file share one sync" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), std.tasks.PoolTasks } {
+        let _ = lp.disk.Disk.lock("d")?
+        let got = Got { at: [], frames: [] }
+        let w = boxed_wal(open(Lsn { n: 0 }, mut got)?)
+        defer shut(move w)
+        let q = boxed_queue()
+        defer drop_queue(move q)
+        let before = lp.disk_sim.Power.syncs()
+        let good = std.sync.Atomic.new<u64>(0)
+        let held = std.sync.Latch.new(1)
+        // `hold` spins, so the commits need a second CPU. On one, this shows nothing.
+        let n: u64 = if std.tasks.Tasks.width() < 2 { 0 } else { 3 }
+        std.tasks.parallel_for(n + 1, { t =>
+            if t == 0 {
+                hold(w, q, held, n)
+            } else {
+                held.wait()
+                if (try commit(w, q, [Frame { collection: 1, seq: lp.types.Seq { n: t }, body: [] }])) is .Ok(_) { let _ = good.fetch_add(1, .Relaxed) }
+            }
+        })
+        assert good.load(.Relaxed) == n && lp.disk_sim.Power.syncs() == before + std.num.min(n, 1)
     }
 }
 

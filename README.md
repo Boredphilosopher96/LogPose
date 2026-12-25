@@ -34,7 +34,7 @@ ulimit -n 65536 # each data file holds two descriptors
 curl localhost:7700/health
 ```
 
-It needs Linux with io_uring.
+It needs Linux with io_uring. Docker's default profile blocks that, so a container needs `--security-opt seccomp=unconfined`.
 
 ## License
 
