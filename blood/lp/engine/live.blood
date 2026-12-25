@@ -1,0 +1,342 @@
+/// The real engine: a directory with a catalog, one log for all collections, and a directory for each.
+///
+///     catalog      which collections exist
+///     log/         every write, until all collections have it in their own files
+///     <id>/        one collection
+namespace lp.engine
+
+/// `memory` is what all collections together may hold in memory. It bounds key maps and indexes as well as
+/// rows that wait for a flush, so writes are refused once it is spent.
+@derive(Copy, Show) pub struct Options {
+    pub memory: u64 = 4_294_967_296,
+    /// Vector searches are calibrated once a collection has this many rows. Below, they compare every match.
+    pub calibrate_from: u64 = 10_000,
+    pub store: lp.collection.Options = lp.collection.Options {},
+    pub log: lp.wal.Options = lp.wal.Options {},
+}
+
+/// The log may hold this many flushes' worth of writes that some collection still needs from it. More
+/// makes restarts slower, less writes more small files.
+priv const LAG_FLUSHES: u64 = 4
+
+priv struct Table { priv id: u32, priv name: str, priv store: lp.collection.Store, priv betas: std.sync.Mutex<Betas> }
+/// `rows` is how many there were when the betas were measured.
+priv struct Betas { priv rows: u64, priv all: Vec<lp.query.Beta> }
+/// `saved` is false while the file may differ from the catalog in memory, after a failed save.
+priv struct Admin { priv catalog: Catalog, priv saved: bool }
+
+priv struct Running {
+    priv dir: str, priv o: Options, priv lock: lp.disk.File,
+    /// The memory in use when `guard` last looked.
+    priv used: std.sync.Atomic<u64>,
+    /// Where the next `merge` starts to look, so that every collection gets its turn.
+    priv turn: std.sync.Atomic<u64>,
+    priv admin: std.sync.Mutex<Admin>, priv tables: std.sync.Mutex<Vec<std.sync.Shared<Table>>>,
+}
+
+/// What `open` recovered.
+pub linear struct Opened { priv dir: str, priv o: Options, priv lock: lp.disk.File, priv catalog: Catalog, priv tables: Vec<std.sync.Shared<Table>> }
+
+/// Opens the data directory, or makes it, and reads back every write that was acknowledged. The log goes
+/// to `Log.Grouped`, and the rest to `Engine.Live` under it.
+pub fn open(dir: str, asked: Options) -> (Opened, lp.wal.Wal) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let o = asked
+    // A collection flushes long before it could fill the memory by itself.
+    o.store.flush_bytes = std.num.min(o.store.flush_bytes, o.memory / 8)
+    let lock = lp.disk.Disk.lock(dir)?
+    errdefer lp.disk.Disk.close(lock)
+    let catalog = Catalog.load(dir)?
+    let log = std.path.join(dir, "log")
+    // Makes the directory. The lock on `dir` covers it.
+    lp.disk.Disk.close(lp.disk.Disk.lock(log)?)
+    let tables: Vec<std.sync.Shared<Table>> = Vec.new_linear()
+    match try recover(dir, log, o, catalog, mut tables) {
+        .Ok(w) => (Opened { dir: dir.clone(), o, lock, catalog, tables: move tables }, move w),
+        .Err(e) => { tables.drain_with() { move t => let_go(move t) }; fail e },
+    }
+}
+priv fn recover(dir: str, log: str, o: Options, c: Catalog, mut tables: Vec<std.sync.Shared<Table>>) -> lp.wal.Wal needs { lp.disk.Disk } fails { lp.types.Error } {
+    let from = if c.named.is_empty() { c.log } else { lp.wal.Lsn { n: std.u64.MAX } }
+    for n in c.named {
+        let store = lp.collection.Store.open(home(dir, n.id), n.id, o.store)?
+        from = lp.wal.Lsn { n: std.num.min(from.n, store.checkpoint().n) }
+        tables.push_linear(table(n.id, n.name, move store))
+    }
+    let failed: Option<lp.types.Error> = .None
+    let w = lp.wal.Wal.open_with(log, from, o.log) { at, frame =>
+        if failed is .None {
+            // A frame of a dropped collection finds no table.
+            for i in 0..tables.len() {
+                tables[i].with() { t => if t.id == frame.collection { try { t.store.replay(at, frame)? } catch { e => failed = .Some(e) } } }
+            }
+        }
+    }?
+    errdefer w.close()
+    if failed is .Some(e) { fail e.clone() }
+    move w
+}
+
+priv fn given<T>(move r: Result<T, lp.types.Error>) -> T fails { lp.types.Error } { match move r { .Ok(x) => x, .Err(e) => fail e } }
+priv fn home(dir: str, id: u32) -> str { std.path.join(dir, "$id") }
+priv fn table(id: u32, name: str, move store: lp.collection.Store) -> std.sync.Shared<Table> {
+    std.sync.Shared.new(Table { id, name: name.clone(), store: move store, betas: std.sync.Mutex.new(Betas { rows: 0, all: [] }) })
+}
+/// Ends a use of a table. The last one closes the files, which for a dropped table is what `tidy` waits for.
+priv fn let_go(move t: std.sync.Shared<Table>) needs { lp.disk.Disk } {
+    t.release_with() { move t => {
+        let Table { store, betas, .. } = move t
+        store.close()
+        let _ = std.sync.Mutex.into_inner(move betas)
+    } }
+}
+priv fn table_where(all: std.sync.Mutex<Vec<std.sync.Shared<Table>>>, is_it: (Table) -> bool) -> std.sync.Shared<Table> fails { lp.types.Error } {
+    all.with() { mut ts =>
+        let at = 0u64
+        while at < ts.len() && !ts[at].with(is_it) { at += 1 }
+        if at == ts.len() { fail .NotFound }
+        ts[at].share()
+    }
+}
+priv fn everyone(all: std.sync.Mutex<Vec<std.sync.Shared<Table>>>) -> Vec<std.sync.Shared<Table>> {
+    let out: Vec<std.sync.Shared<Table>> = Vec.new_linear()
+    all.with() { mut ts => for i in 0..ts.len() { out.push_linear(ts[i].share()) } }
+    move out
+}
+priv fn save(mut a: Admin, dir: str) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    a.saved = false
+    a.catalog.log = lp.wal.Log.next()
+    a.catalog.save(dir)?
+    a.saved = true
+}
+
+pub layer Engine.Live(move found: Opened): Engine, Upkeep needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    let e: Running = running(move found)?
+    defer shut(move e)
+
+    fn create(name: str, move s: lp.types.Schema) fails { lp.types.Error } {
+        check_name(name)?
+        lp.collection.check_schema(s)?
+        // Held throughout, so that the log is not trimmed past the position the new collection starts from.
+        e.admin.with() { mut a =>
+            for n in a.catalog.named { if n.name == name { fail taken(name) } }
+            let id = a.catalog.next
+            a.catalog.next += 1
+            a.catalog.gone.push(id)
+            save(mut a, e.dir)?
+            let store = lp.collection.Store.create(home(e.dir, id), id, s, e.o.store)?
+            a.catalog.gone.truncate(a.catalog.gone.len() - 1)
+            a.catalog.named.push(Named { id, name: name.clone() })
+            match try save(mut a, e.dir) {
+                .Ok(_) => e.tables.with() { mut ts => ts.push_linear(table(id, name, move store)) },
+                .Err(_) => {
+                    store.close()
+                    // The file may name it, but nobody was told that it exists.
+                    a.catalog.named.truncate(a.catalog.named.len() - 1)
+                    a.catalog.gone.push(id)
+                    fail .Unknown { at: "catalog" }
+                },
+            }
+        }
+    }
+    fn drop(name: str) fails { lp.types.Error } {
+        e.admin.with() { mut a =>
+            let i = a.catalog.named.find_index({ n => n.name == name }) ?? fail .NotFound
+            // Writes stop first: if the save fails, a restart may or may not bring the collection back, but
+            // never without a write that was acknowledged.
+            let gone = e.tables.with() { mut ts =>
+                let at = 0u64
+                for j in 0..ts.len() { if ts[j].with({ t => t.name == name }) { at = j } }
+                ts.swap_remove(at) ?? fail .NotFound
+            }
+            let_go(move gone)
+            a.catalog.gone.push(a.catalog.named[i].id)
+            let _ = a.catalog.named.try_remove(i)
+            save(mut a, e.dir) catch { _ => fail .Unknown { at: "catalog" } }
+        }
+    }
+    fn list() -> Vec<str> {
+        let names: Vec<str> = []
+        e.tables.with() { mut ts => for i in 0..ts.len() { names.push(ts[i].with() { t => t.name.clone() }) } }
+        names.sort()
+        names
+    }
+    fn find(name: str) -> Target fails { lp.types.Error } {
+        let t = table_where(e.tables) { t => t.name == name }?
+        defer let_go(move t)
+        t.with() { t =>
+            let v = t.store.pin()
+            defer lp.collection.unpin(move v)
+            v.with() { v => Target { id: t.id, schema: v.schema.clone() } }
+        }
+    }
+    fn write(id: u32, move b: lp.types.Batch) fails { lp.types.Error } {
+        // Deleting is the way out when the keys alone take all the memory.
+        if e.used.load(.Relaxed) > e.o.memory && b.writes.any({ w => w is .Put { .. } }) { fail .Busy }
+        let t = table_where(e.tables) { t => t.id == id }?
+        defer let_go(move t)
+        let writes = b.writes
+        let _ = given(t.with() { t => try t.store.write(lp.types.Batch { writes: std.mem.replace(mut writes, []) }) })?
+    }
+    fn get(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } {
+        let t = table_where(e.tables) { t => t.id == id }?
+        defer let_go(move t)
+        given(t.with() { t => try get_row(t.store, key, fields) })?
+    }
+    fn query(id: u32, q: lp.query.Query) -> lp.query.Page fails { lp.types.Error } {
+        let t = table_where(e.tables) { t => t.id == id }?
+        defer let_go(move t)
+        given(t.with() { t =>
+            let betas = t.betas.with() { mut b => b.all.clone() }
+            let v = t.store.pin()
+            defer lp.collection.unpin(move v)
+            v.with() { v => try lp.query.run(v, betas, q) }
+        })?
+    }
+    fn count(id: u32, f: lp.types.Filter) -> u64 fails { lp.types.Error } {
+        let t = table_where(e.tables) { t => t.id == id }?
+        defer let_go(move t)
+        given(t.with() { t =>
+            let v = t.store.pin()
+            defer lp.collection.unpin(move v)
+            v.with() { v => try lp.query.count(v, f) }
+        })?
+    }
+    fn stats(id: u32) -> lp.collection.Stats fails { lp.types.Error } {
+        let t = table_where(e.tables) { t => t.id == id }?
+        defer let_go(move t)
+        t.with() { t => t.store.stats() }
+    }
+
+    fn merge() -> bool fails { lp.types.Error } {
+        let ts = everyone(e.tables)
+        defer ts.drain_with() { move t => let_go(move t) }
+        // One collection that can't merge must not hold up the rest.
+        let failed: Option<lp.types.Error> = .None
+        let from = e.turn.fetch_add(1, .Relaxed) % std.num.max(ts.len(), 1)
+        for n in 0..ts.len() {
+            let i = (from + n) % ts.len()
+            match ts[i].with({ t => try t.store.maintain() }) { .Ok(did) => if did { return true }, .Err(why) => failed = .Some(why) }
+        }
+        for i in 0..ts.len() {
+            match ts[i].with({ t => try calibrate(t, e.o.calibrate_from) }) { .Ok(did) => if did { return true }, .Err(why) => failed = .Some(why) }
+        }
+        if failed is .Some(why) { fail why.clone() }
+        false
+    }
+    fn guard() -> bool fails { lp.types.Error } {
+        let ts = everyone(e.tables)
+        defer ts.drain_with() { move t => let_go(move t) }
+        // A collection that can't flush must not stop the log of the others from being trimmed.
+        let flushed = try { relieve(ts, e.o, e.used)? || catch_up(ts, e.o)? }
+        if flushed is .Ok(true) { return true }
+        let tidied = e.admin.with() { mut a => tidy(mut a, e.dir, e.tables)? }
+        let _ = given(flushed)?
+        tidied
+    }
+}
+/// Takes writes from here on. The collections had to wait for the shared log.
+priv fn running(move f: Opened) -> Running needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    let Opened { dir, o, lock, catalog, tables } = move f
+    let e = Running {
+        dir, o, lock, used: std.sync.Atomic.new(0), turn: std.sync.Atomic.new(0), tables: std.sync.Mutex.new(move tables),
+        admin: std.sync.Mutex.new(Admin { catalog, saved: false }),
+    }
+    // Written again, because a failed sync of the directory may have left the file on disk an older one.
+    let started = try { e.tables.with() { mut ts => start_all(ts)? }; e.admin.with() { mut a => save(mut a, e.dir)? } }
+    if started is .Err(why) { shut(move e); fail why.clone() }
+    e
+}
+priv fn start_all(ts: Vec<std.sync.Shared<Table>>) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    for i in 0..ts.len() { given(ts[i].with() { t => try t.store.start() })? }
+}
+priv fn shut(move e: Running) needs { lp.disk.Disk } {
+    let Running { lock, tables, admin, .. } = move e
+    let _ = std.sync.Mutex.into_inner(move admin)
+    std.sync.Mutex.into_inner(move tables).drain_with() { move t => let_go(move t) }
+    lp.disk.Disk.close(lock)
+}
+priv fn get_row(s: lp.collection.Store, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    let checked = v.with() { v => try lp.collection.check_key(v.schema, key) }
+    lp.collection.unpin(move v)
+    given(move checked)?
+    let .Some(f) = move s.find(encoded(key)?)? else { return .None }
+    let lp.collection.Found { version, spot } = move f
+    defer lp.collection.unpin(move version)
+    let rows = given(version.with() { v => v.parts[spot.part.to_u64()].unit.with() { u => try u.fetch([spot.row], fields) } })?
+    let row = rows.pop() ?? fail .Corrupt { at: "a fetched row" }
+    .Some(row)
+}
+
+/// Flushes the collection with the most unflushed rows when three quarters of the memory is in use.
+priv fn relieve(ts: Vec<std.sync.Shared<Table>>, o: Options, used: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    let total: u64 = 0
+    let most: u64 = 0
+    let at: u64 = 0
+    for i in 0..ts.len() {
+        let s = ts[i].with() { t => t.store.stats() }
+        total += s.memory
+        if s.unflushed > most { most = s.unflushed; at = i }
+    }
+    used.store(total, .Relaxed)
+    // A flush that frees little is only another small file, but better than refusing writes.
+    if total <= o.memory / 4 * 3 || (most < o.memory / 64 && total <= o.memory) || most == 0 { return false }
+    given(ts[at].with() { t => try t.store.flush() })?
+    true
+}
+/// Moves a collection on whose checkpoint is far behind the log.
+priv fn catch_up(ts: Vec<std.sync.Shared<Table>>, o: Options) -> bool needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    let end = lp.wal.Log.next()
+    for i in 0..ts.len() {
+        if end.n.saturating_sub(ts[i].with({ t => t.store.checkpoint().n })) > o.store.flush_bytes * LAG_FLUSHES {
+            given(ts[i].with() { t => try t.store.flush() })?
+            return true
+        }
+    }
+    false
+}
+/// Measures how far queries must look for each recall, once a collection has grown fourfold.
+priv fn calibrate(t: Table, from: u64) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let rows = t.store.stats().rows
+    // Claims the work, since other tasks look too. If it fails, searches stay exact until the next growth.
+    let due = t.betas.with() { mut b => if rows < from || rows / 4 < b.rows { false } else { b.rows = rows; true } }
+    if !due { return false }
+    let v = t.store.pin()
+    defer lp.collection.unpin(move v)
+    let all = given(v.with() { v => try calibrate_all(v) })?
+    t.betas.with() { mut b => b.all = all }
+    true
+}
+priv fn calibrate_all(v: lp.collection.Version) -> Vec<lp.query.Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let all: Vec<lp.query.Beta> = []
+    for f in v.schema.fields { if f.kind is .Vector { .. } { all.append_move(lp.query.calibrate(v, f.id, 100, v.seq.n)?) } }
+    all
+}
+/// Trims the log to what the collections still need, and deletes the files of one that is gone.
+priv fn tidy(mut a: Admin, dir: str, tables: std.sync.Mutex<Vec<std.sync.Shared<Table>>>) -> bool needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    // The file on disk decides what a restart opens, so it has to be right first.
+    if !a.saved { save(mut a, dir)? }
+    // The caller holds `admin`, so these are all the collections there are, and none can start from a position
+    // before the trim.
+    let ts = everyone(tables)
+    defer ts.drain_with() { move t => let_go(move t) }
+    let below: u64 = std.u64.MAX
+    for i in 0..ts.len() { below = std.num.min(below, ts[i].with({ t => t.store.checkpoint().n })) }
+    if !ts.is_empty_linear() { lp.wal.Log.trim(lp.wal.Lsn { n: below })? }
+    for i in 0..a.catalog.gone.len() {
+        if empty(home(dir, a.catalog.gone[i]))? {
+            let _ = a.catalog.gone.try_remove(i)
+            save(mut a, dir)?
+            return true
+        }
+    }
+    false
+}
+/// Deletes the files in a collection's directory. Returns false if a request still has it open.
+priv fn empty(dir: str) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let lock = lp.disk.Disk.lock(dir) catch { lp.types.Error.Busy => return false, _ => ? }
+    defer lp.disk.Disk.close(lock)
+    for name in lp.disk.Disk.list(dir)? { if name != lp.disk.LOCK { lp.disk.Disk.remove(std.path.join(dir, name))? } }
+    lp.disk.Disk.sync_dir(dir)?
+    true
+}

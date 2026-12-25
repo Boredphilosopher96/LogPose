@@ -2,23 +2,112 @@
 /// committer never sees a bad row.
 namespace lp.collection
 
-priv fn invalid(why: str) -> lp.types.Error { .Invalid { why: why.clone() } }
-
+priv const MAX_NAME: u64 = 128
+priv const MAX_FIELDS: u64 = 1024
+/// Over all vector fields. The centroids of each stay in memory.
+priv const MAX_DIMS: u64 = 65_536
 priv const LONG_KEY: str = "a key longer than 1,000 bytes"
 
-priv fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
-    if s.fields.len() > 1024 { fail invalid("a schema has at most 1,024 fields") }
-    if s.key.is_empty() { fail invalid("a schema needs a key") }
-    for i in 0..s.key.len() {
-        for j in 0..i { if s.key[i] == s.key[j] { fail invalid("a key field appears twice") } }
-        let .Some(at) = field_at(s, s.key[i]) else { fail invalid("a key field is not in the schema") }
-        match s.fields[at].kind { .Bool | .I64 | .F64 | .Time | .Str => (), _ => fail invalid("a key field must be bool, i64, f64, time or str") }
+priv fn invalid(why: str) -> lp.types.Error { .Invalid { why: why.clone() } }
+
+priv fn scalar_of(k: lp.types.Kind) -> Option<lp.types.Scalar> {
+    match k { .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), .Time => .Some(.Time), .Str => .Some(.Str), _ => .None }
+}
+priv fn field_of(s: lp.types.Schema, id: lp.types.FieldId) -> Option<view lp.types.Field> from { s } {
+    for i in 0..s.fields.len() { if s.fields[i].id == id { return .Some(s.fields[i]) } }
+    .None
+}
+priv fn known(s: lp.types.Schema, id: lp.types.FieldId) -> view lp.types.Field from { s } fails { lp.types.Error } {
+    field_of(s, id) ?? fail .Invalid { why: "there is no field number ${id.n}" }
+}
+
+pub fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
+    if s.fields.is_empty() || s.fields.len() > MAX_FIELDS { fail .Invalid { why: "a schema has 1 to $MAX_FIELDS fields" } }
+    let names: Set<str> = Set.new()
+    let ids: Set<u16> = Set.new()
+    let dims = 0u64
+    for f in s.fields {
+        if f.name.is_empty() || f.name.len() > MAX_NAME { fail .Invalid { why: "a field name has 1 to $MAX_NAME bytes" } }
+        if !names.insert(f.name.clone()) || !ids.insert(f.id.n) { fail .Invalid { why: "two fields are named '${f.name}'" } }
+        if f.kind is .Vector { dim, .. } {
+            if dim == 0 || dim > lp.types.MAX_DIM { fail .Invalid { why: "vector field '${f.name}' needs 1 to ${lp.types.MAX_DIM} dimensions" } }
+            dims += dim.to_u64()
+        }
+        if f.indexing is .Words && !(f.kind is .Str) { fail .Invalid { why: "only a string field can index its words, and '${f.name}' is not one" } }
     }
-    for i in 0..s.fields.len() {
-        for j in 0..i { if s.fields[i].id == s.fields[j].id || s.fields[i].name == s.fields[j].name { fail invalid("two fields share an id or a name") } }
-        if s.fields[i].kind is .Vector { dim, .. } { if dim == 0 || dim > lp.types.MAX_DIM { fail invalid("a vector needs 1 to 16,384 dimensions") } }
+    if dims > MAX_DIMS { fail .Invalid { why: "the vector fields have more than $MAX_DIMS dimensions together" } }
+    if s.key.is_empty() { fail .Invalid { why: "a schema needs a key" } }
+    let keys: Set<u16> = Set.new()
+    for id in s.key {
+        let f = known(s, id)?
+        if scalar_of(f.kind) is .None { fail .Invalid { why: "'${f.name}' can't be part of the key: a key field is a bool, int, float, time or string" } }
+        if !keys.insert(id.n) { fail .Invalid { why: "'${f.name}' is in the key twice" } }
     }
 }
+
+pub fn check_key(s: lp.types.Schema, key: [lp.types.Value]) fails { lp.types.Error } {
+    if key.len != s.key.len() { fail .Invalid { why: "a key here has ${s.key.len()} values, not ${key.len}" } }
+    for i in 0..key.len {
+        let f = known(s, s.key[i])?
+        if key[i] is .Null { fail .Invalid { why: "'${f.name}' is part of the key and can't be null" } }
+        check_value(f, key[i])?
+    }
+}
+pub fn check_row(s: lp.types.Schema, row: [lp.types.Value]) fails { lp.types.Error } {
+    if row.len != s.fields.len() { fail .Invalid { why: "a row needs ${s.fields.len()} values, one for each field" } }
+    for i in 0..row.len {
+        let f = s.fields[i]
+        if row[i] is .Null {
+            if !f.nullable || s.key.contains(f.id) { fail .Invalid { why: "'${f.name}' is required" } }
+        } else { check_value(f, row[i])? }
+        if row[i] is .Json(text) { lp.unit.check_json(text)? }
+    }
+}
+priv fn check_value(f: lp.types.Field, v: lp.types.Value) fails { lp.types.Error } {
+    let fits = match f.kind {
+        .Bytes => v is .Bytes(_),
+        .Json => v is .Json(_),
+        .List { of } => if v is .List(items) {
+            let all = true
+            for x in items { if !is_scalar(of, x) { all = false } }
+            all
+        } else { false },
+        .Vector { dim, metric } => {
+            let .Vector(x) = v else { fail .Invalid { why: "'${f.name}' needs a vector" } }
+            return check_vector(f.name, x, dim, metric)?
+        },
+        .Sparse => {
+            let .Sparse { dims, weights } = v else { fail .Invalid { why: "'${f.name}' needs a sparse vector" } }
+            return check_sparse(f.name, dims, weights)?
+        },
+        .Bool => is_scalar(.Bool, v), .I64 => is_scalar(.I64, v), .F64 => is_scalar(.F64, v),
+        .Time => is_scalar(.Time, v), .Str => is_scalar(.Str, v),
+    }
+    if !fits { fail .Invalid { why: "'${f.name}' was given a value of another type" } }
+}
+/// Whether `v` has exactly this type. NaN is not a value: it has no order.
+priv fn is_scalar(of: lp.types.Scalar, v: lp.types.Value) -> bool {
+    match of {
+        .Bool => v is .Bool(_), .I64 => v is .I64(_), .Time => v is .Time(_), .Str => v is .Str(_),
+        .F64 => if v is .F64(x) { !x.is_nan() } else { false },
+    }
+}
+priv fn check_vector(name: str, x: [f32], dim: u32, metric: lp.types.Metric) fails { lp.types.Error } {
+    if x.len != dim.to_u64() { fail .Invalid { why: "'$name' has $dim dimensions, not ${x.len}" } }
+    // Distances are 32-bit floats, and past these lengths they turn into infinity or zero.
+    let square = 0.0f32
+    for v in x { square += v * v }
+    if !(square < 1.0e37) { fail .Invalid { why: "'$name' must be finite and shorter than 1e18" } }
+    if metric is .Cosine && square < 1.0e-30 { fail .Invalid { why: "'$name' is too close to zero to have a direction, which cosine compares" } }
+}
+priv fn check_sparse(name: str, dims: [u32], weights: [f32]) fails { lp.types.Error } {
+    if dims.len != weights.len { fail .Invalid { why: "'$name' needs as many weights as dimensions" } }
+    for i in 0..dims.len {
+        if i > 0 && dims[i - 1] >= dims[i] { fail .Invalid { why: "the dimensions of '$name' must ascend without repeats" } }
+        if !weights[i].is_finite() || weights[i] <= 0.0 { fail .Invalid { why: "the weights of '$name' must be positive and finite" } }
+    }
+}
+
 /// Checks a batch, encodes its part of the log frame, and takes its writes.
 priv fn prepare(s: lp.types.Schema, mut b: lp.types.Batch) -> Prepared fails { lp.types.Error } {
     let writes = std.mem.replace(mut b.writes, [])
@@ -38,8 +127,7 @@ priv fn prepare(s: lp.types.Schema, mut b: lp.types.Batch) -> Prepared fails { l
                 ops.push(move op)
             },
             .Delete { key } => {
-                if key.len() != s.key.len() { fail invalid("a key needs one value for each key field") }
-                for i in 0..key.len() { check_key(s, s.key[i], key[i])? }
+                check_key(s, key)?
                 let bytes = std.bytes.Bytes.new()
                 lp.types.encode_key(key, mut bytes)?
                 if bytes.len() > MAX_KEY { fail invalid(LONG_KEY) }
@@ -50,39 +138,3 @@ priv fn prepare(s: lp.types.Schema, mut b: lp.types.Batch) -> Prepared fails { l
     }
     Prepared { ops: move ops, body: move body }
 }
-priv fn check_row(s: lp.types.Schema, row: [lp.types.Value]) fails { lp.types.Error } {
-    if row.len != s.fields.len() { fail invalid("a row needs one value for each field of the schema") }
-    for i in 0..row.len {
-        let f: view lp.types.Field = s.fields[i]
-        if row[i] is .Null { if !f.nullable { fail .Invalid { why: "field ${f.name} can't be null" } } }
-        else if !fits(row[i], f.kind) { fail .Invalid { why: "the value of field ${f.name} does not fit its kind" } }
-        if row[i] is .Json(text) { lp.unit.check_json(text)? }
-    }
-    for id in s.key { check_key(s, id, row[field_at(s, id) ?? 0])? }
-}
-priv fn check_key(s: lp.types.Schema, id: lp.types.FieldId, v: lp.types.Value) fails { lp.types.Error } {
-    let .Some(i) = field_at(s, id) else { fail invalid("a key field is not in the schema") }
-    if v is .Null || !fits(v, s.fields[i].kind) { fail .Invalid { why: "key field ${s.fields[i].name} needs a value of its kind" } }
-}
-priv fn fits(v: lp.types.Value, k: lp.types.Kind) -> bool {
-    match k {
-        .Bool => v is .Bool(_), .I64 => v is .I64(_), .Time => v is .Time(_), .Str => v is .Str(_), .Bytes => v is .Bytes(_),
-        .F64 => if v is .F64(x) { !x.is_nan() } else { false },
-        .Json => v is .Json(_),
-        .List { of } => {
-            let .List(items) = v else { return false }
-            let kind: lp.types.Kind = match of { .Bool => .Bool, .I64 => .I64, .F64 => .F64, .Time => .Time, .Str => .Str }
-            for x in items { if !fits(x, kind) { return false } }
-            true
-        },
-        .Vector { dim, .. } => if v is .Vector(x) { x.len() == dim.to_u64() && finite(x) } else { false },
-        .Sparse => {
-            let .Sparse { dims, weights } = v else { return false }
-            for i in 1..dims.len() { if dims[i - 1] >= dims[i] { return false } }
-            for w in weights { if !(w > 0.0) { return false } }
-            dims.len() == weights.len() && finite(weights)
-        },
-    }
-}
-/// Whether the squared length is finite.
-priv fn finite(v: [f32]) -> bool { let sum = 0.0f32; for i in 0..v.len { sum += v[i] * v[i] }; sum.is_finite() }
