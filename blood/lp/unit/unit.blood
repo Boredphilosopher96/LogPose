@@ -30,6 +30,8 @@ pub struct Unit {
     /// The length of every key, or 0 when they differ.
     priv key_width: u32,
     priv columns: Vec<Column>,
+    /// The first block of each group of rows, and after the last one the number of blocks.
+    priv groups: Vec<u32>,
     /// Where each block starts in its section, and after the last one its end.
     priv blocks: Vec<u64>,
 }
@@ -40,7 +42,7 @@ pub fn Unit.rows(u: Unit) -> u32 { u.rows }
 pub fn Unit.bytes(u: Unit) -> u64 { u.size }
 /// Bytes held in memory.
 pub fn Unit.memory(u: Unit) -> u64 {
-    let n = u.held.len() + u.pieces.len() * 40 + u.checks.len() * 4 + u.blocks.len() * 8
+    let n = u.held.len() + u.pieces.len() * 40 + u.checks.len() * 4 + u.groups.len() * 4 + u.blocks.len() * 8
     for c in u.columns { if c.null_rows is .Some(_) { n += u.rows.to_u64() / 8 }; n += c.nodes.len() * 16 }
     n
 }
@@ -95,7 +97,7 @@ pub fn Unit.open(s: lp.types.Schema, path: str, resident: (Section, u64) -> bool
     for i in 0..pieces.len() { if resident(pieces[i].kind, pieces[i].len) { wants.push(pieces[i].whole()); kept.push(i) } }
     let u = Unit {
         id: foot.id, rows: foot.rows, size, body: foot.body, held: [], file: .Some(f), pieces: move pieces, checks: move checks,
-        key_width: meta.key_width, columns: move meta.columns, blocks: move meta.blocks,
+        key_width: meta.key_width, columns: move meta.columns, groups: move meta.groups, blocks: move meta.blocks,
     }
     let (rows, keys) = (u.rows.to_u64(), u.must(.KeyOrder)?.len)
     let fits = if u.piece(.ByKey, NO_FIELD) is .Some(p) { p.len == rows * 4 } else { true }
@@ -132,7 +134,20 @@ fn Unit.column(u: Unit, field: lp.types.FieldId) -> u64 fails { lp.types.Error }
     for c in 0..u.columns.len() { if u.columns[c].id == field { return c } }
     fail no_field()
 }
-fn Unit.block_want(u: Unit, blocks: Piece, b: u64) -> Want { blocks.want(u.blocks[b], u.blocks[b + 1] - u.blocks[b]) }
+fn Unit.block_want(u: Unit, blocks: Piece, b: u32) -> Want { let i = b.to_u64(); blocks.want(u.blocks[i], u.blocks[i + 1] - u.blocks[i]) }
+/// A block by number, with the rows `first..end` that it holds.
+@derive(Copy) struct Block { priv n: u32, priv first: u32, priv end: u32 }
+/// The block that holds `row`. Block `k` of the `cut` in a group of `n` rows starts at row `k * n / cut`, rounded up.
+fn Unit.block_of(u: Unit, row: u32) -> Block {
+    let g = row / GROUP_ROWS
+    let start = g * GROUP_ROWS
+    let n = std.num.min(u.rows - start, GROUP_ROWS)
+    let first = u.groups[g.to_u64()]
+    let cut = u.groups[g.to_u64() + 1] - first
+    let k = (row - start) * cut / n
+    Block { n: first + k, first: start + starts_at(k, n, cut), end: start + starts_at(k + 1, n, cut) }
+}
+fn starts_at(k: u32, n: u32, cut: u32) -> u32 { (k * n + cut - 1) / cut }
 /// The page of column `c` in a block.
 fn page_in(block: [u8], c: u64) -> [u8] from { block } fails { lp.types.Error } {
     if block.len < 4 * c + 8 { fail .Corrupt { at: "a unit block ends early" } }
@@ -159,7 +174,7 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
     let blocks: Vec<u32> = Vec.with_capacity(rows.len)
     for r in rows {
         if r >= u.rows { fail .Invalid { why: "a fetch names a row past the end of its unit" } }
-        blocks.push(r / BLOCK_ROWS)
+        blocks.push(u.block_of(r).n)
     }
     blocks.sort_unstable()
     blocks.dedup()
@@ -168,7 +183,7 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
     let scalars = false
     for f in fields { if spec_at(f, u.columns[u.column(f)?].kind) is .None { scalars = true } }
     if !scalars { blocks.clear() }
-    for b in blocks { wants.push(u.block_want(section, b.to_u64())) }
+    for b in blocks { wants.push(u.block_want(section, b)) }
     let at: Vec<u64> = Vec.with_capacity(fields.len)
     // Where the vectors of each field start among the wants. Row `i` has the `i`th.
     let vectors: Vec<Option<u64>> = Vec.with_capacity(fields.len)
@@ -186,7 +201,11 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
         let r = rows[i]
         let row: Vec<lp.types.Value> = Vec.with_capacity(fields.len)
         for c in 0..at.len() {
-            let .Some(first) = vectors[c] else { row.push(lp.codec.get(page_in(l.view(u, blocks.binary_search(r / BLOCK_ROWS) ?? 0), at[c])?, r % BLOCK_ROWS)?); continue }
+            let .Some(first) = vectors[c] else {
+                let b = u.block_of(r)
+                row.push(lp.codec.get(page_in(l.view(u, blocks.binary_search(b.n) ?? 0), at[c])?, r - b.first)?)
+                continue
+            }
             if u.is_null_at(at[c], r) { row.push(.Null); continue }
             let v: Vec<f32> = []
             read_floats(l.view(u, first + i), mut v)
