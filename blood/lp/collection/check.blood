@@ -1,0 +1,88 @@
+/// What a schema and a batch must satisfy. Writers check their own batches, in parallel, so the
+/// committer never sees a bad row.
+namespace lp.collection
+
+priv fn invalid(why: str) -> lp.types.Error { .Invalid { why: why.clone() } }
+
+priv const LONG_KEY: str = "a key longer than 1,000 bytes"
+
+priv fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
+    if s.fields.len() > 1024 { fail invalid("a schema has at most 1,024 fields") }
+    if s.key.is_empty() { fail invalid("a schema needs a key") }
+    for i in 0..s.key.len() {
+        for j in 0..i { if s.key[i] == s.key[j] { fail invalid("a key field appears twice") } }
+        let .Some(at) = field_at(s, s.key[i]) else { fail invalid("a key field is not in the schema") }
+        match s.fields[at].kind { .Bool | .I64 | .F64 | .Time | .Str => (), _ => fail invalid("a key field must be bool, i64, f64, time or str") }
+    }
+    for i in 0..s.fields.len() {
+        for j in 0..i { if s.fields[i].id == s.fields[j].id || s.fields[i].name == s.fields[j].name { fail invalid("two fields share an id or a name") } }
+        if s.fields[i].kind is .Vector { dim, .. } { if dim == 0 || dim > lp.types.MAX_DIM { fail invalid("a vector needs 1 to 16,384 dimensions") } }
+    }
+}
+/// Checks a batch, encodes its part of the log frame, and takes its writes.
+priv fn prepare(s: lp.types.Schema, mut b: lp.types.Batch) -> Prepared fails { lp.types.Error } {
+    let writes = std.mem.replace(mut b.writes, [])
+    if writes.is_empty() { fail invalid("an empty batch") }
+    if writes.len() > MAX_BATCH { fail invalid("more than 1,048,576 writes in a batch") }
+    let ops = Vec.with_capacity<Op>(writes.len())
+    let body = std.bytes.Bytes.new()
+    for w in move writes {
+        match move w {
+            .Put { row } => {
+                check_row(s, row)?
+                let from = body.len()
+                put_row(row, mut body)
+                if body.len() - from > MAX_ROW { fail invalid("a row larger than 2 MiB") }
+                let op = put_op(s, move row)?
+                if op.key.len() > MAX_KEY { fail invalid(LONG_KEY) }
+                ops.push(move op)
+            },
+            .Delete { key } => {
+                if key.len() != s.key.len() { fail invalid("a key needs one value for each key field") }
+                for i in 0..key.len() { check_key(s, s.key[i], key[i])? }
+                let bytes = std.bytes.Bytes.new()
+                lp.types.encode_key(key, mut bytes)?
+                if bytes.len() > MAX_KEY { fail invalid(LONG_KEY) }
+                put_delete(bytes, mut body)
+                ops.push(delete_op(bytes.into_vec()))
+            },
+        }
+    }
+    Prepared { ops: move ops, body: move body }
+}
+priv fn check_row(s: lp.types.Schema, row: [lp.types.Value]) fails { lp.types.Error } {
+    if row.len != s.fields.len() { fail invalid("a row needs one value for each field of the schema") }
+    for i in 0..row.len {
+        let f: view lp.types.Field = s.fields[i]
+        if row[i] is .Null { if !f.nullable { fail .Invalid { why: "field ${f.name} can't be null" } } }
+        else if !fits(row[i], f.kind) { fail .Invalid { why: "the value of field ${f.name} does not fit its kind" } }
+        if row[i] is .Json(text) { lp.unit.check_json(text)? }
+    }
+    for id in s.key { check_key(s, id, row[field_at(s, id) ?? 0])? }
+}
+priv fn check_key(s: lp.types.Schema, id: lp.types.FieldId, v: lp.types.Value) fails { lp.types.Error } {
+    let .Some(i) = field_at(s, id) else { fail invalid("a key field is not in the schema") }
+    if v is .Null || !fits(v, s.fields[i].kind) { fail .Invalid { why: "key field ${s.fields[i].name} needs a value of its kind" } }
+}
+priv fn fits(v: lp.types.Value, k: lp.types.Kind) -> bool {
+    match k {
+        .Bool => v is .Bool(_), .I64 => v is .I64(_), .Time => v is .Time(_), .Str => v is .Str(_), .Bytes => v is .Bytes(_),
+        .F64 => if v is .F64(x) { !x.is_nan() } else { false },
+        .Json => v is .Json(_),
+        .List { of } => {
+            let .List(items) = v else { return false }
+            let kind: lp.types.Kind = match of { .Bool => .Bool, .I64 => .I64, .F64 => .F64, .Time => .Time, .Str => .Str }
+            for x in items { if !fits(x, kind) { return false } }
+            true
+        },
+        .Vector { dim, .. } => if v is .Vector(x) { x.len() == dim.to_u64() && finite(x) } else { false },
+        .Sparse => {
+            let .Sparse { dims, weights } = v else { return false }
+            for i in 1..dims.len() { if dims[i - 1] >= dims[i] { return false } }
+            for w in weights { if !(w > 0.0) { return false } }
+            dims.len() == weights.len() && finite(weights)
+        },
+    }
+}
+/// Whether the squared length is finite.
+priv fn finite(v: [f32]) -> bool { let sum = 0.0f32; for i in 0..v.len { sum += v[i] * v[i] }; sum.is_finite() }

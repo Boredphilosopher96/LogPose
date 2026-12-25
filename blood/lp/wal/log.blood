@@ -9,6 +9,8 @@ pub shareable service Log {
     /// `Wal.commit`, and every caller in a failed group gets the same one.
     fn commit(frames: [Frame]) -> Lsn fails { lp.types.Error };
     fn trim(below: Lsn) fails { lp.types.Error };
+    /// The end of the log. Frames before it are durable, but their committers may not have applied them yet.
+    fn next() -> Lsn;
 }
 
 priv struct Outcome { group: u64, result: Result<Lsn, lp.types.Error>, unread: u32 }
@@ -69,4 +71,5 @@ pub layer Log.Grouped(move wal: Wal): Log needs { lp.disk.Disk } {
         match move got { .Ok(l) => l, .Err(e) => fail e }
     }
     fn trim(below: Lsn) fails { lp.types.Error } { w.with_mutex({ mut file => file.trim(below)? }) }
+    fn next() -> Lsn { w.with_mutex({ mut file => file.next() }) }
 }
