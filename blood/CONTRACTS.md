@@ -94,13 +94,14 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - Atomic orderings are written as literals. A variable ordering hid a race from the race detector.
 - `sync` is the only durability point. After a failed `sync` the file is never written again.
 - `lp.disk_sim` is meaner than a file system. Unsynced sectors land in any subset, a name can land without its bytes, and a failed `sync` drops some of them while readers still see them. Tests steer it with `lp.disk_sim.Power`: `cut(n)` stops the machine during the nth change, and `crash(seed)` restarts it.
-- Both disks refuse writes and syncs on a file whose `sync` failed, until the process restarts. After that the kernel has forgotten the error, so recovery must write again what it relies on, not only sync it.
+- Both disks refuse writes and syncs on a file whose `sync` failed, until the process restarts. Sync a file from one task at a time, because the kernel reports a failure only once. After that the kernel has forgotten the error, so recovery must write again what it relies on, not only sync it.
 - One commit is one *group*: its frames under one checksum, padded to 4 KiB blocks. `Wal.commit` is all or nothing. Replay returns exactly the acknowledged groups, plus possibly a whole last group whose acknowledgement was lost.
 - A damaged group is a torn tail only if no later block starts a group. Otherwise it is corruption. The test is on groups, because the sectors of one group land in any order.
 - `Wal.open` writes the last group again and syncs it, so a restarted process never acts on a group that a later power cut removes.
 - Positions count bytes. `Wal.open(from)` fails `Corrupt` if the file holding `from` is missing, so trim only to the lowest position in any durable manifest, and open from that.
 - Committers of different collections call `lp.wal.Log`, which puts everything that arrives during one sync into the next group.
-- Proof: `lp.disk_sim` with a power cut during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
+- `lp.disk_os.Os` needs `lp.disk_os.Sys`, its C calls, which `main` provides. Whole blocks bypass the page cache, so write in 4 KiB blocks. A file is closed only after its last reader is done.
+- Proof: `lp.disk_os` answers random calls as `lp.disk_sim` does, and the log survives a power cut in `lp.disk_sim` during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
 
 ### unit
 
