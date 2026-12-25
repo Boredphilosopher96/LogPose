@@ -139,9 +139,11 @@ test "the lower bound fails for fewer than 1 row in 1,000" {
                 unit(mut given, n)
                 let q = Query.new(s, given)
                 Query.aim(mut q, c)
+                let sums: [u16; 32] = [0; 32]
+                let least: [f32; 32] = [0.0; 32]
                 for i in 0..4096u64 {
-                    let (first, err, _) = slow(q, near, ext, i)
-                    if first - ERRORS * err > exact(metric, given, row_of(v, n, i)) { bad += 1 }
+                    if i % 32 == 0 { provide { lp.kern.NoAhead } { q.bounds(near.view_of()[i / 32 * s.near_block()..], mut sums, mut least) } }
+                    if least[i % 32] > exact(metric, given, row_of(v, n, i)) { bad += 1 }
                 }
             }
             assert bad < 33

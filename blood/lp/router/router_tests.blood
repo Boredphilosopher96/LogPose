@@ -116,6 +116,29 @@ test "assign finds the nearest leaf, near the origin and far from it" (seed: u64
     assert far == 0
 }
 
+test "assign is right when the spread of the leaves drowns the codes" {
+    let r = std.rand.seeded(4)
+    // 100 leaves in 10 tight groups, then 100 loose leaves and one far away.
+    for far in [false, true] {
+        let nodes: Vec<Node> = [Node { id: node(0), parent: node(0), leaf: false, radius: 0.0 }]
+        let centroids = Vec.filled<f32>(24, 0.0)
+        let groups = [r.normal_f32() for _i in 0..240u64]
+        for i in 0..100u64 {
+            nodes.push(Node { id: node(i.to_u32() + 1), parent: node(0), leaf: true, radius: 0.1 })
+            for j in 0..24u64 { centroids.push(if far { r.normal_f32() } else { groups[i % 10 * 24 + j] + 0.01 * r.normal_f32() }) }
+        }
+        if far {
+            nodes.push(Node { id: node(101), parent: node(0), leaf: true, radius: 0.1 })
+            for _j in 0..24u64 { centroids.push(1e4) }
+        }
+        let v = [x + 0.003 * r.normal_f32() for x in centroids]
+        let router = indexed(24, .L2, move nodes, move centroids)
+        let got: Vec<lp.types.NodeId> = []
+        provide { lp.kern.NoAhead } { router.assign(v, mut got) }
+        for i in 0..got.len() { assert got[i].n == slow_nearest(router, row_of(v, 24, i)).0 }
+    }
+}
+
 test "walk yields each leaf once, nearest first" (seed: u64) {
     let r = std.rand.seeded(seed)
     let metric = METRICS[seed % 3]
@@ -143,7 +166,7 @@ test "walk yields each leaf once, nearest first" (seed: u64) {
                 .Dot => 0.0 - lp.kern.scalar_dot(q, c) - slack * size
             }
             // Six standard errors of a 5-bit code, for centroids about 10 from their mean.
-            let room = match metric { .L2 => 12.0f32, .Cosine => 0.06, .Dot => 0.6 * std.f32.max(size, 10.0) }
+            let room = match metric { .L2 => 12.0f32, .Cosine => 0.06, .Dot => 6.0 }
             assert beta.is_infinite() || (s.key - want).abs() <= room + 1e-4 * want.abs()
         }
         assert seen.len() == [n.id for n in router.nodes() if n.leaf].len()

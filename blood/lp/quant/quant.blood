@@ -340,7 +340,8 @@ pub fn Query.set(mut q: Query, v: [f32]) requires v.len == q.spec.dim.to_u64() {
 }
 
 /// Fills the table: entry `v` of group `j` is the sum of the query's values at the set bits of `v`,
-/// less the group's least, in steps. Returns the step and the sum of the least values.
+/// less the group's least, in steps. Returns the step, the sum of the least values and
+/// the sum of the query.
 priv fn fill_lut(q: [f32], mut lut: [u8]) -> (f32, f32, f32) {
     let least = 0.0f32
     let most = 0.0f32
