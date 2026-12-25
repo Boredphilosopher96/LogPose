@@ -1,0 +1,228 @@
+/// The real engine and the model get the same requests over HTTP and must give the same replies, while
+/// the real one is restarted, killed and cut off from power.
+namespace lp.server
+
+/// The server over the model, reachable while another engine is in scope.
+priv service Twin { fn call(method: str, path: str, body: str) -> (u16, str); }
+priv layer Model: Twin needs { http.Exchange, http.SseHub, http.PipeLane } { fn call(method: str, path: str, body: str) -> (u16, str) { call(method, path, body) } }
+
+priv const TWO_KEYS: str = """
+{"key":["a","b"],"fields":[
+ {"name":"a","type":"int"},
+ {"name":"b","type":"string"},
+ {"name":"stamp","type":"int"},
+ {"name":"text","type":"string"},
+ {"name":"v","type":"vector","dim":2,"metric":"l2"}]}
+"""
+
+/// `faulty` if the disk may fail.
+priv struct Dice { s: u64, stamp: u64, faulty: bool, asked: u64 = 0, busy: u64 = 0 }
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 { roll(mut d.s, n) }
+priv fn Dice.key(mut d: Dice) -> str { "[${d.roll(6)},\"${if d.roll(2) == 0 { "x" } else { "a longer key" }}\"]" }
+/// No two rows are as far from any query as each other, so the order of the answer is settled.
+priv fn Dice.vector(mut d: Dice, i: u64) -> str { if d.roll(5) == 0 { "" } else { ",\"v\":[${d.stamp * 8 + i},0]" } }
+/// A write whose first row says which write it is.
+priv fn Dice.write(mut d: Dice) -> (str, str) {
+    d.stamp += 1
+    let key = "[99,\"stamp\"]"
+    let puts = "{\"a\":99,\"b\":\"stamp\",\"stamp\":${d.stamp}}"
+    for i in 0u64..d.roll(8) {
+        puts = "$puts,{\"a\":${d.roll(6)},\"b\":\"${if d.roll(2) == 0 { "x" } else { "a longer key" }}\",\"stamp\":${d.stamp},\"text\":\"${d.roll(4)}\"${d.vector(i)}}"
+    }
+    let deletes = ""
+    for i in 0u64..d.roll(4) { deletes = "$deletes${if i == 0 { "" } else { "," }}${d.key()}" }
+    (key, "{\"put\":[$puts],\"delete\":[$deletes]}")
+}
+
+priv const NAMES: [str; 3] = ["one", "two", "three"]
+priv const ALL: str = "\"fields\":[\"a\",\"b\",\"stamp\",\"text\",\"v\"]"
+
+/// A failed disk may cost an answer, but never makes data look damaged.
+priv fn disk_failed(reply: str) -> bool { reply.contains("{\"error\":{\"code\":\"io\"") || reply.contains("{\"error\":{\"code\":\"unknown\"") }
+/// Both answer the same, unless a disk that may fail did.
+priv fn agree(d: Dice, method: str, path: str, body: str) -> bool needs { Twin, http.Exchange, http.SseHub, http.PipeLane } {
+    let real = call(method, path, body)
+    if d.faulty && disk_failed(real.1) { return true }
+    let want = Twin.call(method, path, body)
+    if real != want { dbg("$method $path $body: ${real.0} ${real.1} but the model says ${want.0} ${want.1}") }
+    real == want
+}
+/// A random filter over the fields.
+priv fn Dice.filter(mut d: Dice, depth: u64) -> str {
+    match d.roll(if depth == 0 { 6 } else { 9 }) {
+        0 => "{\"field\":\"a\",\"op\":\"${["=", "!=", "<", "<=", ">", ">="][d.roll(6)]}\",\"value\":${d.roll(6)}}",
+        1 => "{\"field\":\"stamp\",\"op\":\">\",\"value\":${d.stamp / 2}}",
+        2 => "{\"field\":\"text\",\"op\":\"in\",\"value\":[\"${d.roll(4)}\",\"${d.roll(4)}\"]}",
+        3 => "{\"field\":\"text\",\"op\":\"is_null\"}",
+        4 => "{\"field\":\"b\",\"op\":\"prefix\",\"value\":\"a l\"}",
+        5 => "{\"field\":\"b\",\"op\":\"=\",\"value\":\"x\"}",
+        6 => { let x = d.filter(depth - 1); let y = d.filter(depth - 1); "{\"and\":[$x,$y]}" },
+        7 => { let x = d.filter(depth - 1); let y = d.filter(depth - 1); "{\"or\":[$x,$y]}" },
+        _ => "{\"not\":${d.filter(depth - 1)}}",
+    }
+}
+/// The rows of every page of a query, following each engine's own `next`.
+priv fn pages(real: bool, path: str, query: str) -> str needs { Twin, http.Exchange, http.SseHub, http.PipeLane } {
+    let all = ""
+    let after = ""
+    for _i in 0u64..100 {
+        let got = if real { call("POST", path, "{$query$after}") } else { Twin.call("POST", path, "{$query$after}") }
+        let end = got.1.find(",\"next\":\"") ?? got.1.len()
+        all = "$all${got.0} ${got.1[..end]}\n"
+        if end == got.1.len() { return all }
+        after = ",\"after\":${got.1[end + 8..got.1.len() - 1]}"
+    }
+    "$all and no end"
+}
+/// Asks both one random query and its count.
+priv fn ask(mut d: Dice) -> bool needs { Twin, http.Exchange, http.SseHub, http.PipeLane } {
+    let at = "/v1/collections/${NAMES[d.roll(3)]}"
+    let filter = "\"filter\":${d.filter(2)}"
+    let order = match d.roll(4) { 0 => "", 1 => "\"order\":\"text\",", 2 => "\"order\":{\"field\":\"stamp\",\"desc\":true},", _ => "\"order\":{\"field\":\"text\",\"desc\":true}," }
+    let rank = "\"near\":{\"field\":\"v\",\"vector\":[${d.roll(d.stamp * 8 + 1)}.25,0],\"recall\":1},"
+    let query = "${if d.roll(2) == 0 { rank } else { order }}$filter,\"limit\":${1 + d.roll(7)}"
+    let real = pages(true, "$at/query", query)
+    if d.faulty && disk_failed(real) { return true }
+    let want = pages(false, "$at/query", query)
+    assert !want.starts_with("400")
+    if real != want { dbg("$at $query\n$real but the model says\n$want") }
+    real == want && agree(d, "POST", "$at/count", "{$filter}")
+}
+/// Every collection and every row is the same.
+priv fn same(d: Dice) -> bool needs { Twin, http.Exchange, http.SseHub, http.PipeLane } {
+    let fine = agree(d, "GET", "/v1/collections", "")
+    for name in NAMES {
+        for a in 0u64..6 { for b in ["x", "a longer key"] { fine = fine && agree(d, "POST", "/v1/collections/$name/get", "{\"key\":[$a,\"$b\"],$ALL}") } }
+        fine = fine && agree(d, "POST", "/v1/collections/$name/get", "{\"key\":[99,\"stamp\"],$ALL}")
+    }
+    fine
+}
+
+/// A change that got no clear answer. After a restart, `check` tells whether it happened.
+priv struct Doubt { method: str, path: str, body: str, check: (str, str), sign: str }
+
+/// Does one random thing to both. Returns false once the real engine refuses changes.
+priv fn change(mut d: Dice, mut doubt: Option<Doubt>) -> bool needs { Twin, http.Exchange, http.SseHub, http.PipeLane } {
+    let name = NAMES[d.roll(3)]
+    let at = "/v1/collections/$name"
+    let (method, path, body, check, sign) = match d.roll(12) {
+        0 => ("PUT", at, TWO_KEYS, ("GET", "/v1/collections"), "\"$name\""),
+        1 => ("DELETE", at, "", ("GET", "/v1/collections"), "\"$name\""),
+        _ => {
+            let (key, body) = d.write()
+            ("POST", "$at/write", body, ("$at/get", "{\"key\":$key,\"fields\":[\"stamp\"]}"), "\"stamp\":${d.stamp}}")
+        },
+    }
+    let got = call(method, path, body)
+    // Refused, until some upkeep runs.
+    d.asked += 1
+    if got.0 == 503 { d.busy += 1; return true }
+    if got.0 >= 500 { doubt = .Some(Doubt { method, path, body, check, sign }); return false }
+    let want = Twin.call(method, path, body)
+    if got != want { dbg("$method $path $body: ${got.0} ${got.1} but the model says ${want.0} ${want.1}") }
+    assert got == want
+    true
+}
+/// Tells the model about a doubtful change if it happened.
+priv fn settle(mut doubt: Option<Doubt>) needs { Twin, http.Exchange, http.SseHub, http.PipeLane } {
+    if doubt is .Some(d) {
+        let seen = if d.check.0 == "GET" { call("GET", d.check.1, "") } else { call("POST", d.check.0, d.check.1) }
+        if seen.1.contains(d.sign) != (d.method == "DELETE") { let _ = Twin.call(d.method, d.path, d.body) }
+    }
+    doubt = .None
+}
+
+/// One piece of background work.
+priv fn upkeep() -> bool needs { lp.engine.Upkeep } fails { lp.types.Error } { lp.engine.Upkeep.merge()? || lp.engine.Upkeep.guard()? }
+
+/// One process: opens the directory, compares, and works until it ends or the disk fails.
+priv fn life(mut d: Dice, mut doubt: Option<Doubt>, steps: u64) -> bool needs { Twin, lp.disk.Disk } fails { lp.types.Error } {
+    let tiny = lp.collection.Options { flush_bytes: 1500 + d.roll(4) * 1500, fanout: 2, max_unit_rows: 40, slice_rows: 3 }
+    let (found, log) = lp.engine.open("data", lp.engine.Options { memory: 8_000 << d.roll(4) * 2, calibrate_from: 5, store: tiny, log: lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 } })?
+    provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found), http.SseHub.None, http.PipeLane.None, Api } {
+        settle(mut doubt)
+        if !same(d) { return false }
+        for _i in 0..steps {
+            if d.roll(3) == 0 { match try { if d.roll(2) == 0 { lp.engine.Upkeep.merge()? } else { lp.engine.Upkeep.guard()? } } { .Ok(_) => (), .Err(e) => if e is .Corrupt { .. } | .Invalid { .. } { dbg("upkeep: $e"); return false } } }
+            else if d.roll(3) == 0 { if !ask(mut d) { return false } }
+            else if !change(mut d, mut doubt) {
+                // Upkeep goes on after a failed change, and must not act on what may not have been saved.
+                for _j in 0u64..5 { let _ = try upkeep() }
+                return true
+            }
+        }
+        same(d)
+    }
+}
+
+test "the engine answers as the model does, across restarts" (seed: u64) {
+    provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api, Model, lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let d = Dice { s: std.hash.mix64(seed + 1), stamp: 0, faulty: false }
+        let doubt: Option<Doubt> = .None
+        for _i in 0u64..12 {
+            assert life(mut d, mut doubt, 60)? && doubt is .None
+            lp.disk_sim.Power.kill()
+        }
+        assert d.busy * 4 < d.asked
+    }
+}
+
+test "power cuts, kills and failed syncs lose nothing that was acknowledged" (seed: u64) {
+    for n in 0u64..12 {
+        provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api, Model, lp.disk_sim.Sim(lp.disk_sim.Faults { seed: seed + n, fail_sync_every: if n % 3 == 0 { 20 } else { 0 } }) } {
+            let d = Dice { s: std.hash.mix64(seed * 100 + n + 1), stamp: 0, faulty: true }
+            let doubt: Option<Doubt> = .None
+            for _i in 0u64..12 {
+                lp.disk_sim.Power.cut(if n % 3 == 0 { 0 } else { 1 + d.roll(150) })
+                match try life(mut d, mut doubt, 60) { .Ok(fine) => assert fine, .Err(e) => { if !(e is .Io { .. } | .Unknown { .. }) { dbg("open: $e"); assert false } } }
+                if d.roll(3) == 0 { lp.disk_sim.Power.kill() } else { lp.disk_sim.Power.crash(d.roll(1 << 40)) }
+            }
+            lp.disk_sim.Power.cut(0)
+            lp.disk_sim.Power.faults(lp.disk_sim.Faults { seed })
+            d.faulty = false
+            assert life(mut d, mut doubt, 20)?
+        }
+    }
+}
+
+/// Eight tasks at once: five write and read back their own keys, one makes and drops a collection while
+/// using it, and two do upkeep.
+priv fn worker(t: u64, left: std.sync.Atomic<u64>) -> bool needs { http.Exchange, http.SseHub, http.PipeLane, lp.engine.Upkeep } {
+    if t >= 6 {
+        while left.load(.Acquire) > 0 { let went = try upkeep(); if went is .Err(_) { return false } }
+        return true
+    }
+    defer left.fetch_sub(1, .Release)
+    let fine = true
+    for i in 0u64..150 {
+        let at = if t == 5 { "/v1/collections/brief" } else { "/v1/collections/shared" }
+        if t == 5 { fine = fine && call("PUT", at, TWO_KEYS).0 == 201 }
+        while call("POST", "$at/write", "{\"put\":[{\"a\":$t,\"b\":\"${i % 7}\",\"stamp\":$i}]}").0 == 503 {}
+        fine = fine && call("POST", "$at/get", "{\"key\":[$t,\"${i % 7}\"],\"fields\":[\"stamp\"]}").1 == "{\"row\":{\"stamp\":$i}}"
+        if t == 5 { fine = fine && call("DELETE", at, "").0 == 200 }
+    }
+    fine
+}
+priv fn alone(t: u64, left: std.sync.Atomic<u64>) -> bool needs { lp.engine.Engine, lp.engine.Upkeep } {
+    provide { http.SseHub.None, http.PipeLane.None, Api } { worker(t, left) }
+}
+priv const SMALL: lp.engine.Options = lp.engine.Options { store: lp.collection.Options { flush_bytes: 4000, fanout: 2 }, log: lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 } }
+test "requests and upkeep may run at the same time" {
+    provide { std.tasks.PoolTasks, lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let (found, log) = lp.engine.open("data", SMALL)?
+        provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found) } {
+            provide { http.SseHub.None, http.PipeLane.None, Api } { assert call("PUT", "/v1/collections/shared", TWO_KEYS).0 == 201 }
+            let left = std.sync.Atomic.new<u64>(6)
+            let bad = std.sync.Atomic.new<u64>(0)
+            std.tasks.parallel_for(8) { t => if !alone(t, left) { let _ = bad.fetch_add(1, .Relaxed) } }
+            assert bad.load(.Relaxed) == 0
+        }
+        lp.disk_sim.Power.kill()
+        let (again, rest) = lp.engine.open("data", SMALL)?
+        provide { lp.wal.Log.Grouped(move rest), lp.engine.Engine.Live(move again), http.SseHub.None, http.PipeLane.None, Api } {
+            for t in 0u64..5 { for i in 143u64..150 {
+                expect("POST", "/v1/collections/shared/get", "{\"key\":[$t,\"${i % 7}\"],\"fields\":[\"stamp\"]}", 200, "{\"row\":{\"stamp\":$i}}")
+            } }
+        }
+    }
+}
