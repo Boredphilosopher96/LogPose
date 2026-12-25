@@ -109,6 +109,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 - Rows are in (node, key) order, or key order without a vector field. The node is that of the first vector field, where a node is one contiguous row range. Any other vector field files its rows in an order of its own, and `node_rows` then gives places in that order and not rows.
 - `build` files every row under `ROOT`. A row without a vector stays there, and no scan returns it.
+- All fields of a row are in one block. Within each 1,024 rows, blocks hold equal numbers of rows and average about 8 KiB, more if rows are larger or repeat values. So reading one row from a file is one small read.
 - After a merge to a path, what was already written is no longer in memory: row blocks, vectors, codes and scored indexes. Open the file again to choose what to hold.
 - A persisted unit has the same bytes as the in-memory one. A unit whose fields are not those of its schema is `Corrupt`.
 - `build` keeps the order of input that is already in key order. It does not check values: whoever accepts a write checks that each row fits the schema, and that `check_json` takes its JSON, before the row is logged.

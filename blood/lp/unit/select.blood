@@ -152,33 +152,32 @@ priv fn Unit.scan_column(u: Unit, c: u64, f: lp.types.Filter, within: lp.rowset.
         if f is .In { values, .. } { for v in values { if restate(of, .Eq, v)? is .Some(t) { tests.push(t) } } }
     }
     let section = u.must(.Blocks)?
-    let count = u.blocks.len() - 1
     let l = Loaded.new()
     let wants: Vec<Want> = []
-    let firsts: Vec<u32> = []
-    for b in 0..count {
-        let first = b.to_u32() * BLOCK_ROWS
-        if within.count_range(first, std.num.min(first + BLOCK_ROWS, u.rows)) > 0 {
-            wants.push(u.block_want(section, b))
-            firsts.push(first)
-        }
-        if wants.len() < SCAN_BLOCKS && b + 1 < count { continue }
+    let blocks: Vec<Block> = []
+    let next = within.next(0)
+    while next < u.rows {
+        let b = u.block_of(next)
+        wants.push(u.block_want(section, b.n))
+        blocks.push(b)
+        next = within.next(b.end)
+        if wants.len() < SCAN_BLOCKS && next < u.rows { continue }
         u.load(wants, mut l)?
-        for i in 0..firsts.len() {
+        for i in 0..blocks.len() {
+            let b = blocks[i]
             let page = page_in(l.view(u, i), c)?
             if on_page {
-                for t in tests { lp.codec.select(page, t.0, t.1, firsts[i], mut out)? }
+                for t in tests { lp.codec.select(page, t.0, t.1, b.first, mut out)? }
                 continue
             }
-            let end = std.num.min(firsts[i] + BLOCK_ROWS, u.rows)
-            let row = within.next(firsts[i])
-            while row < end {
-                if leaf_matches(kind, false, lp.codec.get(page, row - firsts[i])?, f)? { out.set(row) }
+            let row = within.next(b.first)
+            while row < b.end {
+                if leaf_matches(kind, false, lp.codec.get(page, row - b.first)?, f)? { out.set(row) }
                 row = within.next(row + 1)
             }
         }
         wants.clear()
-        firsts.clear()
+        blocks.clear()
     }
 }
 
@@ -250,14 +249,12 @@ pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: 
     }
     let terms = Terms.new()
     let section = u.must(.Blocks)?
-    for b in 0..u.blocks.len() - 1 {
-        let first = b.to_u32() * BLOCK_ROWS
-        let end = std.num.min(first + BLOCK_ROWS, u.rows)
-        let row = keep.next(first)
-        if row >= end { continue }
-        let page = page_in(u.peek(u.block_want(section, b), mut l)?, c)?
-        while row < end {
-            let one: [lp.types.Value; 1] = [lp.codec.get(page, row - first)?]
+    let row = keep.next(0)
+    while row < u.rows {
+        let b = u.block_of(row)
+        let page = page_in(u.peek(u.block_want(section, b.n), mut l)?, c)?
+        while row < b.end {
+            let one: [lp.types.Value; 1] = [lp.codec.get(page, row - b.first)?]
             terms.add(one, 0, row)?
             row = keep.next(row + 1)
         }

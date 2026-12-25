@@ -10,8 +10,10 @@ priv const FOOT_BYTES: u64 = 64
 priv const PIECE_BYTES: u64 = 24
 /// Where a section is when it is not in memory.
 priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffff
-/// Rows per block: every field of a row is within one block.
-priv const BLOCK_ROWS: u32 = 1024
+/// Rows are encoded in groups of this many. A group is cut evenly into as many blocks as keep a block near
+/// `BLOCK_BYTES`, so that reading one row stays one small read. Every field of a row is within one block.
+priv const GROUP_ROWS: u32 = 1024
+priv const BLOCK_BYTES: u64 = 8192
 priv const FLUSH_BYTES: u64 = 262_144
 
 /// One section: its place in the file, and in `Unit.held` if it is in memory.
@@ -89,7 +91,7 @@ fn Sink.flush(mut s: Sink) needs { lp.disk.Disk } fails { lp.types.Error } {
 }
 
 /// Closes the unit: metadata, section table, checksums, footer.
-fn Sink.finish(move s: Sink, id: lp.types.UnitId, rows: u32, key_width: u32, move columns: Vec<Column>, move blocks: Vec<u64>) -> Unit {
+fn Sink.finish(move s: Sink, id: lp.types.UnitId, rows: u32, key_width: u32, move columns: Vec<Column>, move groups: Vec<u32>, move blocks: Vec<u64>) -> Unit {
     let meta = s.at()
     s.buf.push_u32_le(key_width)
     for c in columns {
@@ -101,6 +103,7 @@ fn Sink.finish(move s: Sink, id: lp.types.UnitId, rows: u32, key_width: u32, mov
             for n in c.nodes { s.buf.push_u32_le(n.node); s.buf.push_u32_le(n.start) }
         }
     }
+    for g in groups { s.buf.push_u32_le(g) }
     for b in blocks { s.buf.push_u64_le(b) }
     let table = s.at()
     for p in s.pieces {
@@ -120,7 +123,7 @@ fn Sink.finish(move s: Sink, id: lp.types.UnitId, rows: u32, key_width: u32, mov
     for p in mut s.pieces { if p.at >= s.base { p.mem = p.at - s.base } }
     let Sink { buf, base, file, checks, pieces } = move s
     let _ = base
-    Unit { id, rows, size, body, held: buf.into_vec(), file, pieces, checks: if file is .Some(_) { checks } else { [] }, key_width, columns, blocks }
+    Unit { id, rows, size, body, held: buf.into_vec(), file, pieces, checks: if file is .Some(_) { checks } else { [] }, key_width, columns, groups, blocks }
 }
 priv const NO_FIELD: lp.types.FieldId = lp.types.FieldId { n: 0xffffu16 }
 
@@ -150,10 +153,10 @@ fn Foot.take(d: [u8], size: u64) -> Foot fails { lp.types.Error } {
     f
 }
 
-struct Meta { priv key_width: u32, priv columns: Vec<Column>, priv blocks: Vec<u64> }
+struct Meta { priv key_width: u32, priv columns: Vec<Column>, priv groups: Vec<u32>, priv blocks: Vec<u64> }
 fn take_meta(d: [u8], rows: u32, s: lp.types.Schema) -> Meta fails { lp.types.Error } {
     let r = Reader.new(d)
-    let m = Meta { key_width: r.word32()?, columns: [], blocks: [] }
+    let m = Meta { key_width: r.word32()?, columns: [], groups: [], blocks: [] }
     for f in s.fields {
         let want = std.bytes.Bytes.new()
         push_field(f.id, f.kind, mut want)
@@ -177,7 +180,18 @@ fn take_meta(d: [u8], rows: u32, s: lp.types.Schema) -> Meta fails { lp.types.Er
         }
         m.columns.push(move c)
     }
-    for i in 0..(rows.to_u64() + BLOCK_ROWS.to_u64() - 1) / BLOCK_ROWS.to_u64() + 1 {
+    let size = GROUP_ROWS.to_u64()
+    let count = (rows.to_u64() + size - 1) / size
+    for i in 0..count + 1 {
+        let at = r.word32()?
+        let fits = if i == 0 { at == 0 } else {
+            let before = m.groups[i - 1]
+            at > before && (at - before).to_u64() <= std.num.min(rows.to_u64() - (i - 1) * size, size)
+        }
+        if !fits { fail .Corrupt { at: "unit row groups" } }
+        m.groups.push(at)
+    }
+    for i in 0..m.groups[count].to_u64() + 1 {
         let at = r.word64()?
         if if i == 0 { at != 0 } else { at < m.blocks[i - 1] } { fail .Corrupt { at: "unit block offsets" } }
         m.blocks.push(at)
