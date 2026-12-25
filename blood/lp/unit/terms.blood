@@ -29,14 +29,58 @@ fn Terms.add(mut t: Terms, values: [lp.types.Value], i: u64, row: u32) fails { l
 }
 /// Puts the pairs in the order `lp.oindex.build` needs: by term, then row.
 fn Terms.sorted(t: Terms) -> Terms {
-    let order: Vec<u32> = Vec.from_fn(t.rows.len()) { i => i.to_u32() }
-    // Rows were added in order, so a stable sort by term also orders the rows of a term.
-    let sorted = true
-    for i in 1..t.rows.len() { if std.bytes.cmp(t.term(i - 1), t.term(i)) is .Greater { sorted = false; break } }
-    if !sorted { order.sort_by() { a, b => std.bytes.cmp(t.term(a.to_u64()), t.term(b.to_u64())) } }
+    let order = term_order(t)
     let out = Terms { bytes: std.bytes.Bytes.with_capacity(t.bytes.len()), ends: Vec.with_capacity(t.ends.len()), rows: Vec.with_capacity(t.rows.len()) }
     for i in order { out.bytes.push_bytes(t.term(i.to_u64())); out.close(t.rows[i.to_u64()]) }
     out
+}
+
+/// Positions of the pairs in term order. Pairs with equal terms keep their order, so their rows ascend,
+/// because rows were added in order.
+///
+/// Comparing whole terms misses the cache twice per comparison. Instead this sorts eight bytes at a time,
+/// held next to the position, and looks further only into groups whose eight bytes are equal.
+priv fn term_order(t: Terms) -> Vec<u32> {
+    let n = t.rows.len()
+    let same_len = true
+    for i in 1..n { if t.term(i).len != t.term(0).len { same_len = false; break } }
+    let out: Vec<u32> = Vec.from_fn(n) { i => i.to_u32() }
+    let groups: Vec<(u64, u64)> = [(0, n)]
+    let words: Vec<(u64, u32)> = []
+    while groups.try_pop() is .Some(g) {
+        if g.1 - g.0 < 2 { continue }
+        // Skip what the whole group shares, however long it is.
+        let first = t.term(out[g.0].to_u64())
+        let skip = first.len
+        let equal = true
+        for i in g.0 + 1..g.1 {
+            let term = t.term(out[i].to_u64())
+            if equal && std.bytes.eq(term, first) { continue }
+            equal = false
+            skip = std.num.min(skip, std.bytes.common_prefix_len(first, term))
+        }
+        if equal { continue }
+        words.clear()
+        for i in g.0..g.1 { words.push((word_at(t.term(out[i].to_u64()), skip, same_len), out[i])) }
+        words.sort_by_key() { w => w.0 }
+        let from: u64 = 0
+        for i in 0..words.len() {
+            out[g.0 + i] = words[i].1
+            if words[i].0 != words[from].0 { groups.push((g.0 + from, g.0 + i)); from = i }
+        }
+        groups.push((g.0 + from, g.1))
+    }
+    out
+}
+/// The bytes of a term from `skip` as a number that sorts the same way. When terms differ in length, the
+/// last byte says how many bytes there were, so `a` sorts before `a 00`.
+priv fn word_at(term: [u8], skip: u64, same_len: bool) -> u64 {
+    let left = term.len - skip
+    let w: u64 = 0
+    if left >= 8 { w = std.bytes.load_u64_be(term, skip) } else {
+        for i in 0..left { w = w | (term[skip + i].to_u64() << (56 - 8 * i)) }
+    }
+    if same_len { w } else { (w & ~0xffu64) | std.num.min(left, 8) }
 }
 
 // A JSON term is the path with its zero bytes escaped, a zero byte, a tag, and the value.
