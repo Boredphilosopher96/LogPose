@@ -14,6 +14,7 @@ priv fn router_of(s: lp.types.Schema, field: lp.types.FieldId) -> u64 {
 priv fn probe(v: lp.collection.Version, field: lp.types.FieldId, vector: [f32], beta: f32) -> Probe fails { lp.types.Error } {
     let router = router_of(v.schema, field)
     let .Some(spec) = lp.unit.spec_of(v.schema, field) else { fail bad("field ${field.n} is not a vector") }
+    if router >= v.routers.len() { fail .Corrupt { at: "the router of field ${field.n} is missing" } }
     Probe { field, router, code: lp.quant.Query.new(spec, vector), walk: v.routers[router].with() { r => r.walk(vector, beta) } }
 }
 /// The nodes above a leaf, `ROOT` included.
@@ -74,6 +75,7 @@ priv fn add_corpus(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.T
     let index = u.scored(field, mut got)?
     if index.len == 0 { return }
     let t = lp.tindex.totals(index)?
+    if t.rows != u.rows().to_u64() { fail .Corrupt { at: "unit ${u.id().n} scored index" } }
     // A row without the field is no document of it. Counted, it would make every text look long.
     sum.rows += t.rows - u.estimate(.IsNull { field, path: "" }).0.to_u64()
     sum.words += t.words

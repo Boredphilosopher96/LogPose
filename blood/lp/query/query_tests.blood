@@ -289,7 +289,7 @@ test "calibration finds a beta that reaches the asked recall" {
     }
 }
 
-test "visiting more clusters allocates nothing more" {
+test "many clusters: later rounds check every condition, and allocate nothing more" {
     provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
         let g = std.rand.seeded(5)
         let batch: Vec<Vec<lp.types.Value>> = []
@@ -300,6 +300,18 @@ test "visiting more clusters allocates nothing more" {
         let v = version_of(router, Vec.new_linear())
         defer drop_version(move v)
         v.parts.push_linear(part_of(model_schema(), 1, batch, dead, .Some(router.clone()), .None)?)
+        let m = Model { schema: model_schema(), rows: [batch.clone()], dead: [dead.clone()] }
+        let (asked, right) = (0u64, 0u64)
+        for i in 0..10i64 {
+            let f: lp.types.Filter = .Compare { field: NOTE, path: "", op: .Eq, value: .I64(i) }
+            let p = some_point(mut g)
+            let want = best(m, f, p, 10)
+            let page = run(v, [Beta { field: PLACE, recall: 0.9, beta: 1.0e6 }], near_query(move f, p, 0.9, 10))?
+            assert told(page)?.matches == count(v, .And { of: [.Compare { field: NOTE, path: "", op: .Eq, value: .I64(i) }, .Not { of: Box.new(lp.types.Filter.IsNull { field: PLACE, path: "" }) }] })?
+            asked += want.len()
+            for id in ids(page) { if want.view_of().any({ w => w.id == id }) { right += 1 } }
+        }
+        assert right * 100 >= asked * 95
         let spent: Vec<u64> = []
         let clusters: Vec<u64> = []
         for beta in [0.0f32, 0.0, 1.0e6] {

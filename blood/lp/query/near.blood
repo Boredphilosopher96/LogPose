@@ -8,8 +8,7 @@ namespace lp.query
 /// Candidates kept for exact distances.
 priv fn pool_of(limit: u32) -> u32 { limit * 2 + 16 }
 /// Clusters looked at together in the first round. A condition without an index is checked for a whole
-/// round with one pass over its rows' blocks. Rounds double, so there are few passes, and never more is
-/// read than twice what the visited clusters need.
+/// round with one pass over its rows' blocks. Rounds double, so there are few passes.
 priv const ROUND: u64 = 32
 /// Rows are read this many at a time.
 priv const CHUNK: u64 = 4096
@@ -83,9 +82,13 @@ priv fn visit(v: lp.collection.Version, move m: Matches, field: lp.types.FieldId
     let dists: Vec<f32> = []
     let kth = std.f32.INFINITY
     let stale = 0u64
-    while !(ordered && seen == left) {
+    let last = false
+    while !last && !(ordered && seen == left) {
+        // `kth` only falls, so an old value is safe.
+        kth = kth_of(top.hits(), limit, mut dists)
         while round.len() < size {
-            let .Some(step) = p.walk.next() else { break }
+            let .Some(step) = p.walk.next() else { last = true; break }
+            if step.key > kth { last = true; break }
             up.clear()
             above(v, p, step.id, mut up)
             up.push(step.id)
@@ -94,10 +97,11 @@ priv fn visit(v: lp.collection.Version, move m: Matches, field: lp.types.FieldId
         if round.is_empty() { break }
         if m.rest is .Some(f) { seen += check_round(v, m.keep, f, field, round, mut pass)? }
         for step in round {
-            // `kth` only falls, so an old value is safe. Refresh it once enough codes were read to pay for it.
+            // Refresh it once enough codes were read to pay for that.
             if t.codes >= stale { kth = kth_of(top.hits(), limit, mut dists); stale = t.codes + top.hits().len }
             if step.key > kth { t.matches += if m.rest is .None { left } else { found }; return }
             found += scan_node(v, pass, ordered, mut p, step.id, mut top, mut t)?
+            if m.rest is .None && ordered && found == left { break }
         }
         if m.rest is .None { seen = found }
         round.clear()
