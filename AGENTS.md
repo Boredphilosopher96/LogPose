@@ -1,44 +1,31 @@
-# Repository Guidelines
+# Repository guidelines
 
-## Project Structure & Module Organization
+LogPose is a database engine written in Blood. All engine code is in `blood/`.
 
-LogPose is a Rust workspace. Application entrypoints live in `apps/logpose-server` and `apps/logpose-cli`. Shared libraries live under `crates/` by domain, such as `logpose-storage`, `logpose-index`, and `logpose-api-rest`. The root `Cargo.toml` is a virtual manifest, so there is no root `tests/` directory and no root bench targets: integration tests live in each crate's or app's `tests/` directory, and criterion benchmarks live in each crate's `benches/` directory, such as `crates/logpose-query/benches/`. The workload harness is the `crates/logpose-bench` binary, and its committed baseline reports live in the root `benches/baselines/` data directory. API contracts are in `proto/` and `openapi/`. Contributor docs for mdBook live in `docs/src/`.
+## Before you change code
 
-## Build, Test, and Development Commands
+- Read `blood/CONTRACTS.md`. It holds the rules for every module, the invariants with their proofs, and which lane owns which package.
+- Blood is young and changes often. Read `blood guide` for the pinned version rather than relying on memory.
 
-Use the workspace root for all commands.
+## Commands
 
-- `cargo run -p logpose-server` starts the server on the default REST and gRPC ports.
-- `cargo run -p logpose-cli -- status` runs a basic CLI diagnostic.
-- `cargo fmt --all --check` enforces formatting.
-- `cargo clippy --workspace --all-targets --all-features -- -D warnings` treats lint warnings as errors.
-- `cargo test --workspace` runs unit and integration tests. The etcd integration tests run only when `LOGPOSE_TEST_ETCD_ENDPOINTS` is set (for example `http://127.0.0.1:2379`) and fail if etcd is then unreachable.
-- `cargo doc --workspace --no-deps` builds local API docs.
-- `./scripts/check.sh` runs the standard local verification flow used before PRs; it builds the mdBook only when `mdbook` and `mdbook-toc` are installed.
+Run these in `blood/`. The README has the install steps.
 
-No system `protoc` is needed: `.cargo/config.toml` points `PROTOC` at `scripts/protoc.sh`, which runs the vendored `protoc-bin-vendored` binary.
+- `blood pkg fetch` gets the locked dependencies. Run it once per clone.
+- `blood test` is the inner loop. It only compiles code that tests reach.
+- `blood check` and `blood lint` cover the rest. Run both before you open a pull request.
 
-## Coding Style & Naming Conventions
+Lint errors fail CI. Lint advice does not. Blood 0.0.22 has no formatter.
 
-This repository uses Rust 2024. Follow `.editorconfig`: 4 spaces for Rust, 2 spaces for Markdown, TOML, YAML, and Proto. Let `rustfmt` handle layout. Keep crate and module names snake_case and align filenames with the primary type or responsibility. Workspace lints forbid `unsafe_code` and deny `dbg!`, `todo!`, `unimplemented!`, and `unwrap()`.
+## Code
 
-## Testing Guidelines
+- A change to a `pub` item goes in its own pull request, which updates `blood/CONTRACTS.md` first.
+- Every fast path has a slow twin, and a seeded test compares them.
+- Add tests with each change in behavior.
+- Don't keep backwards compatibility. The product has no users yet, so choose the best design.
 
-Prefer focused unit tests next to the code under test with `#[cfg(test)]`, and use a crate's `tests/` directory for cross-crate or smoke coverage such as `apps/logpose-cli/tests/help.rs`. Name tests for observable behavior, for example `rejects_invalid_config`. Run `cargo test --workspace` before opening a PR; add targeted tests for any bug fix or new behavior.
+## Commits and pull requests
 
-## Commit & Pull Request Guidelines
-
-Keep commits small and imperative. Existing history favors short subjects like `Stop tracking docs/superpowers` and scoped prefixes when useful, such as `docs: add production scaffold design spec`. PRs should explain the change, describe operator or user impact, and complete the checklist in `.github/pull_request_template.md`, including `fmt`, `clippy`, `test`, and `doc` verification.
-
-## Security & Configuration Tips
-
-Do not commit generated secrets, local state, or ignored planning material. Keep configuration changes explicit and update `docs/src/`, `proto/`, or `openapi/` when public behavior or contracts change.
-
-## Agent workflow rules
-
-Always prefer using subagents and using multiple parallel agents as much as possible. Especially for exploration and discovery.
-Even when implementing plans, parallel implementation using subagents if possible
-
-## Backwards compatibility
-
-Do not care about backwards compatibility. Care only about the best design decisions. The product is still being built and has no users
+- Keep commits small, with short imperative subjects and a scope when it helps, such as `wal: group commits`.
+- Fill in `.github/pull_request_template.md`.
+- Never commit secrets or local state.
