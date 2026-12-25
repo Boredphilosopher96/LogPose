@@ -87,6 +87,9 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - Fingerprint matches are hints. `find` returns a place only after `is_it` accepted it.
 - Only the committer writes. Readers take one stripe lock per lookup.
 - Memory is at most 16 bytes per key above 100,000 keys, averaged over stripes, which grow one at a time.
+- A row number is below `MAX_ROWS` (2^24), so `max_unit_rows` may not pass it. At most 65,536 units may hold live keys at once.
+- `hash` is XXH64 with seed 0. Units store it, so it can't change. It is not seeded: someone who picks keys to collide can slow lookups of those keys.
+- Proof: random inserts, moves and removes against a list of places, with and without colliding hashes; readers racing the committer through rebuilds.
 
 ### disk, wal
 

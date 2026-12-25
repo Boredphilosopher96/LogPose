@@ -2,6 +2,7 @@
 Package {
     name: "lp.keymap"
     caps: []
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "lp.types" }
     ]

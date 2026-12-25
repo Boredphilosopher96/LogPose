@@ -1,0 +1,118 @@
+namespace lp.keymap.tests
+
+priv fn loc(unit: u64, row: u64) -> lp.types.Loc { lp.types.Loc { unit: lp.types.UnitId { n: unit }, row: row.to_u32() } }
+priv fn key(i: u64) -> u64 { lp.keymap.hash([(i & 255).to_u8(), ((i >> 8) & 255).to_u8(), ((i >> 16) & 255).to_u8(), (i >> 24).to_u8()]) }
+
+/// The slow twin: a list of (hash, place), where a hash may repeat.
+priv struct Model { priv at: Vec<(u64, lp.types.Loc)> }
+priv fn Model.index(m: Model, hash: u64, l: lp.types.Loc) -> Option<u64> {
+    for i in 0..m.at.len() { if m.at[i].0 == hash && m.at[i].1 == l { return .Some(i) } }
+    .None
+}
+
+/// Random inserts, moves and removes, right and wrong, over few enough hashes that they collide.
+priv fn agrees(seed: u64, hashes: u64, steps: u64) {
+    let map = lp.keymap.KeyMap.new()
+    defer lp.keymap.KeyMap.close(move map)
+    let model = Model { at: [] }
+    let r = seed + 1
+    for step in 0..steps {
+        r = std.hash.mix64(r + step)
+        // Low bits pick the stripe: two stripes, and prints that often repeat.
+        let h = ((r >> 8) % hashes) << 33 | (r & 1)
+        let to = loc(step / 50, step % 50)
+        let op = (r >> 40) % 8
+        if op < 4 {
+            assert map.move_to(h, .None, to)
+            model.at.push((h, to))
+        } else if model.at.len() > 0 {
+            let i = (r >> 44) % model.at.len()
+            let (h2, from) = model.at[i]
+            if op == 4 {
+                let wrong = loc(from.unit.n + 1_000_000, 0)
+                assert !map.move_to(h2, .Some(wrong), to)
+                assert !map.remove(h2, wrong)
+            } else if op < 6 {
+                assert map.move_to(h2, .Some(from), to)
+                model.at[i] = (h2, to)
+            } else {
+                assert map.remove(h2, from)
+                let last = model.at[model.at.len() - 1]
+                model.at[i] = last
+                model.at.truncate(model.at.len() - 1)
+            }
+        }
+        if step % 16 == 0 {
+            // `find` offers exactly the places of this hash.
+            let offered = 0u64
+            assert map.find(h, { l => offered += 1; assert model.index(h, l) is .Some(_); false }) is .None
+            let want = 0u64
+            for e in model.at { if e.0 == h { want += 1 } }
+            assert offered == want
+        }
+    }
+    assert map.len() == model.at.len()
+    for e in model.at { assert map.find(e.0, { l => l == e.1 }) == .Some(e.1) }
+}
+test "agrees with a list of places" (seed: u64) { agrees(seed, 5000, 4000) }
+test "agrees when hashes collide" (seed: u64) { agrees(seed, 20, 600) }
+
+test "the stored hash never changes, because units keep it on disk" {
+    assert lp.keymap.hash([]) == 0xef46db3751d8e999
+    assert lp.keymap.hash(std.bytes.of_str("abc")) == 0x44bc2cf5ad770999
+}
+
+test "at most 16 bytes a key from 100,000 keys on, at every size" {
+    let map = lp.keymap.KeyMap.new()
+    defer lp.keymap.KeyMap.close(move map)
+    for i in 0..400_000u64 {
+        assert map.move_to(key(i), .None, loc(i / 10_000, i % 10_000))
+        if i >= 100_000 && i % 1000 == 0 { assert map.memory() <= 16 * (i + 1) }
+    }
+    // Churn leaves deleted slots; they must not pile up.
+    for i in 0..400_000u64 {
+        assert map.remove(key(i), loc(i / 10_000, i % 10_000))
+        assert map.move_to(key(i + 400_000), .None, loc(100 + i / 10_000, i % 10_000))
+    }
+    assert map.len() == 400_000
+    assert map.memory() <= 16 * 400_000
+}
+
+test "readers find every key while the committer moves it" {
+    provide { std.tasks.PoolTasks } {
+        let map = lp.keymap.KeyMap.new()
+        defer lp.keymap.KeyMap.close(move map)
+        let n = 20_000u64
+        for i in 0..n { assert map.move_to(key(i), .None, loc(0, i)) }
+        let missed = std.tasks.run_workers(3, { w =>
+            let bad = 0u64
+            for round in 0..6u64 {
+                for i in 0..n {
+                    if w == 0 {
+                        // New keys force rebuilds under the readers.
+                        if !map.move_to(key(i), .Some(loc(round, i)), loc(round + 1, i)) { bad += 1 }
+                        let _ = map.move_to(key(n * (round + 1) + i), .None, loc(round + 1, n + i))
+                    } else if map.find(key(i), { l => l.row.to_u64() == i }) is .None { bad += 1 }
+                }
+            }
+            bad
+        })
+        assert missed[0] + missed[1] + missed[2] == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm(map: lp.keymap.KeyMap, n: u64) -> bool {
+    let ok = true
+    for i in 0..n {
+        ok = ok && map.move_to(key(i), .Some(loc(1, i)), loc(2, i)) && map.find(key(i), { l => l == loc(2, i) }) is .Some(_)
+            && map.move_to(key(i), .Some(loc(2, i)), loc(1, i))
+    }
+    ok
+}
+test "finds and moves do not allocate" {
+    let map = lp.keymap.KeyMap.new()
+    defer lp.keymap.KeyMap.close(move map)
+    for i in 0..1000u64 { let _ = map.move_to(key(i), .None, loc(1, i)); let _ = map.move_to(key(i), .None, loc(2, 5000 + i)) }
+    assert warm(map, 1000)
+}
