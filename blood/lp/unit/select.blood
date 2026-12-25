@@ -5,9 +5,23 @@ namespace lp.unit
 /// The rows matching `f`, before dead rows are removed. Uses indexes where they exist and block scans
 /// elsewhere, cheapest first, and skips a term that can no longer change the result.
 pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
-    let all = lp.rowset.RowSet.full(u.rows)
-    if f is .True { return all }
-    u.answer(f, all)?
+    u.check(f)?
+    u.answer(f, lp.rowset.RowSet.full(u.rows))?
+}
+/// Fails if any part of `f` does not fit its field. `answer` may skip that part, depending on the rows.
+priv fn Unit.check(u: Unit, f: lp.types.Filter) fails { lp.types.Error } {
+    match f {
+        .True => {},
+        .And(of) | .Or(of) => for x in of { u.check(x)? },
+        .Not(of) => u.check(of.view())?,
+        _ => {
+            let .Some(field) = field_of(f) else { return }
+            let kind = u.columns[u.column(field)?].kind
+            if f is .IsNull { path, .. } { if !(kind is .Json) { no_path(path)? } }
+            else if f is .Match { .. } { if u.piece(.Scored, field) is .None { fail no_words() } }
+            else { let _ = leaf_ranges(kind, f)? }
+        },
+    }
 }
 /// A set that agrees with the filter on every row of `within`. Outside it the answer may be anything, so
 /// a scan can skip blocks that earlier terms have already decided.
@@ -62,7 +76,7 @@ priv fn Unit.cost(u: Unit, f: lp.types.Filter) -> u64 {
         _ => {
             let .Some(field) = field_of(f) else { return 0 }
             let plain = f is .IsNull { path, .. } && path.is_empty()
-            if plain || u.column(field) is .None { return 0 }
+            if plain { return 0 }
             let kind: Section = if f is .Match { .. } { .Scored } else { .Index }
             if u.piece(kind, field) is .Some(p) {
                 return if p.mem == NOWHERE { SCAN + p.len } else { u.estimate(f).1.to_u64() }
@@ -76,10 +90,9 @@ priv const SCAN: u64 = 1u64 << 40
 /// Any filter on one field except `Ne`.
 priv fn Unit.leaf(u: Unit, f: lp.types.Filter, field: lp.types.FieldId, within: lp.rowset.RowSet) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
     let out = lp.rowset.RowSet.empty(u.rows)
-    let .Some(c) = u.column(field) else { return if null_matches(f) { lp.rowset.RowSet.full(u.rows) } else { out } }
+    let c = u.column(field)?
     let column = u.columns[c]
     if f is .IsNull { path, .. } {
-        if !(column.kind is .Json) { no_path(path)? }
         if path.is_empty() {
             if column.null_rows is .Some(set) { out.or_with(set) } else if column.nulls > 0 { out.set_range(0, u.rows) }
             return out
@@ -89,7 +102,7 @@ priv fn Unit.leaf(u: Unit, f: lp.types.Filter, field: lp.types.FieldId, within: 
             return complement(out)
         }
     } else if f is .Match { words, all, .. } {
-        let .Some(p) = u.piece(.Scored, field) else { fail .Invalid { why: "Match needs a field that indexes its words" } }
+        let .Some(p) = u.piece(.Scored, field) else { fail no_words() }
         let terms: Vec<lp.tindex.Term> = []
         for w in lp.tindex.words(words) { terms.push(lp.tindex.Term { term: std.bytes.of_str(w), weight: 1.0 }) }
         if terms.is_empty() { return out }
@@ -97,7 +110,6 @@ priv fn Unit.leaf(u: Unit, f: lp.types.Filter, field: lp.types.FieldId, within: 
         lp.tindex.select(u.peek(p.whole(), mut l)?, terms, all, mut out)?
         return out
     } else {
-        // This also checks the filter against the field's kind, so it runs for unindexed fields too.
         let ranges = leaf_ranges(column.kind, f)?
         if ranges.is_empty() { return out }
         if u.piece(.Index, field) is .Some(p) { u.select_ranges(p, ranges, mut out)?; return out }
@@ -152,7 +164,7 @@ priv fn Unit.scan_column(u: Unit, c: u64, f: lp.types.Filter, within: lp.rowset.
         if wants.len() < SCAN_BLOCKS && b + 1 < count { continue }
         u.load(wants, mut l)?
         for i in 0..firsts.len() {
-            let page = page_in(l.view(u, i), c)
+            let page = page_in(l.view(u, i), c)?
             if on_page {
                 for t in tests { lp.codec.select(page, t.0, t.1, firsts[i], mut out)? }
                 continue
@@ -189,11 +201,11 @@ pub fn Unit.estimate(u: Unit, f: lp.types.Filter) -> (u32, u32) {
         .Not(of) => { let e = u.estimate(of.view()); (u.rows - e.1, u.rows - e.0) },
         _ => {
             let .Some(field) = field_of(f) else { return (0, u.rows) }
-            let .Some(c) = u.column(field) else { return if null_matches(f) { (u.rows, u.rows) } else { (0, 0) } }
+            let c = try { u.column(field)? } catch { _ => return (0, u.rows) }
             if f is .IsNull { path, .. } { if path.is_empty() { return (u.columns[c].nulls, u.columns[c].nulls) } }
             let some = u.rows - u.columns[c].nulls
             let e = u.leaf_estimate(f, field, u.columns[c].kind, some)
-            let flip = f is .IsNull { .. } || null_matches(f)
+            let flip = f is .IsNull { .. } || f is .Compare { op: .Ne, .. }
             if flip { (u.rows - e.1, u.rows - e.0) } else { e }
         },
     }
@@ -222,7 +234,7 @@ priv fn Unit.leaf_estimate(u: Unit, f: lp.types.Filter, field: lp.types.FieldId,
 pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool)
     needs { lp.disk.Disk } fails { lp.types.Error }
 {
-    let .Some(c) = u.column(field) else { return }
+    let c = u.column(field)?
     let kind = u.columns[c].kind
     let r = if kind is .Json { json_ordered(path) } else {
         no_path(path)?
@@ -244,7 +256,7 @@ pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: 
         let end = std.num.min(first + BLOCK_ROWS, u.rows)
         let row = keep.next(first)
         if row >= end { continue }
-        let page = page_in(u.peek(u.block_want(section, b), mut l)?, c)
+        let page = page_in(u.peek(u.block_want(section, b), mut l)?, c)?
         while row < end {
             let one: [lp.types.Value; 1] = [lp.codec.get(page, row - first)?]
             terms.add(one, 0, row)?

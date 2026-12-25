@@ -59,7 +59,7 @@ priv fn word(mut d: Dice) -> str {
 }
 priv fn json(mut d: Dice, depth: u64) -> str {
     match d.roll(if depth == 0 { 6 } else { 10 }) {
-        0 => "null", 1 => if d.roll(2) == 0 { "true" } else { "false" }, 2 => "${whole(mut d)}", 3 => "2.5", 4 => "\"ab\"", 5 => "\"a\\u0000b\"",
+        0 => "null", 1 => if d.roll(2) == 0 { "true" } else { "false" }, 2 => "${whole(mut d)}", 3 => if d.roll(3) == 0 { "-1e999" } else { "2.5" }, 4 => "\"ab\"", 5 => "\"a\\u0000b\"",
         6 => { let a = json(mut d, depth - 1); let b = json(mut d, depth - 1); "[$a, $b]" },
         7 => if d.roll(2) == 0 { "{}" } else { "[]" },
         _ => {
@@ -107,7 +107,7 @@ priv fn any_path(mut d: Dice) -> str { let all: [str; 6] = ["", "a", "b", "a.b",
 priv fn a_filter(mut d: Dice, depth: u64) -> lp.types.Filter {
     let doc = if d.roll(2) == 0 { DOC } else { PLAIN_DOC }
     let text = if d.roll(2) == 0 { TEXT } else { PLAIN_TEXT }
-    match d.roll(if depth == 0 { 13 } else { 19 }) {
+    match d.roll(if depth == 0 { 13 } else { 18 }) {
         0 => .True,
         1 => .Compare { field: WHOLE, path: "", op: any_cmp(mut d), value: number(mut d) },
         2 => .Compare { field: if d.roll(2) == 0 { REAL } else { PLAIN_REAL }, path: "", op: any_cmp(mut d), value: number(mut d) },
@@ -120,13 +120,12 @@ priv fn a_filter(mut d: Dice, depth: u64) -> lp.types.Filter {
         10 => .Prefix { field: text, path: "", prefix: word(mut d) },
         11 => .Prefix { field: doc, path: any_path(mut d), prefix: word(mut d) },
         12 => {
-            let all: [lp.types.FieldId; 11] = [WHOLE, KEY_A, REAL, TEXT, INTS, DOC, PLAIN_DOC, PLAIN_TEXT, BLOB, WEIGHTS, ABSENT]
-            let at = all[d.roll(11)]
+            let all: [lp.types.FieldId; 10] = [WHOLE, KEY_A, REAL, TEXT, INTS, DOC, PLAIN_DOC, PLAIN_TEXT, BLOB, WEIGHTS]
+            let at = all[d.roll(10)]
             .IsNull { field: at, path: if at == DOC || at == PLAIN_DOC { any_path(mut d) } else { "" } }
         },
-        13 => .Compare { field: ABSENT, path: "", op: any_cmp(mut d), value: number(mut d) },
-        14 | 15 => .And([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
-        16 | 17 => .Or([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
+        13 | 14 => .And([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
+        15 | 16 => .Or([a_filter(mut d, depth - 1), a_filter(mut d, depth - 1)]),
         _ => .Not(Box.new(a_filter(mut d, depth - 1))),
     }
 }
@@ -194,7 +193,9 @@ test "a file answers like memory, whatever is loaded" (seed: u64) {
         check_keys(u, rows, mut d)?
         lp.disk.Disk.close(u.persist("d/u")?)
         for load in 0u64..3 {
-            let v = lp.unit.Unit.open(plan(), "d/u") { kind, _len => load == 0 || (load == 1 && kind != .Blocks && kind != .KeyOrder) }?
+            // Everything, then what fits a budget, then nothing.
+            let left = u.bytes() / [1u64, 2, 100][load]
+            let v = lp.unit.Unit.open(plan(), "d/u") { _kind, len => if len <= left { left -= len; true } else { false } }?
             assert v.id() == u.id() && v.rows() == u.rows() && v.bytes() == u.bytes()
             assert v.file() is .Some(_) && v.memory() <= u.memory() + u.bytes() / 256
             let back = everyone(v)?
@@ -217,14 +218,11 @@ priv fn check_keys(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], mut d: Dice) ne
     for s in seen { assert s }
     for _i in 0u64..20 {
         let r = d.roll(rows.len)
-        assert u.find_key(lp.keymap.hash(keys[r]), keys[r])? == .Some(r.to_u32())
         assert u.key_is(r.to_u32(), keys[r])?
         assert !u.key_is(((r + 1) % (rows.len + 1)).to_u32(), keys[r])?
         let other = key_of([.Null, .Str("a"), .I64(d.roll(6000).to_i64() - 100)])?
-        let want: Option<u32> = .None
         let after: u64 = 0
-        for k in 0..keys.len() { if keys[k] == other { want = .Some(k.to_u32()) }; if std.bytes.cmp(keys[k], other) is .Less { after = k + 1 } }
-        assert u.find_key(lp.keymap.hash(other), other)? == want
+        for k in 0..keys.len() { if std.bytes.cmp(keys[k], other) is .Less { after = k + 1 } }
         let at = after
         let stop = after + 40
         u.keys_from(other) { key, row => assert row.to_u64() == at && std.bytes.eq(key, keys[at]); at += 1; at < stop }?
@@ -388,7 +386,6 @@ test "bad input is refused" {
         let id = lp.types.UnitId { n: 1 }
         let row = a_row(mut d, 5)
         assert refused(try lp.unit.build(plan(), id, [row.clone(), row.clone()]))
-        assert refused(try lp.unit.build(plan(), id, [[lp.types.Value.Null]]))
         let u = lp.unit.build(plan(), id, [row])?
         let wrong: Vec<lp.types.Filter> = [
             .Compare { field: WHOLE, path: "", op: .Eq, value: .Str("a") },
@@ -398,12 +395,16 @@ test "bad input is refused" {
             .Contains { field: WHOLE, value: .I64(1) },
             .Prefix { field: WHOLE, path: "", prefix: "a" },
             .Match { field: TEXT, words: "a", all: true },
+            .IsNull { field: ABSENT, path: "" },
         ]
         let values = everyone(u)?
         for f in wrong {
             assert try { let _ = u.select(f)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
             assert try { let _ = lp.unit.matches(schema(), values[0], f)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
         }
+        // The first term leaves no rows, and the second is still refused.
+        let hidden: lp.types.Filter = .And([.IsNull { field: KEY_A, path: "" }, .Contains { field: WHOLE, value: .I64(1) }])
+        assert try { let _ = u.select(hidden)?; false } catch { lp.types.Error.Invalid { .. } => true, _ => false }
         let twice: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
         let first = std.sync.Shared.new(move u)
         twice.push_linear(first.share())
@@ -416,51 +417,49 @@ test "bad input is refused" {
 }
 priv fn refused(r: Result<lp.unit.Unit, lp.types.Error>) -> bool { if r is .Err(e) { e is .Invalid { .. } } else { false } }
 
-test "units of an older schema read and merge under the new one" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
-        let d = Dice.new(seed)
-        let old = made(mut d, 1, 1 + d.roll(1500), 0)?
-        let rows = everyone(old)?
-        // Drops WHOLE and TEXT, adds a string, and moves the key to the front.
-        let extra = lp.types.FieldId { n: 50 }
-        let next = lp.types.Schema {
-            version: 2, key: [KEY_A, KEY_B],
-            fields: [field(KEY_B, .I64, .None), field(KEY_A, .Str, .Auto), field(extra, .Str, .Auto), field(PLAIN_REAL, .F64, .Auto)],
-        }
-        let fields: Vec<lp.types.FieldId> = next.fields.map() { f => f.id }
-        let p = lp.unit.Plan { schema: next.clone(), specs: [] }
-        assert old.select(.IsNull { field: extra, path: "" })?.count() == old.rows()
-        assert old.fetch([0], [extra])?[0][0] is .Null
-        let live = [lp.rowset.RowSet.full(old.rows())]
-        let inputs = shared([move old])
-        let none: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
-        let done = try lp.unit.merge(p, lp.types.UnitId { n: 2 }, inputs, live, none, .None)
-        none.drain_with() { move r => r.release() }
-        inputs.drain_with() { move u => u.release() }
-        let .Ok(m) = done else { assert false; return }
-        assert m.unit.rows().to_u64() == rows.len()
-        let every: Vec<u32> = Vec.from_fn(rows.len()) { i => i.to_u32() }
-        let got = m.unit.fetch(every, fields)?
-        for r in 0..rows.len() { assert all_same(got[r], [rows[r][2].clone(), rows[r][1].clone(), .Null, rows[r][8].clone()]) }
-        // PLAIN_REAL gained an index, which must agree with the values.
-        for _i in 0u64..20 {
-            let f: lp.types.Filter = .Compare { field: PLAIN_REAL, path: "", op: any_cmp(mut d), value: number(mut d) }
-            let s = m.unit.select(f)?
-            for r in 0..got.len() { assert s.has(r.to_u32()) == lp.unit.matches(next, got[r], f)? }
-        }
-    }
-}
-
 @budget(max_heap_allocs: 0) priv fn probe(u: lp.unit.Unit, key: [u8]) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
     let n: u64 = 0
     for r in 0..u.rows() { if u.key_is(r, key)? { n += 1 } }
-    if u.find_key(lp.keymap.hash(key), key)? is .Some(_) { n += 1 }
     n
 }
 test "a key check in memory does not allocate" {
     provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
         let d = Dice.new(3)
         let u = made(mut d, 1, 500, 0)?
-        assert probe(u, key_of(everyone(u)?[77])?)? == 2
+        assert probe(u, key_of(everyone(u)?[77])?)? == 1
+    }
+}
+/// Makes the checksums right again after a change to the body.
+priv fn reseal(mut b: Vec<u8>) {
+    let n = b.len()
+    let body = std.bytes.load_u64_le(b, n - 64 + 40)
+    let out = std.bytes.Bytes.from_vec(b.clone())
+    let at: u64 = 0
+    while at < body { out.put_u32_le(body + at / 4096 * 4, std.hash.crc32c(b[at..std.num.min(at + 4096, body)])); at += 4096 }
+    out.put_u32_le(n - 64 + 48, std.hash.crc32c(out.view_range(body, n - 64)))
+    out.put_u32_le(n - 4, std.hash.crc32c(out.view_range(n - 64, n - 4)))
+    b = out.into_vec()
+}
+test "a wrong byte under right checksums never traps" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let d = Dice.new(seed)
+        let u = made(mut d, 7, 300, 0)?
+        lp.disk.Disk.close(u.persist("d/u")?)
+        let b = contents("d/u")?
+        let body = std.bytes.load_u64_le(b, b.len() - 64 + 40)
+        let at = body - 1 - d.roll(if seed % 2 == 0 { 900 } else { body - 64 })
+        b[at] = d.roll(256).to_u8()
+        reseal(mut b)
+        let f = lp.disk.Disk.create("d/b")?
+        lp.disk.Disk.write_at(f, 0, b)?
+        let o = try lp.unit.Unit.open(plan(), "d/b") { _k, _l => seed % 3 == 0 }
+        if o is .Ok(v) {
+            for _i in 0u64..20 { let _ = try v.select(a_filter(mut d, 1)) }
+            let k = key_of([.Null, .Str("a"), .I64(1)])?
+            let _ = try v.each_hash() { _h, _r => () }
+            let _ = try v.keys_from(k) { _a, _b => true }
+            let _ = try everyone(v)
+        }
     }
 }

@@ -108,18 +108,23 @@ priv fn rounding(i: i64) -> i64 {
 }
 priv const TWO63: f64 = 9223372036854775808.0
 
+/// A number too large for a double counts as infinite. Refusing it here would be too late: the row is logged.
 priv fn json_number(c: std.json.Cursor) -> lp.types.Value fails { std.json.Bad } {
-    try { .I64(c.as_i64()?) } catch { std.json.Bad { .. } => .F64(c.as_f64()?) }
+    try { .I64(c.as_i64()?) } catch { std.json.Bad { .. } => {
+        let above = 1.0f64 / 0.0
+        .F64(try { c.as_f64()? } catch { std.json.Bad { .. } => if c.raw()?[0] == '-' { -above } else { above } })
+    } }
 }
 priv fn json_terms(c: std.json.Cursor, mut path: std.bytes.Bytes, mut t: Terms, row: u32) fails { std.json.Bad, lp.types.Error } {
-    let tag = match c.kind()? {
+    let kind = c.kind()?
+    let tag = match kind {
         .Null => { c.as_null()?; return },
         .Bool => TAG_BOOL, .Number => TAG_NUMBER, .Str => TAG_STR, .Array | .Object => TAG_HERE,
     }
     push_path(path, mut t.bytes)
     t.bytes.push_byte(0)
     t.bytes.push_byte(tag)
-    match c.kind()? {
+    match kind {
         .Null => {},
         .Bool => { t.bytes.push_byte(if c.as_bool()? { 1u8 } else { 0u8 }); t.close(row) },
         .Number => { push_number(json_number(c)?, mut t.bytes)?; t.close(row) },
@@ -228,6 +233,8 @@ fn scalar_of(k: lp.types.Kind) -> Option<lp.types.Scalar> {
 fn no_path(path: str) fails { lp.types.Error } {
     if !path.is_empty() { fail .Invalid { why: "only a JSON field has paths" } }
 }
+fn no_words() -> lp.types.Error { .Invalid { why: "Match needs a field that indexes its words" } }
+fn no_field() -> lp.types.Error { .Invalid { why: "the schema has no such field" } }
 fn unfit() -> lp.types.Error { .Invalid { why: "this filter does not apply to a field of this kind" } }
 
 /// The terms where `field <op> v` holds for a field of kind `k`. `.None` when no term can. `Ne` gives the
@@ -384,7 +391,7 @@ fn leaf_matches(k: lp.types.Kind, words: bool, v: lp.types.Value, f: lp.types.Fi
             false
         },
         .Match { words: wanted, all, .. } => {
-            if !words { fail .Invalid { why: "Match needs a field that indexes its words" } }
+            if !words { fail no_words() }
             let .Str(text) = v else { return false }
             let have = lp.tindex.words(text)
             let want = lp.tindex.words(wanted)
@@ -410,15 +417,9 @@ fn field_of(f: lp.types.Filter) -> Option<lp.types.FieldId> {
         .True | .And(_) | .Or(_) | .Not(_) => .None,
     }
 }
-/// What a leaf filter gives for a field that is null, whatever its kind.
-fn null_matches(f: lp.types.Filter) -> bool {
-    match f { .Compare { op, .. } => op is .Ne, .IsNull { .. } => true, _ => false }
-}
-
 /// Whether one row, given as the schema's fields in order, matches `f`. The slow twin of `Unit.select`,
 /// and the check for unindexed conditions on a few candidates.
 pub fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error } {
-    if row.len != s.fields.len() { fail .Invalid { why: "a row needs one value for each field of the schema" } }
     match f {
         .True => true,
         .And(of) => { for x in of { if !matches(s, row, x)? { return false } }; true },
@@ -430,7 +431,7 @@ pub fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) ->
                 let field = s.fields[i]
                 if field.id == id { return leaf_matches(field.kind, field.indexing is .Words, row[i], f)? }
             }
-            null_matches(f)
+            fail no_field()
         },
     }
 }
