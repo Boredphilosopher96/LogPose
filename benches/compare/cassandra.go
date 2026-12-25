@@ -214,3 +214,33 @@ func (c *cassandraVectors) Search(ctx context.Context, query []float32, k, effor
 	}
 	return ids[:min(k, len(ids))], iter.Close()
 }
+
+func (c *cassandra) CreateTiny(ctx context.Context) error {
+	if err := c.createKeyspace(ctx); err != nil {
+		return err
+	}
+	return c.exec(ctx, "CREATE TABLE yard.tiny (tenant bigint, seq int, value bigint, PRIMARY KEY (tenant, seq))")
+}
+
+func (c *cassandra) PutTiny(ctx context.Context, rows []Tiny) error {
+	const insert = "INSERT INTO yard.tiny (tenant, seq, value) VALUES (?, ?, ?)"
+	if r := rows[0]; len(rows) == 1 {
+		return c.session.Query(insert, r.Key/tenantRows, int32(r.Key%tenantRows), r.Value).ExecContext(ctx)
+	}
+	const perBatch = 500
+	return fanOut(len(rows), perBatch, func(from, to int) error {
+		batch := c.session.Batch(gocql.UnloggedBatch)
+		for _, r := range rows[from:to] {
+			batch.Query(insert, r.Key/tenantRows, int32(r.Key%tenantRows), r.Value)
+		}
+		return batch.ExecContext(ctx)
+	})
+}
+
+func (c *cassandra) SettleTiny(ctx context.Context) error { return c.settle(ctx, "tiny") }
+
+func (c *cassandra) GetTiny(ctx context.Context, key int64) (value int64, err error) {
+	err = c.session.Query("SELECT value FROM yard.tiny WHERE tenant = ? AND seq = ?",
+		key/tenantRows, int32(key%tenantRows)).ScanContext(ctx, &value)
+	return value, err
+}

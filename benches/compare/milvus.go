@@ -296,6 +296,10 @@ func (m *milvus) Search(ctx context.Context, query []float32, k, effort int, fil
 	if filter != nil {
 		option = option.WithFilter(fmt.Sprintf("%s < %d", filter.Field, filter.Below))
 	}
+	return m.search(ctx, option)
+}
+
+func (m *milvus) search(ctx context.Context, option milvusclient.SearchOption) ([]int64, error) {
 	sets, err := m.client.Search(ctx, option)
 	if err != nil {
 		return nil, err
@@ -308,4 +312,61 @@ func (m *milvus) Search(ctx context.Context, query []float32, k, effort int, fil
 		return nil, nil
 	}
 	return ids.Data(), nil
+}
+
+// CreateRanked indexes words through Milvus's own BM25 function, with a
+// tokenizer that only splits on the spaces the harness put there.
+func (m *milvus) CreateRanked(ctx context.Context, words bool) error {
+	sparse := entity.NewField().WithName("terms").WithDataType(entity.FieldTypeSparseVector)
+	schema := entity.NewSchema().WithField(int64Field("id").WithIsPrimaryKey(true)).WithField(sparse)
+	params := map[string]string{
+		"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP", "inverted_index_algo": "DAAT_MAXSCORE",
+	}
+	if words {
+		schema.WithField(entity.NewField().WithName("text").WithDataType(entity.FieldTypeVarChar).WithMaxLength(65535).
+			WithEnableAnalyzer(true).WithAnalyzerParams(map[string]any{"tokenizer": "whitespace"}))
+		schema.WithFunction(entity.NewFunction().WithName("bm25").WithType(entity.FunctionTypeBM25).
+			WithInputFields("text").WithOutputFields("terms"))
+		params["metric_type"] = "BM25"
+		params["bm25_k1"], params["bm25_b"] = fmt.Sprint(bm25K1), fmt.Sprint(bm25B)
+	}
+	return m.create(ctx, "ranked", schema, map[string]index.Index{"terms": index.NewGenericIndex("terms", params)})
+}
+
+func (m *milvus) PutRanked(ctx context.Context, rows []RankedRow) error {
+	ids := make([]int64, len(rows))
+	texts := make([]string, len(rows))
+	vectors := make([]entity.SparseEmbedding, len(rows))
+	for i, r := range rows {
+		ids[i], texts[i] = r.ID, r.Text
+		if r.Terms != nil {
+			var err error
+			if vectors[i], err = entity.NewSliceSparseEmbedding(r.Terms, r.Weights); err != nil {
+				return err
+			}
+		}
+	}
+	option := milvusclient.NewColumnBasedInsertOption("ranked").WithInt64Column("id", ids)
+	if rows[0].Terms != nil {
+		option = option.WithColumns(column.NewColumnSparseVectors("terms", vectors))
+	} else {
+		option = option.WithVarcharColumn("text", texts)
+	}
+	_, err := m.client.Upsert(ctx, option)
+	return err
+}
+
+func (m *milvus) SettleRanked(ctx context.Context) error { return m.settle(ctx, "ranked", "terms") }
+
+func (m *milvus) SearchRanked(ctx context.Context, query RankedRow, k int) ([]int64, error) {
+	var target entity.Vector = entity.Text(query.Text)
+	if query.Terms != nil {
+		sparse, err := entity.NewSliceSparseEmbedding(query.Terms, query.Weights)
+		if err != nil {
+			return nil, err
+		}
+		target = sparse
+	}
+	return m.search(ctx, milvusclient.NewSearchOption("ranked", k, []entity.Vector{target}).
+		WithANNSField("terms").WithConsistencyLevel(m.consistency()))
 }

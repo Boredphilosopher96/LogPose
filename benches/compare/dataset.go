@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -57,18 +58,20 @@ func (v *vectorSet) vector(i int) []float32 { return v.base[i*v.Dims : (i+1)*v.D
 
 func (v *vectorSet) query(i int) []float32 { return v.queries[i*v.Dims : (i+1)*v.Dims] }
 
-// fetch downloads the first size bytes of a dataset file unless they are there.
-func fetch(ctx context.Context, dir, name string, size int64) (string, error) {
-	path := filepath.Join(dir, name)
-	if st, err := os.Stat(path); err == nil && st.Size() >= size {
+// fetch downloads the first size bytes of url+name unless they are there.
+func fetch(ctx context.Context, dir, url, name string, size int64) (string, error) {
+	path := filepath.Join(dir, strings.ReplaceAll(name, "/", "-"))
+	if st, err := os.Stat(path); err == nil && (size == whole || st.Size() >= size) {
 		return path, nil
 	}
-	logf("downloading %s (%d MB)", name, size>>20)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cohereURL+name, nil)
+	logf("downloading %s", name)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+name, nil)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", size-1))
+	if size != whole {
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", size-1))
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return "", err
@@ -82,10 +85,21 @@ func fetch(ctx context.Context, dir, name string, size int64) (string, error) {
 		return "", err
 	}
 	defer tmp.Close()
-	if _, err := io.CopyN(tmp, resp.Body, size); err != nil {
+	if size == whole {
+		_, err = io.Copy(tmp, resp.Body)
+	} else {
+		_, err = io.CopyN(tmp, resp.Body, size)
+	}
+	if err != nil {
 		return "", fmt.Errorf("GET %s: %w", name, err)
 	}
 	return path, os.Rename(tmp.Name(), path)
+}
+
+const whole = -1
+
+func fetchAll(ctx context.Context, dir, url, name string) (string, error) {
+	return fetch(ctx, dir, url, name, whole)
 }
 
 // mapFloats maps the first n little-endian float32 values of a file. The base
@@ -110,11 +124,11 @@ func loadVectors(ctx context.Context, dir string, rows int) (*vectorSet, error) 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	basePath, err := fetch(ctx, dir, "cohere_train.f32", int64(rows)*cohereDims*4)
+	basePath, err := fetch(ctx, dir, cohereURL, "cohere_train.f32", int64(rows)*cohereDims*4)
 	if err != nil {
 		return nil, err
 	}
-	queryPath, err := fetch(ctx, dir, "cohere_test.f32", queryCount*cohereDims*4)
+	queryPath, err := fetch(ctx, dir, cohereURL, "cohere_test.f32", queryCount*cohereDims*4)
 	if err != nil {
 		return nil, err
 	}

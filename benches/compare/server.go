@@ -37,7 +37,9 @@ type spec struct {
 	args    func(d Durability, memoryMB int, scratch string) (flags, command []string, err error)
 	docs    func(s *server, d Durability) DocStore    // nil if not supported
 	vectors func(s *server, d Durability) VectorStore // nil if not supported
-	// log matches the files the write-ahead log lives in.
+	tiny    func(s *server, d Durability) TinyStore   // nil if not supported
+	ranked  func(s *server, d Durability) RankedStore // nil if not supported
+	// log matches traced syncs of the write-ahead log.
 	log *regexp.Regexp
 	// notes explain settings a reader needs to judge the numbers.
 	notes []string
@@ -46,8 +48,9 @@ type spec struct {
 var systems = map[string]spec{
 	"cassandra": {
 		image: "cassandra:5.0", dataDir: "/var/lib/cassandra", args: cassandraArgs,
-		log:     regexp.MustCompile("commitlog"),
+		log:     regexp.MustCompile(`commitlog|msync\(`), /* the log is memory-mapped */
 		docs:    func(s *server, _ Durability) DocStore { return &cassandra{server: s} },
+		tiny:    func(s *server, _ Durability) TinyStore { return &cassandra{server: s} },
 		vectors: func(s *server, _ Durability) VectorStore { return &cassandraVectors{cassandra{server: s}} },
 		notes: []string{
 			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes. The heap is 40% of the memory limit.",
@@ -60,6 +63,7 @@ var systems = map[string]spec{
 		image: "scylladb/scylla:2025.4", dataDir: "/var/lib/scylla", args: scyllaArgs,
 		log:  regexp.MustCompile("commitlog"),
 		docs: func(s *server, _ Durability) DocStore { return &cassandra{server: s, scylla: true} },
+		tiny: func(s *server, _ Durability) TinyStore { return &cassandra{server: s, scylla: true} },
 		notes: []string{
 			"Runs in developer mode because the disk is ext4. ScyllaDB recommends XFS, so its writes may be faster in production.",
 			"Has equality indexes only, and no vector search in the self-hosted image.",
@@ -79,6 +83,7 @@ var systems = map[string]spec{
 		log:     regexp.MustCompile("/wp/|rdb_data"),
 		docs:    func(*server, Durability) DocStore { return &milvus{} },
 		vectors: func(*server, Durability) VectorStore { return &milvus{indexType: "HNSW"} },
+		ranked:  func(*server, Durability) RankedStore { return &milvus{} },
 		notes: []string{
 			"Standalone, embedded etcd, local storage. Reads use Bounded consistency, its default, and Strong where the workload needs read-your-writes.",
 			"fsync uses the Woodpecker log on local disk. default uses the log a standalone server picks for itself, RocksMQ, which does not sync before it acknowledges.",
@@ -89,7 +94,7 @@ var systems = map[string]spec{
 func init() {
 	for name, indexType := range map[string]string{"milvus-sq8": "HNSW_SQ", "milvus-rabitq": "IVF_RABITQ"} {
 		s := systems["milvus"]
-		s.docs = nil
+		s.docs, s.ranked = nil, nil
 		s.vectors = func(*server, Durability) VectorStore { return &milvus{indexType: indexType} }
 		systems[name] = s
 	}
@@ -345,6 +350,7 @@ type Machine struct {
 	MemoryBytes   int64   `json:"memory_bytes"`
 	Kernel        string  `json:"kernel"`
 	Filesystem    string  `json:"filesystem"`
+	MountOptions  string  `json:"mount_options"` // nobarrier here means syncs do not reach the medium
 	FdatasyncP50  float64 `json:"fdatasync_4k_p50_ms"`
 	FdatasyncP99  float64 `json:"fdatasync_4k_p99_ms"`
 	LoadAvgBefore string  `json:"load_average_before"`
@@ -366,6 +372,9 @@ func describeMachine(cpus int, workDir string) (Machine, error) {
 	m.LoadAvgBefore = grab("/proc/loadavg", `(\S+ \S+ \S+)`)
 	if out, err := exec.Command("stat", "-f", "-c", "%T", workDir).Output(); err == nil {
 		m.Filesystem = strings.TrimSpace(string(out))
+	}
+	if out, err := exec.Command("findmnt", "-no", "OPTIONS", "-T", workDir).Output(); err == nil {
+		m.MountOptions = strings.TrimSpace(string(out))
 	}
 	f, err := os.CreateTemp(workDir, "sync")
 	if err != nil {

@@ -83,3 +83,35 @@ type VectorStore interface {
 	// Search returns the ids of the k nearest rows by cosine similarity.
 	Search(ctx context.Context, query []float32, k, effort int, filter *Filter) ([]int64, error)
 }
+
+// Tiny is a row with a key and eight bytes of data. At this size a store's
+// bookkeeping per row decides how many rows fit on a node.
+type Tiny struct{ Key, Value int64 }
+
+// TinyStore holds very many tiny rows.
+type TinyStore interface {
+	Adapter
+	CreateTiny(ctx context.Context) error
+	PutTiny(ctx context.Context, rows []Tiny) error
+	SettleTiny(ctx context.Context) error
+	GetTiny(ctx context.Context, key int64) (int64, error)
+}
+
+// RankedRow is one row of the word or sparse-vector workload. The word
+// workload sets Text, and the sparse one sets Terms and Weights.
+type RankedRow struct {
+	ID      int64
+	Text    string // lowercase words separated by single spaces
+	Terms   []uint32
+	Weights []float32
+}
+
+// RankedStore is ranked search over words (BM25) or sparse vectors (inner
+// product). A query is a RankedRow without an ID.
+type RankedStore interface {
+	Adapter
+	CreateRanked(ctx context.Context, words bool) error
+	PutRanked(ctx context.Context, rows []RankedRow) error
+	SettleRanked(ctx context.Context) error
+	SearchRanked(ctx context.Context, query RankedRow, k int) ([]int64, error)
+}

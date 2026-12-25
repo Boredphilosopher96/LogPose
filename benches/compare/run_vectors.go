@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-var recallTargets = []float64{0.95, 0.99}
+var recallTargets = []float64{0.90, 0.95, 0.99}
 
 func runVectors(ctx context.Context, c config, s *server, store VectorStore, set *vectorSet, r *Report) error {
 	if err := store.CreateVectors(ctx, set.Dims); err != nil {
@@ -41,7 +41,7 @@ func runVectors(ctx context.Context, c config, s *server, store VectorStore, set
 		r.Vectors = append(r.Vectors, result)
 	}
 	store.ReadYourWrites(true)
-	effort := r.Vectors[0].Points[0].Effort
+	effort := r.Vectors[0].Points[1].Effort // recall 0.95
 	if r.Churn, err = measureChurn(ctx, c, s, store, set, effort); err != nil {
 		return fmt.Errorf("churn: %w", err)
 	}

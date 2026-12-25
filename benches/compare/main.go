@@ -47,6 +47,8 @@ type Report struct {
 	Load       *LoadResult      `json:"load,omitempty"`
 	Docs       []DocResult      `json:"docs,omitempty"`
 	Vectors    []VectorResult   `json:"vectors,omitempty"`
+	Ranked     *RankedResult    `json:"ranked,omitempty"`
+	After      *Footprint       `json:"footprint_after_writes,omitempty"`
 	Churn      *ChurnResult     `json:"vector_churn,omitempty"`
 	Freshness  *Stats           `json:"write_to_searchable,omitempty"`
 }
@@ -152,9 +154,9 @@ func parseFlags(args []string) (config, error) {
 	}
 	slices.Sort(names)
 	fs.StringVar(&c.system, "system", "", strings.Join(names, ", "))
-	fs.StringVar(&c.workload, "workload", "docs", "docs or vectors")
+	fs.StringVar(&c.workload, "workload", "docs", "docs, tiny, vectors, words or sparse")
 	durability := fs.String("durability", string(Fsync), "fsync (synced before acknowledgement) or default (as shipped)")
-	fs.IntVar(&c.rows, "rows", 0, "rows to load (default 1000000 docs, 100000 vectors)")
+	fs.IntVar(&c.rows, "rows", 0, "rows to load (default 200000000 tiny, 100000 vectors, 1000000 otherwise)")
 	fs.StringVar(&c.workDir, "work", filepath.Join(home, ".cache", "logpose-yardstick"), "datasets and server data")
 	fs.StringVar(&c.output, "out", "", "report file (default results/<workload>-<system>-<durability>-<rows>.json)")
 	fs.DurationVar(&c.window, "window", 8*time.Second, "measured time per throughput run")
@@ -176,8 +178,18 @@ func parseFlags(args []string) (config, error) {
 	if _, ok := systems[c.system]; !ok {
 		return c, fmt.Errorf("unknown system %q; have %s", c.system, strings.Join(names, ", "))
 	}
+	defaultRows := map[string]int{
+		"docs": 1_000_000, "tiny": 200_000_000, "vectors": 100_000, "words": 1_000_000, "sparse": 1_000_000,
+	}
+	if defaultRows[c.workload] == 0 {
+		return c, fmt.Errorf("unknown workload %q", c.workload)
+	}
 	if c.rows == 0 {
-		c.rows = map[string]int{"docs": 1_000_000, "vectors": 100_000}[c.workload]
+		c.rows = defaultRows[c.workload]
+	}
+	// Whole tenants only, so that every range has all its rows.
+	if (c.workload == "docs" || c.workload == "tiny") && c.rows%tenantRows != 0 {
+		return c, fmt.Errorf("-rows must be a multiple of %d", tenantRows)
 	}
 	if c.docClients, err = parseInts(*docClients); err != nil {
 		return c, err
@@ -252,10 +264,15 @@ func run(ctx context.Context, args []string) error {
 	}
 	// The first pass prepares the data on every CPU, then pinSelf starts over.
 	var vectors *vectorSet
-	if c.workload == "vectors" {
-		if vectors, err = loadVectors(ctx, filepath.Join(c.workDir, "data"), c.rows); err != nil {
-			return err
-		}
+	var ranked *rankedSet
+	switch dataDir := filepath.Join(c.workDir, "data"); c.workload {
+	case "vectors":
+		vectors, err = loadVectors(ctx, dataDir, c.rows)
+	case "words", "sparse":
+		ranked, err = loadRanked(ctx, dataDir, c.rows, c.workload == "words")
+	}
+	if err != nil {
+		return err
 	}
 	if err := pinSelf(c.limits.ClientCPUs); err != nil {
 		return err
@@ -292,6 +309,20 @@ func run(ctx context.Context, args []string) error {
 		}
 		defer store.Close()
 		err = runVectors(ctx, c, s, store, vectors, r)
+	case c.workload == "tiny" && sp.tiny != nil:
+		store := sp.tiny(s, c.durability)
+		if err := open(ctx, store, r); err != nil {
+			return err
+		}
+		defer store.Close()
+		err = runTiny(ctx, c, s, store, r)
+	case ranked != nil && sp.ranked != nil:
+		store := sp.ranked(s, c.durability)
+		if err := open(ctx, store, r); err != nil {
+			return err
+		}
+		defer store.Close()
+		err = runRanked(ctx, c, s, store, ranked, r)
 	default:
 		return fmt.Errorf("%s does not run workload %q", c.system, c.workload)
 	}
