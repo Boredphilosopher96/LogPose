@@ -1,5 +1,5 @@
 /// One collection: an immutable `Version` that readers pin, one committer that replaces it, and
-/// background merges. A collection is also the later unit of sharding and replication.
+/// background merges.
 namespace lp.collection
 
 /// A unit as one version sees it. The unit is shared between versions; its dead rows are not.
@@ -18,7 +18,7 @@ pub struct Moved { pub from: lp.types.UnitId, pub to: lp.types.UnitId, pub rows:
 @derive(Copy, Show) pub struct Stats { pub rows: u64, pub dead: u64, pub units: u32, pub memory: u64, pub unflushed: u64, pub merge_debt: u64 }
 
 @derive(Copy, Show) pub struct Options {
-    pub memtable_bytes: u64 = 268_435_456, pub fanout: u32 = 4, pub max_unit_rows: u32 = 4_194_304,
+    pub flush_bytes: u64 = 268_435_456, pub fanout: u32 = 4, pub max_unit_rows: u32 = 4_194_304,
     pub node_rows: u32 = 256, pub node_max_rows: u32 = 768,
 }
 

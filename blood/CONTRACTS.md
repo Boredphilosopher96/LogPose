@@ -35,13 +35,14 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 | `lp.router` | Centroid tree: assign, walk, split | kern, types |
 | `lp.codec` | Column pages | types, rowset |
 | `lp.oindex` | Ordered index for all non-vector fields | types, rowset |
+| `lp.tindex` | Scored index for words and sparse vectors | types, rowset, quant (`TopK` only) |
 | `lp.keymap` | Key to place | types |
 | `lp.disk` | The disk service | types |
 | `lp.disk_os`, `lp.disk_sim` | Real and simulated disks | disk, types |
 | `lp.wal` | The shared log | disk, types |
-| `lp.unit` | Build, read, merge, persist units | rowset, kern, quant, router, codec, oindex, disk |
+| `lp.unit` | Build, read, merge, persist units | rowset, kern, quant, router, codec, oindex, tindex, disk |
 | `lp.collection` | Versions, commits, merges, flush, manifest, recovery | unit, wal, keymap, router, rowset, disk |
-| `lp.query` | Plan, run, explain | unit, collection (types and service only), router, quant, oindex |
+| `lp.query` | Plan, run, explain | unit, collection (types and service only), router, quant, oindex, tindex |
 | `lp.engine` | Catalog, memory budget, background work | collection, query, wal, disk |
 
 ## Invariants and proofs
@@ -78,6 +79,13 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - `walk` visits rows by (term, row), and `desc` is the exact reverse.
 - Null rows have no term. `Ne` and `Not` are complements over live rows and are applied by `Unit.select`, not here.
 
+### tindex
+
+- `search` returns the same scores and rows as scoring every row in `keep`. Pruning never changes a result.
+- A row's score does not depend on which unit holds it: the query sums `totals` and `holders` over all units first.
+- `words` is one function for writes and queries, and its output is part of the file format.
+- Proof: compare with a scorer that visits every row, on random text and random sparse vectors.
+
 ### keymap
 
 - Fingerprint matches are hints. `find` returns a place only after `is_it` accepted it.
@@ -89,6 +97,8 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 ### disk, wal
 
+- Every byte goes through `Disk`, io_uring included, so the crash tests cover all of it.
+- Atomic orderings are written as literals. A variable ordering hid a race from the race detector.
 - `sync` is the only durability point. After a failed `sync` the file is never written again.
 - `Wal.commit` is all or nothing. Replay returns exactly the acknowledged frames, plus possibly a whole last group whose acknowledgement was lost.
 - A frame whose checksum fails is a torn tail only if no whole frame follows it. Otherwise it is corruption.
@@ -130,8 +140,9 @@ Work in one lane does not touch another lane's files.
 | D | `keymap`, `collection` | now, with a stub unit | protocol and crash tests pass |
 | E | `unit` | now for scalar rows; vector part when C has encode and scan | merge and select match their models |
 | F | `query` | now, with an in-memory `Collection` layer | exact when `beta` is large; the recall table below |
-| G | `engine`, HTTP server, CLI | when D and F run together | the product contract's tests pass |
+| G | `engine`, HTTP server, CLI | when D and F run together | every operation in `Engine` works over HTTP while a model checks its answers across restarts |
 | H | Benchmarks against Milvus and Cassandra | now | one command reruns every comparison |
+| I | `tindex` | now | results equal the full scorer; ranked queries beat Milvus on the same text |
 
 Lane B lands `encode_key` and `RowSet` first, because D, E and F use them. The bodies here already work, slowly, for `RowSet` and the kernels.
 
@@ -149,11 +160,24 @@ Reference run: 549,000 real 768-dimension embeddings (arXiv abstracts, Instructo
 - `scan32`: at most 10 ns per 768-dimension code from memory on AVX2, 6 ns on AVX-512.
 - One core at recall 0.95 on 1M x 768: 2,500 queries per second or more.
 
+## Settled by measurement
+
+Measured with Blood 0.0.22 on a 4-core AVX-512 Xeon.
+
+| Choice | Decision | Why |
+| --- | --- | --- |
+| `disk_os` layer | io_uring only | 4 KiB random reads: 20,000 to 22,000 per second one at a time, 154,000 to 169,000 with 32 in flight |
+| Log files | Preallocated, overwritten with `O_DIRECT`, then `fdatasync` | about 19,000 commits per second against 5,000 to 7,000 when appending |
+| Committer | A pool task that never yields its slot | group commit reached 385,000 to 448,000 records per second, and 0.0.22 has no dedicated threads |
+| CPU target | Release builds set `BLOOD_CPU` | an int8 dot product takes 6.5 ns with VNNI and 88 ns on the default target |
+| Large in-memory tables | Huge pages | random loads over 4 GiB take 214 ns instead of 420 |
+
+The test disk is mounted without write barriers. Sync rates there are upper limits, and real power loss is untested.
+
 ## Open until measured
 
 | Choice | Default now | Changes if |
 | --- | --- | --- |
-| `disk_os` layer | thread pool of `pread`s first, io_uring beside it | the pool reaches 80% of io_uring's random reads |
-| Committer thread | a pool task that never yields its slot | dedicated threads work in the Blood version we pin |
-| CPU target | build for the machine; ship `x86-64-v3` with AVX-512 checked at run time | run-time dispatch costs more than 5% |
 | `ext_bits` | 4 | recall without raw vectors is below 0.98 at 4, or equal at 3 |
+| Key map for tables of tiny rows | in memory for every collection | Cassandra stores more rows per node than fit at 16 bytes per key in the benchmark's memory |
+| Request format | HTTP, JSON for control, raw little-endian floats for vectors | parsing takes more than 5% of a query |

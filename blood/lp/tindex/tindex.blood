@@ -1,0 +1,39 @@
+/// Term to (row, impact) postings, for ranking by words (BM25) and by sparse vectors. Rows are cut into
+/// blocks, and every term keeps its largest impact per block. A search visits blocks from the
+/// highest possible score down and stops when no block can still enter the top k, so results are exact.
+/// Because rows are stored in cluster order, similar rows share blocks and the bounds are tight.
+namespace lp.tindex
+
+/// Splits text into terms: Unicode words, case folded. The same function serves writes and queries.
+pub fn words(text: str) -> Vec<str> { [text.clone()] }
+
+/// One term of one row. For words, `weight` is how often the term occurs; for sparse vectors, its weight.
+pub struct Posting { pub term: Vec<u8>, pub row: u32, pub weight: f32 }
+/// Appends an index section. Postings are sorted by term, then row. `lengths[row]` is the row's word
+/// count, and is empty for a sparse vector.
+pub fn build(postings: [Posting], lengths: [u32], unit_rows: u32, mut out: std.bytes.Bytes) {
+    let _ = postings.len; let _ = lengths.len; out.push_u32_le(unit_rows)
+}
+
+/// What BM25 needs from a unit. A query adds these over all units first, so a row's score does not
+/// depend on which unit holds it. Dead rows count until a merge drops them.
+@derive(Copy, Show) pub struct Totals { pub rows: u64, pub words: u64 }
+pub fn totals(index: [u8]) -> Totals { let _ = index.len; Totals { rows: 0, words: 0 } }
+/// How many rows of the unit hold `term`.
+pub fn holders(index: [u8], term: [u8]) -> u32 { let _ = index.len; let _ = term.len; 0 }
+
+/// A query term with its final weight: the inverse frequency for words, the query weight for sparse.
+pub struct Term { pub term: Vec<u8>, pub weight: f32 }
+/// `Bm25` divides by the row's length relative to `mean_words`; `Dot` uses stored weights as they are.
+@derive(Copy, Show) pub enum Scoring { Bm25 { k1: f32, b: f32, mean_words: f32 }, Dot }
+
+/// Offers the best rows that are in `keep`. A hit's `dist` is the negated score, so smaller is better
+/// here as everywhere else. Returns how many rows it scored.
+pub fn search(index: [u8], terms: [Term], how: Scoring, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK) -> u64 fails { lp.types.Error } {
+    let _ = index.len; let _ = terms.len; let _ = how is .Dot; let _ = lp.rowset.RowSet.rows(keep)
+    let _ = slot; let _ = lp.quant.TopK.bound(top); fail .Invalid { why: "todo" }
+}
+/// ORs the rows holding any of `terms` into `out`, or only those holding every one when `all`.
+pub fn select(index: [u8], terms: [Term], all: bool, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
+    let _ = index.len; let _ = terms.len; let _ = all; let _ = lp.rowset.RowSet.rows(out); fail .Invalid { why: "todo" }
+}
