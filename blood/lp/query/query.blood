@@ -3,8 +3,8 @@
 /// plausibly improve the result.
 namespace lp.query
 
-/// One way to rank rows. `Words` and `Sparse` are exact; `Near` reaches the asked recall, and a recall
-/// of 1 compares every match.
+/// One way to rank rows. `Words` and `Sparse` are exact. `Near` aims for the asked recall on average,
+/// and compares every match when that is 1 or more than calibration reached.
 pub enum Rank {
     Near { field: lp.types.FieldId, vector: Vec<f32>, recall: f32 },
     Words { field: lp.types.FieldId, words: str },
@@ -19,8 +19,8 @@ pub struct Query {
     pub fields: Vec<lp.types.FieldId>, pub after: Option<Vec<u8>>, pub explain: bool = false,
 }
 /// A higher `score` is better: the squared L2 distance negated, the cosine similarity, the dot product, BM25,
-/// or the sum of a joined row's reciprocal ranks. It is 0 without a rank. Equal scores go by unit, then row.
-pub struct Row { pub loc: lp.types.Loc, pub score: f32, pub values: Vec<lp.types.Value> }
+/// or the sum of a joined row's reciprocal ranks. It is 0 without a rank. Rows with equal scores come in any order.
+pub struct Row { pub score: f32, pub values: Vec<lp.types.Value> }
 /// `next` is set when an unranked query has more rows. Pass it as `after`.
 pub struct Page { pub seq: lp.types.Seq, pub rows: Vec<Row>, pub next: Option<Vec<u8>>, pub explain: Option<Explain> }
 
@@ -46,8 +46,9 @@ pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp
 pub fn count(v: lp.collection.Version, f: lp.types.Filter) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = f is .True; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; v.seq.n
 }
-/// Measures the `beta` that reaches each recall, by running sampled rows as queries against an exact
-/// scan. The engine reruns it after the collection grows fourfold.
+/// Measures the `beta` that reaches each recall, by running sampled rows as queries. Each sample
+/// also reads every vector for the exact answer, so this is background work.
+/// The engine reruns it after the collection grows fourfold.
 pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = v.seq; let _ = field; let _ = samples; let _ = seed; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; []
 }
