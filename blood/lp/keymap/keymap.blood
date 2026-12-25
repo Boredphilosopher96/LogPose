@@ -1,18 +1,226 @@
 /// Primary key to the live row's place: 8 bytes a slot plus a tag byte, in lock-striped tables.
 /// It is a hint checked against the unit, so 24 fingerprint bits are enough. It is rebuilt from the
 /// units' key-hash sections at open and never written to disk.
+///
+/// A key's hash is spent in three parts: 8 bits pick the stripe, 7 more are the tag that a 16-wide
+/// compare filters on, and 24 sit in the slot. Tag and slot bits together give back the slot's home
+/// group, so a stripe can grow by a quarter without asking any unit for its hashes. That keeps memory
+/// between 10.3 and 12.9 bytes a key, where doubling would swing up to 20.6.
 namespace lp.keymap
 
 pub linear struct KeyMap { priv stripes: Vec<std.sync.Mutex<Stripe>> }
-priv struct Stripe { priv tags: Vec<u8>, priv slots: Vec<u64>, priv used: u64 }
 
-pub fn hash(key: [u8]) -> u64 { let h = 14695981039346656037u64; let _ = key.len; h }
+/// Open addressing over groups of 16. `used` counts full and deleted slots. The low 40 bits of a slot
+/// are `row | unit index << 24`, where the index points into `units`, because a unit id needs 64 bits.
+priv struct Stripe {
+    priv tags: Vec<u8>, priv slots: Vec<u64>, priv used: u64, priv live: u64,
+    priv units: Vec<u64>, priv refs: Vec<u32>, priv last: u64,
+}
+
+/// A place's row must be below this.
+pub const MAX_ROWS: u32 = 16_777_216
+priv const STRIPES: u64 = 256
+priv const GROUP: u64 = 16
+priv const EMPTY: u8 = 0
+priv const DELETED: u8 = 1
+priv const LOC_MASK: u64 = 0xff_ffff_ffff
+priv const MAX_UNITS: u64 = 65_536
+
+/// The hash that units store in their key-hash section, so it is part of the file format.
+pub fn hash(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
+
+pub fn KeyMap.new() -> KeyMap {
+    let stripes = Vec.new_linear<std.sync.Mutex<Stripe>>()
+    for _i in 0..STRIPES {
+        stripes.push_linear(std.sync.Mutex.new(Stripe { tags: [], slots: [], used: 0, live: 0, units: [], refs: [], last: 0 }))
+    }
+    KeyMap { stripes }
+}
+pub fn KeyMap.close(move m: KeyMap) {
+    let KeyMap { stripes } = move m
+    stripes.drain_with { move s => let _ = std.sync.Mutex.into_inner(move s) }
+}
+/// Live keys.
+pub fn KeyMap.len(m: KeyMap) -> u64 {
+    let n = 0u64
+    for i in 0..STRIPES { n += m.stripes[i].with { mut s => s.live } }
+    n
+}
+/// Heap bytes held, for the engine's budget.
+pub fn KeyMap.memory(m: KeyMap) -> u64 {
+    let n = 0u64
+    for i in 0..STRIPES {
+        n += m.stripes[i].with { mut s => s.tags.cap() + s.slots.cap() * 8 + s.units.cap() * 8 + s.refs.cap() * 4 }
+    }
+    n
+}
+
 /// Calls `is_it` for each place whose fingerprint matches, and returns the first it accepts.
+/// `is_it` runs after the stripe is unlocked, so it may be slow, and a place may have moved by then.
+/// A reader whose version lacks a place must note that and look again: here it looks like no match.
 pub fn KeyMap.find(m: KeyMap, hash: u64, is_it: (lp.types.Loc) -> bool) -> Option<lp.types.Loc> {
-    let _ = m.stripes.len(); let _ = hash; let l = lp.types.Loc { unit: lp.types.UnitId { n: 0 }, row: 0 }
-    if is_it(l) { .Some(l) } else { .None }
+    // One key has at most one place, so a second match is a 31-bit collision within a stripe.
+    let first = [lp.types.Loc { unit: lp.types.UnitId { n: 0 }, row: 0 }; 4]
+    let more: Vec<lp.types.Loc> = []
+    let n = 0u64
+    m.stripes[hash % STRIPES].with { mut s =>
+        n = collect(s, hash, mut first, mut more)
+    }
+    for i in 0..n {
+        let l = if i < 4 { first[i] } else { more[i - 4] }
+        if is_it(l) { return .Some(l) }
+    }
+    .None
 }
 /// Points `hash` at `to`, replacing exactly `from`, or inserting when `from` is `.None`.
 /// Returns false, changing nothing, if `from` is no longer there. Only the committer calls it.
-pub fn KeyMap.move_to(m: KeyMap, hash: u64, from: Option<lp.types.Loc>, to: lp.types.Loc) -> bool { let _ = m.stripes.len(); let _ = hash; let _ = to; from is .None }
-pub fn KeyMap.remove(m: KeyMap, hash: u64, from: lp.types.Loc) -> bool { let _ = m.stripes.len(); let _ = hash; let _ = from; false }
+pub fn KeyMap.move_to(m: KeyMap, hash: u64, from: Option<lp.types.Loc>, to: lp.types.Loc) -> bool requires to.row < MAX_ROWS {
+    m.stripes[hash % STRIPES].with { mut s =>
+        match from {
+            .Some(f) => {
+                if slot_of(s, hash, f) is .Some(at) {
+                    let old = s.slots[at]
+                    // In this order a full unit table can still swap one unit for another.
+                    release(mut s, old)
+                    s.slots[at] = (old & ~LOC_MASK) | acquire(mut s, to)
+                    true
+                } else { false }
+            },
+            .None => { insert(mut s, hash, to); true },
+        }
+    }
+}
+pub fn KeyMap.remove(m: KeyMap, hash: u64, from: lp.types.Loc) -> bool {
+    m.stripes[hash % STRIPES].with { mut s =>
+        if slot_of(s, hash, from) is .Some(at) {
+            release(mut s, s.slots[at])
+            // No probe passes a group with an empty slot, so there the slot can be empty again.
+            let open = matches(s, at / GROUP, EMPTY) != 0
+            s.tags[at] = if open { EMPTY } else { DELETED }
+            if open { s.used -= 1 }
+            s.live -= 1
+            if target(s) * 5 <= groups(s) * 4 { rebuild(mut s) }
+            true
+        } else { false }
+    }
+}
+
+@inline(always) priv fn tag_of(hash: u64) -> u8 { ((hash >> 33) & 0x7f).to_u8() | 0x80 }
+/// The slot's upper 24 bits.
+@inline(always) priv fn print_of(hash: u64) -> u64 { hash >> 40 << 40 }
+/// The 31 hash bits that tag and slot keep, scaled to a group number.
+@inline(always) priv fn home(kept: u64, groups: u64) -> u64 { (kept * groups) >> 31 }
+@inline(always) priv fn groups(s: Stripe) -> u64 { s.tags.len() / GROUP }
+/// Bit `i` says whether slot `i` of group `g` has tag `t`.
+@inline(always) priv fn matches(s: Stripe, g: u64, t: u8) -> u32 {
+    (std.simd.u8x16.load(s.tags, g * GROUP) == std.simd.u8x16.splat(t)).bitmask()
+}
+@inline(always) priv fn next(g: u64, n: u64) -> u64 { if g + 1 == n { 0 } else { g + 1 } }
+
+priv fn collect(s: Stripe, hash: u64, mut first: [lp.types.Loc], mut more: Vec<lp.types.Loc>) -> u64 {
+    let n = groups(s)
+    if n == 0 { return 0 }
+    let found = 0u64
+    let g = home(hash >> 33, n)
+    while true {
+        let hits = matches(s, g, tag_of(hash))
+        while hits != 0 {
+            let v = s.slots[g * GROUP + hits.trailing_zeros().to_u64()]
+            hits = hits & (hits - 1)
+            if v & ~LOC_MASK == print_of(hash) {
+                let l = lp.types.Loc { unit: lp.types.UnitId { n: s.units[(v & LOC_MASK) >> 24] }, row: (v & 0xff_ffff).to_u32() }
+                if found < first.len { first[found] = l } else { more.push(l) }
+                found += 1
+            }
+        }
+        if matches(s, g, EMPTY) != 0 { break }
+        g = next(g, n)
+    }
+    found
+}
+priv fn slot_of(s: Stripe, hash: u64, l: lp.types.Loc) -> Option<u64> {
+    let n = groups(s)
+    if n == 0 || l.row >= MAX_ROWS { return .None }
+    let .Some(u) = unit_index(s, l.unit.n) else { return .None }
+    let want = print_of(hash) | (u << 24) | l.row.to_u64()
+    let g = home(hash >> 33, n)
+    while true {
+        let hits = matches(s, g, tag_of(hash))
+        while hits != 0 {
+            let at = g * GROUP + hits.trailing_zeros().to_u64()
+            hits = hits & (hits - 1)
+            if s.slots[at] == want { return .Some(at) }
+        }
+        if matches(s, g, EMPTY) != 0 { break }
+        g = next(g, n)
+    }
+    .None
+}
+priv fn insert(mut s: Stripe, hash: u64, to: lp.types.Loc) {
+    if s.used + 1 > s.tags.len() / 8 * 7 { rebuild(mut s) }
+    let v = print_of(hash) | acquire(mut s, to)
+    place(mut s, tag_of(hash), v, hash >> 33)
+    s.live += 1
+}
+/// Puts a slot value in the first free slot from its home group.
+priv fn place(mut s: Stripe, tag: u8, v: u64, kept: u64) {
+    let n = groups(s)
+    let g = home(kept, n)
+    while true {
+        // Empty and deleted are the only tags without the high bit.
+        let free = matches_free(s, g)
+        if free != 0 {
+            let at = g * GROUP + free.trailing_zeros().to_u64()
+            if s.tags[at] == EMPTY { s.used += 1 }
+            s.tags[at] = tag
+            s.slots[at] = v
+            return
+        }
+        g = next(g, n)
+    }
+}
+@inline(always) priv fn matches_free(s: Stripe, g: u64) -> u32 {
+    (std.simd.u8x16.load(s.tags, g * GROUP) < std.simd.u8x16.splat(0x80)).bitmask()
+}
+/// The number of groups at which 70% of the slots are live.
+@inline(always) priv fn target(s: Stripe) -> u64 { (s.live + 1) * 10 / (7 * GROUP) + 1 }
+/// Drops deleted slots, and grows a full table by a quarter or shrinks an emptied one by a fifth.
+priv fn rebuild(mut s: Stripe) {
+    let n = target(s)
+    let tags = std.mem.replace(mut s.tags, Vec.filled<u8>(n * GROUP, EMPTY))
+    let slots = std.mem.replace(mut s.slots, Vec.filled<u64>(n * GROUP, 0))
+    s.used = 0
+    for i in 0..tags.len() {
+        let t = tags[i]
+        if t >= 0x80 { place(mut s, t, slots[i], (slots[i] >> 40 << 7) | (t & 0x7f).to_u64()) }
+    }
+}
+
+/// An entry of `units` with no references is free, and is also still good for its old unit.
+/// `units` is short: merges keep a collection to tens of units. The last one used is checked first
+/// because commits and merges write runs of rows of one unit.
+priv fn unit_index(s: Stripe, unit: u64) -> Option<u64> {
+    if s.last < s.units.len() && s.units[s.last] == unit { return .Some(s.last) }
+    for i in 0..s.units.len() { if s.units[i] == unit { return .Some(i) } }
+    .None
+}
+/// The low 40 bits of a slot for `l`, counting one more reference to its unit.
+priv fn acquire(mut s: Stripe, l: lp.types.Loc) -> u64 {
+    let at = match unit_index(s, l.unit.n) {
+        .Some(i) => i,
+        .None => {
+            let i = 0u64
+            while i < s.refs.len() && s.refs[i] != 0 { i += 1 }
+            assert i < MAX_UNITS
+            if i == s.units.len() { s.units.push(l.unit.n); s.refs.push(0) } else { s.units[i] = l.unit.n }
+            i
+        },
+    }
+    s.last = at
+    s.refs[at] += 1
+    (at << 24) | l.row.to_u64()
+}
+priv fn release(mut s: Stripe, slot: u64) {
+    let at = (slot & LOC_MASK) >> 24
+    s.refs[at] -= 1
+}
