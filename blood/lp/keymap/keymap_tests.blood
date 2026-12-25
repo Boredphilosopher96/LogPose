@@ -18,8 +18,10 @@ priv fn agrees(seed: u64, hashes: u64, steps: u64) {
     let r = seed + 1
     for step in 0..steps {
         r = std.hash.mix64(r + step)
-        // Low bits pick the stripe: two stripes, and prints that often repeat.
-        let h = ((r >> 8) % hashes) << 33 | (r & 1)
+        // Two stripes, and prints that often repeat. Homes are all over the table, or all in its last groups.
+        let i = (r >> 8) % hashes
+        let kept = if seed % 2 == 0 { i * (0x7fff_ffff / hashes) } else { 0x7fff_ffff - i }
+        let h = kept << 33 | (r & 1)
         let to = loc(step / 50, step % 50)
         let op = (r >> 40) % 8
         if op < 4 {
@@ -76,6 +78,21 @@ test "at most 16 bytes a key from 100,000 keys on, at every size" {
     }
     assert map.len() == 400_000
     assert map.memory() <= 16 * 400_000
+    // Bulk deletes give memory back.
+    for i in 0..400_000u64 {
+        assert map.remove(key(i + 400_000), loc(100 + i / 10_000, i % 10_000))
+        if i % 1000 == 0 && i <= 300_000 { assert map.memory() <= 17 * (400_000 - i) }
+    }
+    assert map.len() == 0
+}
+
+test "a stripe outlives more units than it can hold at once" {
+    let map = lp.keymap.KeyMap.new()
+    defer lp.keymap.KeyMap.close(move map)
+    assert map.move_to(0, .None, loc(0, 0))
+    for i in 0..70_000u64 { assert map.move_to(0, .Some(loc(i, 0)), loc(i + 1, 0)) }
+    for i in 70_000..140_000u64 { assert map.remove(0, loc(i, 0)); assert map.move_to(0, .None, loc(i + 1, 0)) }
+    assert map.find(0, { _l => true }) == .Some(loc(140_000, 0))
 }
 
 test "readers find every key while the committer moves it" {
