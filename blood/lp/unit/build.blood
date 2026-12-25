@@ -18,7 +18,7 @@ priv fn Keys.width(k: Keys) -> u32 {
 struct Builder {
     priv sink: Sink, priv rows: u32, priv done: u32,
     priv fields: Vec<lp.types.Field>, priv columns: Vec<Column>, priv nulls: Vec<lp.rowset.RowSet>, priv terms: Vec<Terms>,
-    priv blocks: Vec<u64>,
+    priv groups: Vec<u32>, priv blocks: Vec<u64>,
 }
 
 priv fn has_index(f: lp.types.Field) -> bool {
@@ -32,7 +32,7 @@ fn check_rows(n: u64) fails { lp.types.Error } {
 }
 
 fn Builder.new(s: lp.types.Schema, rows: u32, file: Option<lp.disk.File>) -> Builder {
-    let b = Builder { sink: Sink.new(file), rows, done: 0, fields: s.fields.clone(), columns: [], nulls: [], terms: [], blocks: [0] }
+    let b = Builder { sink: Sink.new(file), rows, done: 0, fields: s.fields.clone(), columns: [], nulls: [], terms: [], groups: [0], blocks: [0] }
     for f in s.fields {
         b.columns.push(Column { id: f.id, kind: f.kind, nulls: 0, null_rows: .None, nodes: [] })
         b.nulls.push(lp.rowset.RowSet.empty(rows))
@@ -41,18 +41,11 @@ fn Builder.new(s: lp.types.Schema, rows: u32, file: Option<lp.disk.File>) -> Bui
     b.sink.begin(.Blocks, NO_FIELD)
     b
 }
-/// Appends the next block: for each field, the values of the same `BLOCK_ROWS` rows (fewer in the last).
+/// Appends the next group: for each field, the values of the same `GROUP_ROWS` rows (fewer in the last).
 /// Vectors are stored apart, so for a vector field any value but null says that the row has one.
-fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types.Error } {
+fn Builder.group(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types.Error } {
     let rows = if values.len == 0 { 0u64 } else { values[0].len() }
-    let start = b.sink.buf.len()
-    // A page's place inside its block, and after the last page its end.
-    b.sink.buf.resize(start + 4 * (values.len + 1), 0u8)
     for c in 0..values.len {
-        // Wraps past 4 GiB, which fails below.
-        let at = (b.sink.buf.len() - start) & 0xffff_ffff
-        b.sink.buf.put_u32_le(start + 4 * c, at.to_u32())
-        if !(b.fields[c].kind is .Vector { .. }) { lp.codec.encode(values[c], mut b.sink.buf)? }
         for i in 0..rows {
             let row = b.done + i.to_u32()
             if is_null(values[c][i])? {
@@ -62,10 +55,42 @@ fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types
             if has_index(b.fields[c]) { b.terms[c].add(values[c], i, row)? }
         }
     }
+    b.done += rows.to_u32()
+    // The encoded size is known only afterwards. If one block is too large, the group is encoded again in parts.
+    // Each part repeats page headers and shared values, so parts that add more than a quarter are not worth it.
+    let start = b.sink.buf.len()
+    let before = b.blocks.len()
+    b.block(values, 0, rows)?
+    let size = b.sink.buf.len() - start
+    let cut = std.num.min((size + BLOCK_BYTES - 1) / BLOCK_BYTES, rows).to_u32()
+    if cut > 1 {
+        let whole = b.sink.buf.view_range(start, start + size).to_vec()
+        b.sink.buf.truncate(start)
+        b.blocks.truncate(before)
+        for k in 0..cut { b.block(values, starts_at(k, rows.to_u32(), cut).to_u64(), starts_at(k + 1, rows.to_u32(), cut).to_u64())? }
+        if b.sink.buf.len() - start > size + size / 4 {
+            b.sink.buf.truncate(start)
+            b.sink.buf.push_bytes(whole)
+            b.blocks.truncate(before)
+            b.blocks.push(b.blocks[before - 1] + size)
+        }
+    }
+    b.groups.push((b.blocks.len() - 1).to_u32())
+}
+/// Appends a block of rows `from..to` of a group.
+priv fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>], from: u64, to: u64) fails { lp.types.Error } {
+    let start = b.sink.buf.len()
+    // A page's place inside its block, and after the last page its end.
+    b.sink.buf.resize(start + 4 * (values.len + 1), 0u8)
+    for c in 0..values.len {
+        // Wraps past 4 GiB, which fails below.
+        let at = (b.sink.buf.len() - start) & 0xffff_ffff
+        b.sink.buf.put_u32_le(start + 4 * c, at.to_u32())
+        if !(b.fields[c].kind is .Vector { .. }) { lp.codec.encode(values[c][from..to], mut b.sink.buf)? }
+    }
     if b.sink.buf.len() - start >= 1u64 << 32 { fail .Invalid { why: "1,024 rows in key order take 4 GiB or more" } }
     let end = (b.sink.buf.len() - start).to_u32()
     b.sink.buf.put_u32_le(start + 4 * values.len, end)
-    b.done += rows.to_u32()
     b.blocks.push(b.blocks[b.blocks.len() - 1] + end.to_u64())
 }
 /// A JSON `null` counts as null, like an absent value.
@@ -107,7 +132,7 @@ priv fn Builder.new_scores(mut b: Builder, c: u64, rows: [Vec<lp.types.Value>], 
 /// Writes everything that follows the blocks, vectors and scored indexes. `keys` are in row order. `by_key` lists the rows in
 /// key order when that is another.
 fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys, by_key: Option<Vec<u32>>) -> Unit fails { lp.types.Error } {
-    let Builder { sink, rows, fields, columns, nulls, terms, blocks, .. } = move b
+    let Builder { sink, rows, fields, columns, nulls, terms, groups, blocks, .. } = move b
     let s = move sink
 
     let width = keys.width()
@@ -134,7 +159,7 @@ fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys, by_key: Opti
         }
     }
     for c in 0..columns.len() { if columns[c].nulls > 0 && columns[c].nulls < rows { columns[c].null_rows = .Some(nulls[c].clone()) } }
-    s.finish(id, rows, width, move columns, move blocks)
+    s.finish(id, rows, width, move columns, move groups, move blocks)
 }
 
 /// Builds a unit in memory. The caller has checked that every row fits the schema. Keys are distinct. Input that is already in `encode_key` order keeps its
@@ -165,9 +190,9 @@ pub fn build(s: lp.types.Schema, id: lp.types.UnitId, rows: [Vec<lp.types.Value>
     let b = Builder.new(s, rows.len.to_u32(), .None)
     let from: u64 = 0
     while from < rows.len {
-        let to = std.num.min(from + BLOCK_ROWS.to_u64(), rows.len)
+        let to = std.num.min(from + GROUP_ROWS.to_u64(), rows.len)
         let values: Vec<Vec<lp.types.Value>> = Vec.from_fn(s.fields.len()) { c => Vec.from_fn(to - from) { i => stand_in(rows[order[from + i].to_u64()][c]) } }
-        b.block(values)?
+        b.group(values)?
         from = to
     }
     b.sink.end()
@@ -175,5 +200,5 @@ pub fn build(s: lp.types.Schema, id: lp.types.UnitId, rows: [Vec<lp.types.Value>
     for c in 0..s.fields.len() { if has_scores(s.fields[c]) { b.new_scores(c, rows, order) } }
     Builder.finish(move b, id, keys, .None)?
 }
-/// A value for `Builder.block`, which has no use for the numbers of a vector.
+/// A value for `Builder.group`, which has no use for the numbers of a vector.
 priv fn stand_in(v: lp.types.Value) -> lp.types.Value { if v is .Vector(_) { .Bool(true) } else { v.clone() } }

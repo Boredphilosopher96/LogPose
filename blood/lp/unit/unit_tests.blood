@@ -98,7 +98,8 @@ priv fn a_row(mut d: Dice, n: i64) -> Vec<lp.types.Value> {
     row.push(maybe(mut d, .F64(real(mut d))))
     row.push(maybe(mut d, .Str(word(mut d))))
     row.push(maybe(mut d, .Json(json(mut d, 2))))
-    row.push(maybe(mut d, .Bytes([1, 0, 255])))
+    // A few are large, so that a group of rows takes several blocks of uneven size.
+    row.push(maybe(mut d, .Bytes(Vec.filled<u8>(if d.roll(60) == 0 { 6000 } else { 3 }, 200))))
     row.push(maybe(mut d, .Sparse { dims, weights }))
     row.push(maybe(mut d, .Str(some_words(mut d, 6))))
     row
@@ -393,6 +394,26 @@ test "a damaged byte is always reported" (seed: u64) {
             // Loading every section reads every byte of the body.
             assert (try lp.unit.Unit.open(schema(), "d/bad$i") { _k, _l => true }) is .Err(.Corrupt { .. })
         }
+    }
+}
+
+test "reading a row of 1 KB leaves its far neighbours on disk" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let s = lp.types.Schema { key: [lp.types.FieldId { n: 1 }], fields: [
+            field(lp.types.FieldId { n: 1 }, .I64, .None), field(lp.types.FieldId { n: 2 }, .Str, .None),
+        ] }
+        let rows: Vec<Vec<lp.types.Value>> = Vec.from_fn(1024) { i => [.I64(i.to_i64()), .Str("$i".repeat(1000))] }
+        lp.disk.Disk.close(lp.unit.build(s, lp.types.UnitId { n: 1 }, rows)?.persist("d/u")?)
+        let u = lp.unit.Unit.open(s, "d/u") { _k, _l => false }?
+        // The first page of the file is damaged, so a read that touches it fails.
+        lp.disk_sim.Power.flip("d/u", 100)?
+        let all: [lp.types.FieldId; 2] = [lp.types.FieldId { n: 1 }, lp.types.FieldId { n: 2 }]
+        assert (try u.fetch([0], all)) is .Err(.Corrupt { .. })
+        for r in [20u32, 511, 1023] { assert all_same(u.fetch([r], all)?[0], rows[r.to_u64()]) }
+        // Rows that repeat a few large values share them in one block, instead of a copy per block.
+        for row in mut rows { let n = if row[0] is .I64(i) { i % 16 } else { 0 }; row[1] = .Str("${n + 100}".repeat(1000)) }
+        assert lp.unit.build(s, lp.types.UnitId { n: 2 }, rows)?.bytes() < 80_000
     }
 }
 
