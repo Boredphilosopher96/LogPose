@@ -3,7 +3,8 @@
 /// plausibly improve the result.
 namespace lp.query
 
-/// One way to rank rows. `Words` and `Sparse` are exact; `Near` reaches the asked recall.
+/// One way to rank rows. `Words` and `Sparse` are exact; `Near` reaches the asked recall, and a recall
+/// of 1 compares every match.
 pub enum Rank {
     Near { field: lp.types.FieldId, vector: Vec<f32>, recall: f32 },
     Words { field: lp.types.FieldId, words: str },
@@ -11,13 +12,19 @@ pub enum Rank {
 }
 @derive(Copy, Show) pub struct Order { pub field: lp.types.FieldId, pub desc: bool }
 /// With one `rank`, results are by its score. With several, each finds its own best `limit * 4` rows and
-/// the lists are joined by reciprocal rank. With none, by `order`, or by key. `after` resumes a scroll.
+/// the lists are joined by reciprocal rank. With none, by `order`, or by key. `after` resumes a scroll,
+/// also on a later version. Only an unranked query has a scroll, and null values come last in it.
 pub struct Query {
     pub rank: Vec<Rank>, pub filter: lp.types.Filter, pub order: Option<Order>, pub limit: u32,
     pub fields: Vec<lp.types.FieldId>, pub after: Option<Vec<u8>>, pub explain: bool = false,
 }
+/// A higher `score` is better: the squared L2 distance negated, the cosine similarity, the dot product, BM25,
+/// or the sum of a joined row's reciprocal ranks. It is 0 without a rank. Equal scores go by unit, then row.
 pub struct Row { pub loc: lp.types.Loc, pub score: f32, pub values: Vec<lp.types.Value> }
+/// `next` is set when an unranked query has more rows. Pass it as `after`.
 pub struct Page { pub seq: lp.types.Seq, pub rows: Vec<Row>, pub next: Option<Vec<u8>>, pub explain: Option<Explain> }
+
+pub const MAX_LIMIT: u32 = 10_000
 
 @derive(Copy, Eq, Show) pub enum Access { Probe, Postings, ScoreMatches, IndexOrder, KeyOrder, SortMatches }
 /// What ran, with the estimate beside the actual.
@@ -26,8 +33,13 @@ pub struct Page { pub seq: lp.types.Seq, pub rows: Vec<Row>, pub next: Option<Ve
     pub exact: u64, pub bytes_read: u64, pub reads: u64, pub micros: u64,
 }
 
-pub fn run(v: lp.collection.Version, q: Query) -> Page needs { lp.disk.Disk } fails { lp.types.Error } {
-    let _ = q.limit; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
+/// The `beta` that reached `recall` on this collection's own rows.
+@derive(Copy, Show) pub struct Beta { pub field: lp.types.FieldId, pub recall: f32, pub beta: f32 }
+
+/// Checks the whole request first, and fails `Invalid` if it can't mean anything. `betas` is what
+/// `calibrate` returned for the vector fields. A field without any uses the reference run's.
+pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = betas.len; let _ = q.limit; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
     Page { seq: v.seq, rows: [], next: .None, explain: .None }
 }
 /// Exact. Popcount of the filter's live rows.
@@ -36,6 +48,6 @@ pub fn count(v: lp.collection.Version, f: lp.types.Filter) -> u64 needs { lp.dis
 }
 /// Measures the `beta` that reaches each recall, by running sampled rows as queries against an exact
 /// scan. The engine reruns it after the collection grows fourfold.
-pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<(f32, f32)> needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = v.seq; let _ = field; let _ = samples; let _ = seed; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; []
 }

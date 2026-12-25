@@ -92,6 +92,7 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - `search` returns the same scores and rows as scoring every row in `keep`. Pruning never changes a result.
 - A row's score does not depend on which unit holds it: the query sums `totals` and `holders` over all units first.
 - `words` is one function for writes and queries, and its output is part of the file format.
+- The term of a sparse dimension is its number as 4 big-endian bytes, in units and in queries.
 - Proof: compare with a scorer that visits every row, on random text and random sparse vectors.
 
 ### keymap
@@ -137,6 +138,9 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - Deleted and filtered rows never reach `TopK`, so a result cannot be short while matches exist.
 - The scan visits a node's rows in all units, plus rows filed under its ancestors, each once per query. `ROOT` rows are always scanned.
 - `estimate`s and actuals both appear in `Explain`.
+- `run`, `count` and `calibrate` check the whole request, also on an empty collection. Callers don't repeat it.
+- The engine stores what `calibrate` returns, for all vector fields in one list, and passes the list to `run`.
+- A higher `Row.score` is always better. `next` holds the order value and the key, so a scroll survives merges and restarts.
 - Proof: with `beta` large enough to visit everything, results equal an exact scan for random filters.
 
 ## Build order
