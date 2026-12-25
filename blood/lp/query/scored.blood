@@ -79,11 +79,12 @@ priv fn rarity(rows: u64, holders: u64) -> f32 {
 priv fn postings(f: lp.types.Filter, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, limit: u32, mut t: Explain) -> Vec<Found> needs { Rows } fails { lp.types.Error } {
     t.access = .Postings
     let top = lp.quant.TopK.new(limit)
+    let s = lp.tindex.Scratch.new()
     for slot in 0..Rows.slots() {
         let keep = Rows.select(slot, f)?
         let n = keep.count().to_u64()
         t.matches += n
-        if n > 0 && terms.len > 0 { t.exact += Rows.score(slot, field, terms, how, keep, mut top)? }
+        if n > 0 && terms.len > 0 { t.exact += Rows.score(slot, field, terms, how, keep, mut top, mut s)? }
     }
     let out = [Found { slot: h.unit, row: h.row, score: h.dist } for h in top.hits()]
     nearest(mut out, limit)

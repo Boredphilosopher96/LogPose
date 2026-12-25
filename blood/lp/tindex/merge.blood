@@ -8,7 +8,7 @@ namespace lp.tindex
 /// No two rows may go to the same place, and every place is below `unit_rows`.
 pub fn merge(parts: [Part], unit_rows: u32, mut out: std.bytes.Bytes) fails { lp.types.Error } {
     let heads: Vec<Head> = []
-    // The next term of each part.
+    // Where the next term of each part starts.
     let at: Vec<u64> = []
     let lengths: Vec<u32> = []
     for p in 0..parts.len {
@@ -23,41 +23,65 @@ pub fn merge(parts: [Part], unit_rows: u32, mut out: std.bytes.Bytes) fails { lp
         heads.push(h)
     }
     let b = Builder.new(lengths, unit_rows, mut out)
+    // A heap of the parts that have terms left, by their next term.
+    let heap: Vec<u32> = []
+    for p in 0..parts.len {
+        if at[p] < heads[p].dir {
+            let _ = term_at(parts[p].index, heads[p], at[p])?
+            heap.push(p.to_u32())
+        }
+    }
+    let parent = heap.len() / 2
+    while parent > 0 {
+        parent -= 1
+        sift(parts, at, mut heap, parent)
+    }
     let term = std.bytes.Bytes.new()
-    let started = false
     // New row in the high half, weight in the low half.
     let found: Vec<u64> = []
-    loop {
-        let least: Option<u64> = .None
-        for p in 0..parts.len {
-            if at[p] == heads[p].dir { continue }
-            let mine = term_at(parts[p].index, heads[p], at[p])?
-            if least is .Some(l) && std.slice.cmp(mine, term_at(parts[l].index, heads[l], at[l])?) != .Less { continue }
-            least = .Some(p)
-        }
-        let .Some(l) = least else { break }
-        let next = term_at(parts[l].index, heads[l], at[l])?
-        if started && std.slice.cmp(term.view_of(), next) != .Less { fail corrupt("term order") }
-        started = true
+    while !heap.is_empty() {
         term.clear()
-        term.push_bytes(next)
-
+        term.push_bytes(next_term(parts, at, heap[0]))
         found.clear()
-        for p in 0..parts.len {
-            if at[p] == heads[p].dir || !std.bytes.eq(term_at(parts[p].index, heads[p], at[p])?, term) { continue }
+        while !heap.is_empty() && std.bytes.eq(next_term(parts, at, heap[0]), term) {
+            let p = heap[0].to_u64()
             let f = read_term(parts[p].index, heads[p], at[p], term.len())?
             read_rows(parts[p].index, heads[p], f, parts[p].to, mut found)?
             at[p] = f.posts + f.bytes
+            if at[p] == heads[p].dir {
+                heap[0] = heap[heap.len() - 1]
+                heap.truncate(heap.len() - 1)
+            } else if std.slice.cmp(term.view_of(), term_at(parts[p].index, heads[p], at[p])?) != .Less { fail corrupt("term order") }
+            sift(parts, at, mut heap, 0)
         }
         found.sort()
         for i in 0..found.len() {
             let row = (found[i] >> 32).to_u32()
             let weight = std.f32.from_bits(low_half(found[i]))
-            if (i > 0 && (found[i - 1] >> 32).to_u32() == row) || !weight.is_finite() || weight == 0.0 || (b.words && weight < 0.0) { fail corrupt("weights") }
+            if (i > 0 && (found[i - 1] >> 32).to_u32() == row) || !(weight > 0.0 && weight.is_finite()) { fail corrupt("weights") }
             b.add(term, row, weight, mut out)
         }
     }
     Builder.finish(move b, mut out)
+}
+
+/// The next term of part `p`, which `term_at` has checked.
+@inline priv fn next_term(parts: [Part], at: [u64], p: u32) -> [u8] from { parts } {
+    let index = parts[p.to_u64()].index
+    let from = at[p.to_u64()] + TERM_HEAD
+    index[from..from + std.bytes.load_u16_le(index, at[p.to_u64()]).to_u64()]
+}
+/// Moves the entry at `i` down to where no child has a smaller term.
+priv fn sift(parts: [Part], at: [u64], mut heap: Vec<u32>, from: u64) {
+    let i = from
+    loop {
+        let child = 2 * i + 1
+        if child >= heap.len() { return }
+        if child + 1 < heap.len() && std.slice.cmp(next_term(parts, at, heap[child + 1]), next_term(parts, at, heap[child])) == .Less { child += 1 }
+        if std.slice.cmp(next_term(parts, at, heap[child]), next_term(parts, at, heap[i])) != .Less { return }
+        heap.swap(i, child)
+        i = child
+    }
 }
 
 /// Appends the kept postings of a term.

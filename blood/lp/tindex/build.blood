@@ -4,7 +4,7 @@ namespace lp.tindex
 /// Builds an index from a stream of postings, without a copy of each term. Every call takes the same
 /// `out`, and nothing else may write to it until `finish`.
 pub struct Builder {
-    priv start: u64, priv rows: u32, priv words: bool, priv signed: bool, priv edges: [u32; 32],
+    priv start: u64, priv rows: u32, priv words: bool, priv edges: [u32; 32],
     /// The term being filled.
     priv term: std.bytes.Bytes, priv at: Vec<u32>, priv weights: Vec<f32>,
     /// Hash and place of the terms written.
@@ -13,8 +13,8 @@ pub struct Builder {
 }
 
 /// `lengths[row]` is the row's word count, and is empty for sparse vectors. A unit has at
-/// most 2^30 rows.
-pub fn Builder.new(lengths: [u32], unit_rows: u32, mut out: std.bytes.Bytes) -> Builder requires unit_rows <= 1 << 30 && (lengths.len == 0 || lengths.len == unit_rows.to_u64()) {
+/// most 2^28 rows.
+pub fn Builder.new(lengths: [u32], unit_rows: u32, mut out: std.bytes.Bytes) -> Builder requires unit_rows <= 1 << 28 && (lengths.len == 0 || lengths.len == unit_rows.to_u64()) {
     let start = out.len()
     let words = lengths.len > 0
     let edges = edges_of(lengths)
@@ -32,16 +32,14 @@ pub fn Builder.new(lengths: [u32], unit_rows: u32, mut out: std.bytes.Bytes) -> 
     for i in 0..EDGES { out.push_u32_le(edges[i]) }
     for i in 0..lengths.len { out.push_u32_le(lengths[i]) }
     Builder {
-        start, rows: unit_rows, words, signed: false, edges, term: std.bytes.Bytes.new(), at: [], weights: [], hashes: [], places: [],
+        start, rows: unit_rows, words, edges, term: std.bytes.Bytes.new(), at: [], weights: [], hashes: [], places: [],
         groups: std.bytes.Bytes.new(), ids: std.bytes.Bytes.new(), counts: std.bytes.Bytes.new(), codes: std.bytes.Bytes.new(), posts: std.bytes.Bytes.new(),
     }
 }
 
-/// Adds one posting. They come sorted by term, then row, without repeats. A sparse weight is finite, and
-/// one of zero is dropped, because it cannot be told from an absent one. A word's count is above zero.
+/// Adds one posting. They come sorted by term, then row, without repeats. Weights are finite and above zero.
 pub fn Builder.add(mut b: Builder, term: [u8], row: u32, weight: f32, mut out: std.bytes.Bytes) requires row < b.rows && term.len < 65536 {
-    assert weight.is_finite() && (!b.words || weight > 0.0)
-    if weight == 0.0 { return }
+    assert weight > 0.0 && weight.is_finite()
     let n = b.at.len()
     if n > 0 {
         if std.bytes.eq(b.term, term) { assert row > b.at[n - 1] }
@@ -56,7 +54,6 @@ pub fn Builder.add(mut b: Builder, term: [u8], row: u32, weight: f32, mut out: s
     }
     b.at.push(row)
     b.weights.push(weight)
-    b.signed = b.signed || weight < 0.0
 }
 
 /// Writes the last term, the directory and the header.
@@ -82,8 +79,7 @@ pub fn Builder.finish(move b: Builder, mut out: std.bytes.Bytes) {
     }
     out.resize(out.len() + PAD, 0)
     out.put_u32_le(b.start + 16, n.to_u32())
-    out.set(b.start + 21, if b.signed { 1u8 } else { 0u8 })
-    out.set(b.start + 22, bits.to_u8())
+    out.set(b.start + 21, bits.to_u8())
     out.put_u64_le(b.start + 24, dir - b.start)
 }
 
@@ -134,7 +130,6 @@ priv fn write_term(mut b: Builder, mut out: std.bytes.Bytes) {
     out.push_u32_le(b.ids.len().to_u32())
     out.push_u32_le(b.posts.len().to_u32())
     out.push_u32_le(scale.to_bits())
-    out.push_byte(0)
     out.push_bytes(b.term)
     out.push_bytes(b.groups)
     out.push_bytes(b.ids)
@@ -148,7 +143,7 @@ priv fn write_term(mut b: Builder, mut out: std.bytes.Bytes) {
 /// The smallest step for which 255 steps cover every weight.
 priv fn scale_of(weights: [f32]) -> f32 {
     let most: f32 = 0.0
-    for i in 0..weights.len { most = std.num.max(most, weights[i].abs()) }
+    for i in 0..weights.len { most = std.num.max(most, weights[i]) }
     let scale = most / 255.0
     while scale * 255.0 < most { scale = std.f32.from_bits(scale.to_bits() + 1) }
     scale
@@ -159,10 +154,6 @@ priv fn scale_of(weights: [f32]) -> f32 {
 priv fn write_group(mut b: Builder, lengths: [u8], group: u64, from: u64, to: u64, scale: f32, wide: bool) {
     let first = b.ids.len()
     let start = b.posts.len()
-    // The top bit of a record's place is the wide flag.
-    assert start < 0x8000_0000
-    let step = 0u64
-    let edge = EDGES - 1
     let i = from
     while i < to {
         let block = b.at[i].to_u64() / BLOCK
@@ -170,21 +161,17 @@ priv fn write_group(mut b: Builder, lengths: [u8], group: u64, from: u64, to: u6
         let most: f32 = 0.0
         let least = std.u32.MAX
         while end < to && b.at[end].to_u64() / BLOCK == block {
-            most = std.num.max(most, b.weights[end].abs())
+            most = std.num.max(most, b.weights[end])
             if b.words { least = std.num.min(least, std.bytes.load_u32_le(lengths, b.at[end].to_u64() * 4)) }
             end += 1
         }
         b.ids.push_byte((block % GROUP).to_u8())
         b.counts.push_byte((end - i - 1).to_u8())
         if b.words {
-            let (x, y) = (count_step(most), edge_below(b.edges, least))
-            step = std.num.max(step, x)
-            edge = std.num.min(edge, y)
-            b.codes.push_byte((x << 5 | y).to_u8())
+            b.codes.push_byte((count_step(most) << 5 | edge_below(b.edges, least)).to_u8())
         } else {
             let x = (most / scale).to_u64()
             while scale * x.to_f32() < most { x += 1 }
-            step = std.num.max(step, x)
             b.codes.push_byte(x.to_u8())
         }
         if end - i <= LISTED { for j in i..end { b.posts.push_byte((b.at[j] & 63).to_u8()) } }
@@ -196,9 +183,8 @@ priv fn write_group(mut b: Builder, lengths: [u8], group: u64, from: u64, to: u6
         for j in i..end { if wide { b.posts.push_u32_le(b.weights[j].to_bits()) } else { b.posts.push_byte(b.weights[j].to_u8()) } }
         i = end
     }
-    let code = if b.words { step << 5 | edge } else { step }
     let entries = b.ids.len() - first
-    b.groups.push_u64_le(group | ((entries - 1) << 18) | (code << 24) | (start << 32) | ((if wide { 1u64 } else { 0 }) << 63))
+    b.groups.push_u64_le(group | ((entries - 1) << 18) | (start << 24) | ((if wide { 1u64 } else { 0 }) << 63))
 }
 /// The first of `COUNT_STEPS` that covers `n`, or 7.
 priv fn count_step(n: f32) -> u64 {

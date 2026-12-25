@@ -1,7 +1,8 @@
 /// The word splitter. Its output is part of the file format: a change here needs every index rebuilt.
 namespace lp.tindex
 
-/// The longest term in bytes. A longer run of letters is cut into pieces of this size or a little less.
+/// The longest term in bytes, before folding. A longer run of letters is cut into pieces of this size or a
+/// little less.
 priv const WORD_BYTES: u64 = 256
 
 /// Splits text into terms: Unicode words, case folded. The same function serves writes and queries.
@@ -44,8 +45,9 @@ pub fn each_word(text: str, each: ([u8]) -> ()) {
             .Other => {
                 // A joiner stays only between two characters of its own kind.
                 let after = if next < bytes.len { next_char(text, bytes, next).0 } else { Class.Other }
-                let apostrophe = (c == 0x27 || c == 0x2019) && last is .Letter && after is .Letter
-                let point = (c == 0x2e || c == 0x2c) && last is .Digit && after is .Digit
+                let room = word.len() < WORD_BYTES
+                let apostrophe = room && (c == 0x27 || c == 0x2019) && last is .Letter && after is .Letter
+                let point = room && (c == 0x2e || c == 0x2c) && last is .Digit && after is .Digit
                 if apostrophe || point { word.push_byte(if apostrophe { 0x27 } else { c.to_u8() }) } else { flush(mut word, each) }
             },
             .Alone => {
@@ -54,7 +56,7 @@ pub fn each_word(text: str, each: ([u8]) -> ()) {
                 flush(mut word, each)
             },
             _ => {
-                if word.len() + (next - at) > WORD_BYTES { flush(mut word, each) }
+                if word.len() + std.num.min(next - at, WORD_BYTES) > WORD_BYTES { flush(mut word, each) }
                 push_folded(mut word, text, at, next)
             },
         }
@@ -100,9 +102,7 @@ priv fn wide_char(text: str, at: u64) -> (Class, u64, u32) {
         else if std.text.is_alphabetic(d.c) { Class.Letter }
         else { Class.Digit }
     if class is .Other { return (class, at + d.len, c) }
-    let end = std.text.next_grapheme(text, at)
-    // A letter can carry any number of marks. Past this many bytes they are dropped.
-    (class, if end - at > WORD_BYTES { text.floor_char_boundary(at + WORD_BYTES) } else { end }, c)
+    (class, std.text.next_grapheme(text, at), c)
 }
 /// Letters of scripts written without spaces between words.
 priv fn is_unspaced(c: u32) -> bool {
@@ -110,10 +110,12 @@ priv fn is_unspaced(c: u32) -> bool {
         || (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x3ffff)
         || (c >= 0x0e00 && c <= 0x0eff) || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1780 && c <= 0x17ff)
 }
+/// A letter can carry any number of marks. Those past `WORD_BYTES` are dropped.
 priv fn push_folded(mut word: std.bytes.Bytes, text: str, at: u64, end: u64) {
     let i = at
     while i < end {
         let d = std.text.decode_char(text, i)
+        if i + d.len - at > WORD_BYTES { return }
         word.push_scalar(std.text.fold_char(d.c))
         i += d.len
     }
