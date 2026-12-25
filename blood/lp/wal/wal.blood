@@ -1,23 +1,288 @@
 /// One log per engine, shared by all collections, so concurrent writers of many small collections
 /// still share one sync.
+///
+/// The log is a run of files, `wal-<first position>.log`. A commit is one *group*: a header, the
+/// frames, and zeros up to the next 4 KiB block, under one checksum. That makes a commit all or
+/// nothing, and a durable block is never written again.
+///
+/// Only the last group can be unsynced, and no block inside a group starts with `MAGIC`. So a damaged
+/// group is a torn tail if no later block starts with `MAGIC`, and corruption otherwise.
 namespace lp.wal
+
+/// Groups start on this boundary, which is also what `O_DIRECT` needs.
+pub const BLOCK: u64 = 4096
+/// Has no zero byte, which `seal` relies on. The last byte is the format version.
+priv const MAGIC: u64 = 0x01C7_A5EB_4C41_5750
+/// magic u64, position u64, body length u64, escapes u32, frames u32, checksum u64.
+priv const HEAD: u64 = 40
+priv const SUM_AT: u64 = 32
+/// collection u32, body length u32, sequence u64.
+priv const FRAME_HEAD: u64 = 16
+pub const MAX_BODY: u64 = 1 << 30
+priv const READ_CHUNK: u64 = 4 << 20
 
 /// Position in the log. Monotonic across files.
 @derive(Copy, Eq, Ord, Show) pub struct Lsn { pub n: u64 }
 pub struct Frame { pub collection: u32, pub seq: lp.types.Seq, pub body: Vec<u8> }
-pub linear struct Wal { priv dir: str, priv file: lp.disk.File, priv next: Lsn }
+
+/// A new file starts once the current one holds `segment_bytes`. A commit that would grow the file
+/// also writes `ahead` zero bytes, so the commits after it overwrite blocks that exist: a sync then
+/// has no file size to journal. Commits larger than `ahead` skip that.
+@derive(Copy, Show) pub struct Options { pub segment_bytes: u64 = 67_108_864, pub ahead: u64 = 1_048_576 }
+
+pub linear struct Wal {
+    priv dir: str, priv opts: Options,
+    /// First positions of the files, oldest first. The last is the one being written.
+    priv starts: Vec<u64>,
+    priv file: lp.disk.File, priv next: Lsn,
+    /// The current file's durable length.
+    priv size: u64,
+    /// A sync failed, so the tail's state is not known.
+    priv closed: bool,
+    priv buf: std.bytes.Bytes,
+}
+
+priv fn name_of(start: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(start, 16, .Lower)
+    "wal-${b.to_str() ?? ""}.log"
+}
+priv fn path_of(dir: str, start: u64) -> str { std.path.join(dir, name_of(start)) }
+/// The first position a file name states, or none for a file that is not ours.
+priv fn start_of(name: str) -> Option<u64> {
+    if name.len() != 24 || !name.starts_with("wal-") || !name.ends_with(".log") { return .None }
+    let n: u64 = 0
+    for i in 4..20u64 {
+        let c = name.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        n = n << 4 | d.to_u64()
+    }
+    .Some(n)
+}
+priv fn round_up(n: u64) -> u64 { (n + BLOCK - 1) / BLOCK * BLOCK }
+priv fn u64_at(b: [u8], at: u64) -> u64 { let r = std.bytes.Reader.new(b[at..at + 8]); r.u64_le() ?? 0 }
+priv fn u32_at(b: [u8], at: u64) -> u32 { let r = std.bytes.Reader.new(b[at..at + 4]); r.u32_le() ?? 0 }
+priv fn checksum(group: [u8]) -> u64 { std.hash.xxh64(group[HEAD..], std.hash.xxh64(group[..SUM_AT], 0)) }
+
+/// Adds frames to the group being built in `out`, starting one if it is empty. The position is not
+/// needed until `seal`, so a group can fill while the one before it is being synced.
+priv fn add(mut out: std.bytes.Bytes, frames: [Frame]) fails { lp.types.Error } {
+    for f in frames { if f.body.len() > MAX_BODY { fail .Invalid { why: "a log frame is limited to $MAX_BODY bytes" } } }
+    if out.is_empty() { out.resize(HEAD, 0) }
+    for f in frames {
+        out.push_u32_le(f.collection)
+        out.push_u32_le(f.body.len().to_u32())
+        out.push_u64_le(f.seq.n)
+        out.push_bytes(f.body)
+    }
+    let count = u32_at(out, 28) + frames.len.to_u32()
+    out.put_u32_le(28, count)
+}
+
+/// Finishes the group in `out` for position `at` and pads it to a block.
+priv fn seal(mut out: std.bytes.Bytes, at: Lsn) {
+    // Eight-byte alignment here means a block starts wholly in the frames or wholly in the list of
+    // escapes, and that list can't hold MAGIC because small numbers have zero bytes.
+    while out.len() % 8 != 0 { out.push_byte(0) }
+    let end = out.len()
+    let escapes: u32 = 0
+    let b = BLOCK
+    while b < end {
+        if u64_at(out, b) == MAGIC {
+            out.put_u64_le(b, 0)
+            out.push_u32_le((b / BLOCK).to_u32())
+            escapes += 1
+        }
+        b += BLOCK
+    }
+    let len = out.len()
+    out.put_u64_le(0, MAGIC)
+    out.put_u64_le(8, at.n)
+    out.put_u64_le(16, len - HEAD)
+    out.put_u32_le(24, escapes)
+    out.put_u64_le(SUM_AT, checksum(out))
+    out.resize(round_up(len), 0)
+}
+
+/// The length of the whole group at `at`, before padding, if there is one and it belongs there.
+priv fn whole(log: [u8], at: u64, lsn: u64) -> Option<u64> {
+    if at + BLOCK > log.len || u64_at(log, at) != MAGIC || u64_at(log, at + 8) != lsn { return .None }
+    let body = u64_at(log, at + 16)
+    if body > log.len - at - HEAD { return .None }
+    let len = HEAD + body
+    if round_up(len) > log.len - at { return .None }
+    if u64_at(log, at + SUM_AT) != checksum(log[at..at + len]) || u32_at(log, at + 24).to_u64() * 4 > body { return .None }
+    .Some(len)
+}
+
+/// Calls `each` for the frames at or after `from` in the group of `len` bytes at `at`.
+priv fn deliver(mut log: std.bytes.Bytes, at: u64, len: u64, lsn: u64, from: Lsn, each: (Lsn, Frame) -> ()) -> bool {
+    let escapes = u32_at(log, at + 24).to_u64()
+    let end = at + len - escapes * 4
+    for i in 0..escapes {
+        let b = at + u32_at(log, end + i * 4).to_u64() * BLOCK
+        if b + 8 > end { return false }
+        log.put_u64_le(b, MAGIC)
+    }
+    let p = at + HEAD
+    for _i in 0..u32_at(log, at + 28) {
+        if p + FRAME_HEAD > end { return false }
+        let n = u32_at(log, p + 4).to_u64()
+        if n > end - p - FRAME_HEAD { return false }
+        let l = Lsn { n: lsn + (p - at) }
+        if l >= from {
+            let body = log.view_range(p + FRAME_HEAD, p + FRAME_HEAD + n).to_vec()
+            each(l, Frame { collection: u32_at(log, p), seq: lp.types.Seq { n: u64_at(log, p + 8) }, body })
+        }
+        p += FRAME_HEAD + n
+    }
+    true
+}
+
+/// Replaces `out` with the bytes of `file` from `at` to `end`.
+priv fn read_range(file: lp.disk.File, at: u64, end: u64, mut out: std.bytes.Bytes) needs { lp.disk.Disk } fails { lp.types.Error } {
+    out.clear()
+    let reads: Vec<lp.disk.Read> = []
+    let from = at
+    while from < end {
+        let n = std.num.min(READ_CHUNK, end - from)
+        reads.push(lp.disk.Read { file, at: from, len: n.to_u32() })
+        from += n
+    }
+    lp.disk.Disk.read_many(reads, mut out)?
+}
 
 /// Opens the log and calls `each` for every durable frame at or after `from`, in order. Cuts a torn
-/// tail. Damage before a later whole frame fails `Corrupt`, because it is not a crash artifact.
+/// tail. Damage before a later group, a gap between files, and a log that starts after `from` or ends
+/// before it fail `Corrupt`, because a crash leaves none of them. After a failure the frames already passed to
+/// `each` mean nothing.
 pub fn Wal.open(dir: str, from: Lsn, each: (Lsn, Frame) -> ()) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
-    let _ = from; each(Lsn { n: 0 }, Frame { collection: 0, seq: lp.types.Seq { n: 0 }, body: [] })
-    Wal { dir: dir.clone(), file: lp.disk.Disk.open(dir)?, next: Lsn { n: 0 } }
+    Wal.open_with(dir, from, Options {}, each)?
 }
-/// Appends the frames and syncs once. On return all are durable. On `Io` none are, and the tail was
-/// cut and synced. On `Unknown` the log is closed for writing.
+pub fn Wal.open_with(dir: str, from: Lsn, opts: Options, each: (Lsn, Frame) -> ()) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
+    let starts: Vec<u64> = []
+    for name in lp.disk.Disk.list(dir)? { if start_of(name) is .Some(n) { starts.push(n) } }
+    let buf = std.bytes.Bytes.new()
+    if starts.is_empty() {
+        if from.n != 0 { fail .Corrupt { at: "$dir: the log is missing" } }
+        let file = lp.disk.Disk.create(path_of(dir, 0))?
+        lp.disk.Disk.sync_dir(dir)?
+        return Wal { dir: dir.clone(), opts, starts: [0], file, next: from, size: 0, closed: false, buf }
+    }
+    // Older files may be missing: a crash during `trim` drops them in any order.
+    let i = starts.len() - 1
+    while i > 0 && starts[i] > from.n { i -= 1 }
+    if starts[i] > from.n { fail .Corrupt { at: "${path_of(dir, starts[i])}: the log starts after ${from.n}" } }
+    loop {
+        let start = starts[i]
+        let path = path_of(dir, start)
+        let last = i + 1 == starts.len()
+        let file = lp.disk.Disk.open(path)?
+        errdefer lp.disk.Disk.close(file)
+        read_range(file, 0, lp.disk.Disk.size(file)?, mut buf)?
+        let at: u64 = 0
+        let tail: u64 = 0
+        while last || start + at < starts[i + 1] {
+            let .Some(len) = whole(buf, at, start + at) else { break }
+            if !deliver(mut buf, at, len, start + at, from, each) { fail .Corrupt { at: "$path:$at" } }
+            tail = at
+            at += round_up(len)
+        }
+        if !last {
+            // The next file was made only after everything here was durable.
+            if start + at != starts[i + 1] { fail .Corrupt { at: "$path:$at" } }
+            lp.disk.Disk.close(file)
+            i += 1
+            continue
+        }
+        // The same mark with another version byte: not ours to cut.
+        if at + BLOCK <= buf.len() && u64_at(buf, at) != MAGIC && u64_at(buf, at) << 8 == MAGIC << 8 { fail .Corrupt { at: "$path:$at" } }
+        let b = at + BLOCK
+        while b < buf.len() {
+            if u64_at(buf, b) == MAGIC { fail .Corrupt { at: "$path:$at" } }
+            b += BLOCK
+        }
+        if start + at < from.n { fail .Corrupt { at: "$path: the log ends before ${from.n}" } }
+        let size = buf.len()
+        let clean = size % BLOCK == 0
+        for x in buf.view_of()[at..] { if x != 0 { clean = false; break } }
+        if !clean { lp.disk.Disk.truncate(file, at)?; size = at }
+        // A killed process can leave a last group, or a file name, that was never synced, or whose sync
+        // failed: then Linux shows the bytes but will never write them. So write the group again, with a
+        // zero block after it, before anyone acts on what `each` has shown.
+        read_range(file, tail, at, mut buf)?
+        buf.resize(at - tail + BLOCK, 0)
+        lp.disk.Disk.write_at(file, tail, buf)?
+        size = std.num.max(size, at + BLOCK)
+        lp.disk.Disk.sync(file)?
+        lp.disk.Disk.sync_dir(dir)?
+        return Wal { dir: dir.clone(), opts, starts, file, next: Lsn { n: start + at }, size, closed: false, buf }
+    }
+}
+
+/// The position after the last durable group.
+pub fn Wal.next(w: Wal) -> Lsn { w.next }
+
+/// Appends the frames as one group and syncs once. On return all are durable, and the answer is the
+/// position after them: open the log from there to skip them. On `Io` none are, and the tail was cut
+/// and synced. On `Unknown` the log is closed for writing.
 pub fn Wal.commit(mut w: Wal, frames: [Frame]) -> Lsn needs { lp.disk.Disk } fails { lp.types.Error } {
-    let _ = frames.len; lp.disk.Disk.sync(w.file)?; w.next
+    let buf = std.mem.take(mut w.buf)
+    defer w.buf = move buf
+    buf.clear()
+    add(mut buf, frames)?
+    write(mut w, mut buf)?
 }
-/// Deletes files whose every frame is before `below`.
-pub fn Wal.trim(mut w: Wal, below: Lsn) needs { lp.disk.Disk } fails { lp.types.Error } { let _ = below; w.next = w.next; lp.disk.Disk.sync_dir(w.dir)? }
+
+/// Commits the group that `add` built in `buf`, and leaves `buf` with unspecified bytes.
+priv fn write(mut w: Wal, mut buf: std.bytes.Bytes) -> Lsn needs { lp.disk.Disk } fails { lp.types.Error } {
+    if w.closed { fail .Unknown { at: w.dir.clone() } }
+    if u32_at(buf, 28) == 0 { return w.next }
+    if w.next.n - w.starts[w.starts.len() - 1] >= w.opts.segment_bytes { roll(mut w)? }
+    let at = w.next.n - w.starts[w.starts.len() - 1]
+    seal(mut buf, w.next)
+    let len = buf.len()
+    if at + len > w.size && len <= w.opts.ahead { buf.resize(len + round_up(w.opts.ahead), 0) }
+    try { lp.disk.Disk.write_at(w.file, at, buf)? } catch { e => { cut(mut w, at)?; fail e } }
+    settle(mut w)?
+    w.size = std.num.max(w.size, at + buf.len())
+    w.next = Lsn { n: w.next.n + len }
+    w.next
+}
+priv fn settle(mut w: Wal) needs { lp.disk.Disk } fails { lp.types.Error } {
+    try { lp.disk.Disk.sync(w.file)? } catch { _ => { w.closed = true; fail .Unknown { at: w.dir.clone() } } }
+}
+/// Removes a group that was not written whole.
+priv fn cut(mut w: Wal, at: u64) needs { lp.disk.Disk } fails { lp.types.Error } {
+    try { lp.disk.Disk.truncate(w.file, at)? } catch { _ => { w.closed = true; fail .Unknown { at: w.dir.clone() } } }
+    settle(mut w)?
+    w.size = at
+}
+/// Starts a new file at `next`. A failure leaves the frames of the calling commit unwritten.
+priv fn roll(mut w: Wal) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let path = path_of(w.dir, w.next.n)
+    let file = lp.disk.Disk.create(path)?
+    try { lp.disk.Disk.sync_dir(w.dir)? } catch { e => {
+        // The name may or may not survive. An empty last file is a valid log, but this directory can't
+        // be trusted with another one.
+        w.closed = true
+        lp.disk.Disk.close(file)
+        fail e
+    } }
+    lp.disk.Disk.close(w.file)
+    w.file = file
+    w.size = 0
+    w.starts.push(w.next.n)
+}
+
+/// Deletes files whose every frame is before `below`. The file being written always stays.
+pub fn Wal.trim(mut w: Wal, below: Lsn) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let gone = false
+    while w.starts.len() > 1 && w.starts[1] <= below.n {
+        lp.disk.Disk.remove(path_of(w.dir, w.starts[0]))?
+        w.starts.drop_front(1)
+        gone = true
+    }
+    if gone { lp.disk.Disk.sync_dir(w.dir)? }
+}
 pub fn Wal.close(move w: Wal) needs { lp.disk.Disk } { let Wal { file, .. } = move w; lp.disk.Disk.close(file) }

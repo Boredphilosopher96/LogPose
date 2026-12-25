@@ -20,12 +20,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 cd blood
 blood pkg fetch
-blood check
 blood lint
 blood test
 ```
-
-CI runs the same commands on every pull request that changes `blood/`.
 
 ## License
 

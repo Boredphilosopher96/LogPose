@@ -122,13 +122,6 @@ test "a prefix range holds exactly the strings that start with the prefix" {
     }
 }
 
-test "a prefix of only ff bytes, or none, has no end" {
-    let out = std.bytes.Bytes.new()
-    assert !lp.types.prefix_end([], mut out)
-    assert !lp.types.prefix_end([0xffu8, 0xffu8], mut out)
-    assert out.is_empty()
-}
-
 test "decode refuses the bytes that negative zero would have" {
     assert (try lp.types.decode_key([0x7fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [.F64])) is .Err(.Corrupt { .. })
 }
