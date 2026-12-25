@@ -31,7 +31,7 @@ func runDocs(ctx context.Context, c config, s *server, store DocStore, r *Report
 	}
 	r.Check = &check
 	logf("durability check: %+v", check)
-	if c.durability == Fsync && check.LogSyncs < check.Writes && check.SyncOpenLogs == 0 {
+	if c.durability == Fsync && check.LogSyncs < check.Writes && check.RingSyncs < check.Writes && check.SyncOpenLogs == 0 {
 		return errors.New("the server acknowledged writes it had not synced")
 	}
 

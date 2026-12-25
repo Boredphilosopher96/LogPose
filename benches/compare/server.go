@@ -82,6 +82,15 @@ var systems = map[string]spec{
 			"Community edition has no vector index.",
 		},
 	},
+	"logpose": {
+		image: "debian:trixie-slim", dataDir: "/data", args: logPoseArgs,
+		log:     regexp.MustCompile(`/data/`),
+		docs:    func(*server, Durability) DocStore { return &logPose{} },
+		tiny:    func(*server, Durability) TinyStore { return &logPose{} },
+		vectors: func(*server, Durability) VectorStore { return &logPose{} },
+		ranked:  func(*server, Durability) RankedStore { return &logPose{} },
+		notes:   []string{"Speaks JSON over HTTP, which costs both sides more than the binary protocols of the others."},
+	},
 	"milvus": {
 		image: "milvusdb/milvus:v2.6.24", dataDir: "/var/lib/milvus", args: milvusArgs,
 		log:     regexp.MustCompile("/wp/|rdb_data"),
@@ -279,6 +288,9 @@ type DurabilityCheck struct {
 	Writes int `json:"writes"`
 	// LogSyncs counts sync system calls on the write-ahead log.
 	LogSyncs int `json:"log_syncs"`
+	// RingSyncs counts syncs sent through io_uring, which strace cannot see.
+	// The kernel does not say which file they are for.
+	RingSyncs int `json:"ring_syncs"`
 	// SyncOpenLogs counts log files held open with O_SYNC or O_DSYNC, where
 	// every write is a sync and no system call shows it.
 	SyncOpenLogs int `json:"sync_open_logs"`
@@ -300,6 +312,9 @@ func (s *server) checkDurability(log *regexp.Regexp, n int, write func(i int) er
 	if err := tracer.Start(); err != nil {
 		return check, fmt.Errorf("strace: %w", err)
 	}
+	if err := traceRing("1"); err != nil {
+		return check, err
+	}
 	time.Sleep(3 * time.Second) // attaching to every thread takes a moment
 	var err error
 	for i := 0; i < n && err == nil; i++ {
@@ -310,6 +325,14 @@ func (s *server) checkDurability(log *regexp.Regexp, n int, write func(i int) er
 	if err != nil {
 		return check, err
 	}
+	if err := traceRing("0"); err != nil {
+		return check, err
+	}
+	ring, err := os.ReadFile(tracefs + "/trace")
+	if err != nil {
+		return check, err
+	}
+	check.RingSyncs = strings.Count(string(ring), "io_uring_submit_req:")
 	raw, err := os.ReadFile(trace)
 	if err != nil {
 		return check, err
@@ -340,12 +363,36 @@ func (s *server) checkDurability(log *regexp.Regexp, n int, write func(i int) er
 	switch {
 	case check.LogSyncs >= n:
 		check.Evidence = "the log was synced at least once per write"
+	case check.RingSyncs >= n:
+		check.Evidence = "the server synced at least once per write, through io_uring"
 	case check.SyncOpenLogs > 0:
 		check.Evidence = "the log is open with O_DSYNC, so its writes are durable; whether they precede the acknowledgement rests on the configuration"
 	default:
 		check.Evidence = "writes were acknowledged without a log sync each"
 	}
 	return check, nil
+}
+
+const tracefs = "/sys/kernel/tracing"
+
+// traceRing turns kernel tracing of io_uring sync requests on ("1") or off.
+func traceRing(state string) error {
+	const event = tracefs + "/events/io_uring/io_uring_submit_req"
+	if _, err := os.Stat(event); err != nil {
+		if err := unix.Mount("nodev", tracefs, "tracefs", 0, ""); err != nil {
+			return fmt.Errorf("mount tracefs: %w", err)
+		}
+	}
+	if state == "1" {
+		const fsync = 3 // IORING_OP_FSYNC, which also carries fdatasync
+		if err := os.WriteFile(event+"/filter", fmt.Appendf(nil, "opcode == %d", fsync), 0); err != nil {
+			return err
+		}
+		if err := os.WriteFile(tracefs+"/trace", nil, 0); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(event+"/enable", []byte(state), 0)
 }
 
 // Machine describes the host, so results from different hosts are not mixed.

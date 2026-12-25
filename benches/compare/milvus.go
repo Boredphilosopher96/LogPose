@@ -277,22 +277,25 @@ func (m *milvus) SettleVectors(ctx context.Context) error {
 // Efforts are ef for the graph indexes and nprobe for IVF.
 func (m *milvus) Efforts() []int {
 	if m.indexType == "IVF_RABITQ" {
-		return []int{8, 16, 32, 64, 128, 256}
+		return []int{8, 16, 32, 64, 128, 256, 512, 1024}
 	}
 	return []int{10, 16, 24, 40, 64, 100, 160, 250, 400}
 }
 
 func (m *milvus) Search(ctx context.Context, query []float32, k, effort int, filter *Filter) ([]int64, error) {
-	knob := "ef"
-	if m.indexType == "IVF_RABITQ" {
-		knob = "nprobe"
+	params := index.NewCustomAnnParam()
+	switch m.indexType {
+	case "IVF_RABITQ":
+		params.WithExtraParam("nprobe", effort)
+		params.WithExtraParam("refine_k", 4)
+	case "HNSW_SQ":
+		params.WithExtraParam("ef", effort)
+		params.WithExtraParam("refine_k", 4)
+	default:
+		params.WithExtraParam("ef", effort)
 	}
 	option := milvusclient.NewSearchOption("vectors", k, []entity.Vector{entity.FloatVector(query)}).
-		WithANNSField("embedding").WithConsistencyLevel(m.consistency()).
-		WithSearchParam(knob, fmt.Sprint(effort))
-	if m.indexType == "IVF_RABITQ" || m.indexType == "HNSW_SQ" {
-		option = option.WithSearchParam("refine_k", "4")
-	}
+		WithANNSField("embedding").WithConsistencyLevel(m.consistency()).WithAnnParam(params)
 	if filter != nil {
 		option = option.WithFilter(fmt.Sprintf("%s < %d", filter.Field, filter.Below))
 	}
