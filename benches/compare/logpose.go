@@ -1,26 +1,31 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/bytedance/sonic"
+	"github.com/valyala/fasthttp"
 )
 
 // logPose drives LogPose over HTTP. It has one mode: a write is on disk, and
 // visible to every later read, when its reply arrives.
-type logPose struct{ client *http.Client }
+//
+// Go's own HTTP client and JSON decoder use more CPU per request than the
+// server does, so this uses faster ones to keep the client from being the limit.
+type logPose struct{ client *fasthttp.HostClient }
 
 func (l *logPose) Open(ctx context.Context) error {
-	l.client = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 512}, Timeout: 30 * time.Second}
+	l.client = &fasthttp.HostClient{
+		Addr: "127.0.0.1:7700", MaxConns: 512, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second,
+	}
 	return waitFor(ctx, time.Minute, func() error { return l.call(ctx, http.MethodGet, "/health", nil, nil) })
 }
 
@@ -60,37 +65,37 @@ func logPoseArgs(_ Durability, memoryMB int, _ string) ([]string, []string, erro
 }
 
 func (l *logPose) call(ctx context.Context, method, path string, body, reply any) error {
-	var raw []byte
+	req, resp := fasthttp.AcquireRequest(), fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseRequest(req)
+	defer fasthttp.ReleaseResponse(resp)
+	req.Header.SetMethod(method)
+	req.SetRequestURI("http://" + l.client.Addr + path)
 	if body != nil {
-		var err error
-		if raw, err = json.Marshal(body); err != nil {
+		raw, err := sonic.Marshal(body)
+		if err != nil {
 			return err
 		}
+		req.SetBodyRaw(raw)
 	}
 	for {
-		req, err := http.NewRequestWithContext(ctx, method, "http://127.0.0.1:7700"+path, bytes.NewReader(raw))
-		if err != nil {
+		if err := l.client.Do(req, resp); err != nil {
 			return err
 		}
-		resp, err := l.client.Do(req)
-		if err != nil {
-			return err
-		}
-		answer, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		switch {
-		case err != nil:
-			return err
-		case resp.StatusCode == http.StatusServiceUnavailable:
+		switch code := resp.StatusCode(); {
+		case code == fasthttp.StatusServiceUnavailable:
 			// Writes outran flushes. The wait counts as latency.
-			time.Sleep(5 * time.Millisecond)
-			continue
-		case resp.StatusCode >= 300:
-			return fmt.Errorf("%s: %s", path, answer)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
+		case code >= 300:
+			return fmt.Errorf("%s: %s", path, resp.Body())
 		case reply == nil:
 			return nil
+		default:
+			return sonic.Unmarshal(resp.Body(), reply)
 		}
-		return json.Unmarshal(answer, reply)
 	}
 }
 
