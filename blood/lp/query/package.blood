@@ -8,7 +8,6 @@ Package {
         Dep { name: "lp.kern" }
         Dep { name: "lp.quant" }
         Dep { name: "lp.router" }
-        Dep { name: "lp.oindex" }
         Dep { name: "lp.tindex" }
         Dep { name: "lp.unit" }
         Dep { name: "lp.collection" }
