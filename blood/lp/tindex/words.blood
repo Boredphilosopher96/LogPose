@@ -1,0 +1,120 @@
+/// The word splitter. Its output is part of the file format: a change here needs every index rebuilt.
+namespace lp.tindex
+
+/// The longest term in bytes. A longer run of letters is cut into pieces of this size or a little less.
+priv const WORD_BYTES: u64 = 256
+
+/// Splits text into terms: Unicode words, case folded. The same function serves writes and queries.
+///
+/// - A word is a run of letters, digits and `_`, with the marks that attach to them.
+/// - An apostrophe between letters stays (`don't`), written `'` whichever form the text uses.
+/// - `.` and `,` between digits stay (`3.14`).
+/// - Han, Hiragana, Thai, Lao, Khmer and Myanmar text has no spaces, so each character is a word.
+///
+/// Text is not normalized: a precomposed letter and the same letter with a separate accent differ.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    each_word(text) { w => out.push(std.bytes.to_str(w) ?? "") }
+    out
+}
+
+/// Calls `each` with the UTF-8 bytes of every word of `text`, in order. Reuses one buffer.
+pub fn each_word(text: str, each: ([u8]) -> ()) {
+    let bytes: [u8] = text
+    let word = std.bytes.Bytes.new()
+    let at: u64 = 0
+    // What the last character of `word` was.
+    let last = Class.Other
+    while at < bytes.len {
+        // Nearly all text is runs of these.
+        let end = at
+        while end < bytes.len && PLAIN[bytes[end].to_u64()] != 0 { end += 1 }
+        // A mark may follow, and it belongs to the last letter.
+        if end > at && end < bytes.len && bytes[end] >= 128 { end -= 1 }
+        if end > at {
+            if last is .Alone || word.len() + (end - at) > WORD_BYTES { flush(mut word, each) }
+            end = std.num.min(end, at + WORD_BYTES)
+            for i in at..end { word.push_byte(PLAIN[bytes[i].to_u64()]) }
+            last = ascii_class(bytes[end - 1])
+            at = end
+            continue
+        }
+        let (class, next, c) = next_char(text, bytes, at)
+        match class {
+            .Other => {
+                // A joiner stays only between two characters of its own kind.
+                let after = if next < bytes.len { next_char(text, bytes, next).0 } else { Class.Other }
+                let apostrophe = (c == 0x27 || c == 0x2019) && last is .Letter && after is .Letter
+                let point = (c == 0x2e || c == 0x2c) && last is .Digit && after is .Digit
+                if apostrophe || point { word.push_byte(if apostrophe { 0x27 } else { c.to_u8() }) } else { flush(mut word, each) }
+            },
+            .Alone => {
+                flush(mut word, each)
+                push_folded(mut word, text, at, next)
+                flush(mut word, each)
+            },
+            _ => {
+                if word.len() + (next - at) > WORD_BYTES { flush(mut word, each) }
+                push_folded(mut word, text, at, next)
+            },
+        }
+        last = class
+        at = next
+    }
+    flush(mut word, each)
+}
+@inline priv fn flush(mut word: std.bytes.Bytes, each: ([u8]) -> ()) {
+    if !word.is_empty() {
+        each(word)
+        word.clear()
+    }
+}
+/// The folded byte of an ASCII letter, digit or `_`, and 0 for every other byte.
+priv const PLAIN: [u8; 256] = plain_table()
+priv fn plain_table() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for b in 0..128u8 {
+        if !(ascii_class(b) is .Other) { t[b.to_u64()] = if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+    }
+    t
+}
+
+@derive(Copy, Eq) priv enum Class { Other, Letter, Digit, Alone }
+
+/// The class, end and first scalar of the character at `at`. Marks belong to the letter before them.
+@inline priv fn next_char(text: str, bytes: [u8], at: u64) -> (Class, u64, u32) {
+    let b = bytes[at]
+    if b < 128 && (at + 1 == bytes.len || bytes[at + 1] < 128) { return (ascii_class(b), at + 1, b.to_u32()) }
+    wide_char(text, at)
+}
+@inline priv fn ascii_class(b: u8) -> Class {
+    let lower = b | 32
+    if (lower >= 'a' && lower <= 'z') || b == '_' { .Letter } else if b >= '0' && b <= '9' { .Digit } else { .Other }
+}
+priv fn wide_char(text: str, at: u64) -> (Class, u64, u32) {
+    let d = std.text.decode_char(text, at)
+    let c: u32 = d.c
+    let class = if d.c < 128 { ascii_class(d.c.to_u8()) }
+        else if !std.text.is_alphanumeric(d.c) { Class.Other }
+        else if is_unspaced(d.c) { Class.Alone }
+        else if std.text.is_alphabetic(d.c) { Class.Letter }
+        else { Class.Digit }
+    if class is .Other { return (class, at + d.len, c) }
+    let end = std.text.next_grapheme(text, at)
+    // A letter can carry any number of marks. Past this many bytes they are dropped.
+    (class, if end - at > WORD_BYTES { text.floor_char_boundary(at + WORD_BYTES) } else { end }, c)
+}
+/// Letters of scripts written without spaces between words.
+priv fn is_unspaced(c: u32) -> bool {
+    (c >= 0x3400 && c <= 0x9fff) || (c >= 0x3005 && c <= 0x3007) || (c >= 0x3021 && c <= 0x3029) || (c >= 0x3041 && c <= 0x309f)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x3ffff)
+        || (c >= 0x0e00 && c <= 0x0eff) || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1780 && c <= 0x17ff)
+}
+priv fn push_folded(mut word: std.bytes.Bytes, text: str, at: u64, end: u64) {
+    let i = at
+    while i < end {
+        let d = std.text.decode_char(text, i)
+        word.push_scalar(std.text.fold_char(d.c))
+        i += d.len
+    }
+}

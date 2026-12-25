@@ -1,0 +1,76 @@
+/// Joins scored indexes without going back to the text.
+namespace lp.tindex
+
+/// An index and where its rows go: `to[row]` is the new row, or `u32` max for a row that is dropped.
+@derive(Copy) pub struct Part { pub index: [u8], pub to: [u32] }
+
+/// Appends the index of the rows that `parts` keep. It has the same bytes as one built from those rows.
+/// No two rows may go to the same place, and every place is below `unit_rows`.
+pub fn merge(parts: [Part], unit_rows: u32, mut out: std.bytes.Bytes) fails { lp.types.Error } {
+    let heads: Vec<Head> = []
+    // The next term of each part.
+    let at: Vec<u64> = []
+    let lengths: Vec<u32> = []
+    for p in 0..parts.len {
+        let h = open(parts[p].index)?
+        if h.rows.to_u64() != parts[p].to.len { fail .Invalid { why: "the row map is for another unit" } }
+        if h.words && lengths.is_empty() { lengths = Vec.filled<u32>(unit_rows.to_u64(), 0u32) }
+        if h.words { for r in 0..h.rows.to_u64() {
+            let row = parts[p].to[r]
+            if row != std.u32.MAX { lengths[row.to_u64()] = std.bytes.load_u32_le(parts[p].index, HEADER + r * 4) }
+        } }
+        at.push(terms_at(h))
+        heads.push(h)
+    }
+    let b = Builder.new(lengths, unit_rows, mut out)
+    let term = std.bytes.Bytes.new()
+    let started = false
+    // New row in the high half, weight in the low half.
+    let found: Vec<u64> = []
+    loop {
+        let least: Option<u64> = .None
+        for p in 0..parts.len {
+            if at[p] == heads[p].dir { continue }
+            let mine = term_at(parts[p].index, heads[p], at[p])?
+            if least is .Some(l) && std.slice.cmp(mine, term_at(parts[l].index, heads[l], at[l])?) != .Less { continue }
+            least = .Some(p)
+        }
+        let .Some(l) = least else { break }
+        let next = term_at(parts[l].index, heads[l], at[l])?
+        if started && std.slice.cmp(term.view_of(), next) != .Less { fail corrupt("term order") }
+        started = true
+        term.clear()
+        term.push_bytes(next)
+
+        found.clear()
+        for p in 0..parts.len {
+            if at[p] == heads[p].dir || !std.bytes.eq(term_at(parts[p].index, heads[p], at[p])?, term) { continue }
+            let f = read_term(parts[p].index, heads[p], at[p], term.len())?
+            read_rows(parts[p].index, heads[p], f, parts[p].to, mut found)?
+            at[p] = f.posts + f.bytes
+        }
+        found.sort()
+        for i in 0..found.len() {
+            let row = (found[i] >> 32).to_u32()
+            let weight = std.f32.from_bits(low_half(found[i]))
+            if (i > 0 && (found[i - 1] >> 32).to_u32() == row) || !weight.is_finite() || weight == 0.0 || (b.words && weight < 0.0) { fail corrupt("weights") }
+            b.add(term, row, weight, mut out)
+        }
+    }
+    Builder.finish(move b, mut out)
+}
+
+/// Appends the kept postings of a term.
+priv fn read_rows(index: [u8], h: Head, f: Found, to: [u32], mut found: Vec<u64>) fails { lp.types.Error } {
+    each_entry(index, h, f) { first, e =>
+        let bits = e.rows
+        let i: u64 = 0
+        while bits != 0 {
+            let row = to[first + bits.trailing_zeros()]
+            bits = bits & (bits - 1)
+            let weight = if e.wide { std.bytes.load_u32_le(index, e.weights + i * 4) } else { index[e.weights + i].to_f32().to_bits() }
+            if row != std.u32.MAX { found.push(row.to_u64() << 32 | weight.to_u64()) }
+            i += 1
+        }
+    }?
+}
