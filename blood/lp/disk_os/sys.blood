@@ -19,6 +19,7 @@ pub shareable extern service Sys {
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32 = "posix_fadvise";
     fn statx(fd: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statx";
     fn flock(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "flock";
     fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
@@ -100,9 +101,9 @@ priv fn close_lane(l: Lane) needs { Sys } {
     let _ = Sys.close(l.fd)
 }
 
-/// Adds a request for `len` bytes of buffer, which the caller has checked are free.
-priv fn push(mut l: Lane, f: Open, off: u64, len: u64, need: u64) {
-    l.pieces.push(Piece { fd: f.direct, plain: f.plain, off, buf: l.buf + l.used, len, need, file: f.n })
+/// Adds a request for `len` bytes of buffer, which the caller has checked are free. `fd` is one of `f`'s two.
+priv fn push(mut l: Lane, f: Open, fd: i32, off: u64, len: u64, need: u64) {
+    l.pieces.push(Piece { fd, plain: f.plain, off, buf: l.buf + l.used, len, need, file: f.n })
     l.used += len
 }
 priv fn fits(l: Lane, len: u64) -> bool { l.pieces.len() < DEPTH.to_u64() && l.used + len <= LANE }
