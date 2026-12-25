@@ -15,9 +15,15 @@
 /// squared L2 distance of unit vectors, and vectors are scaled to unit length here.
 namespace lp.quant
 
-/// Fixed per vector field when the field is created. `ext_bits` is 0 to 7 extra bits per dimension.
+/// Fixed per vector field when the field is created. `ext_bits` is 0 to 7 extra bits per dimension;
+/// past 5 the 8-bit query limits what they add.
+///
+/// The query is rounded to 8 bits as a whole, not relative to each centroid. So estimates get coarser
+/// when the data sits far from the origin: they hold while `|q|` is within 5 times `|q - centroid|`.
 @derive(Copy, Eq, Show) pub struct Spec { pub dim: u32, pub metric: lp.types.Metric, pub seed: u64, pub ext_bits: u8 = 4 }
 
+/// The widest vector. Beyond it the lookup table has too few steps to be useful.
+pub const MAX_DIM: u32 = 16384
 /// Standard errors a lower bound leaves below the estimate. 3.3 is one row in 2,000.
 priv const ERRORS: f32 = 3.3
 /// Rotation rounds. Each mixes every dimension with at least half of the others.
@@ -35,8 +41,10 @@ pub fn exact(metric: lp.types.Metric, a: [f32], b: [f32]) -> f32 requires a.len 
         .L2 => lp.kern.l2(a, b)
         .Dot => 0.0 - lp.kern.dot(a, b)
         .Cosine => {
-            let size = (lp.kern.dot(a, a) * lp.kern.dot(b, b)).sqrt()
-            if size > 0.0 { 1.0 - lp.kern.dot(a, b) / size } else { 1.0 }
+            // One root at a time: the product of two squared lengths can overflow.
+            let x = lp.kern.dot(a, a).sqrt()
+            let y = lp.kern.dot(b, b).sqrt()
+            if x > 0.0 && y > 0.0 { 1.0 - lp.kern.dot(a, b) / x / y } else { 1.0 }
         }
     }
 }
@@ -106,12 +114,13 @@ priv fn rotate(t: Rotation, mut x: [f32]) requires x.len == t.dim {
     }
 }
 
-/// Copies `v` over `out`, at unit length when the metric is cosine.
-priv fn load(metric: lp.types.Metric, v: [f32], mut out: Vec<f32>) {
+/// Copies `v` over `out`, at unit length when the metric is cosine. False for a zero cosine vector.
+priv fn load(metric: lp.types.Metric, v: [f32], mut out: Vec<f32>) -> bool {
     let size = if metric is .Cosine { lp.kern.dot(v, v).sqrt() } else { 1.0 }
     let by = if size > 0.0 { 1.0 / size } else { 0.0 }
     out.clear()
     for x in v { out.push(x * by) }
+    size > 0.0
 }
 
 /// The best step of a uniform quantizer with `2 << ext_bits` levels for a normal variable, in standard
@@ -120,8 +129,10 @@ priv const STEPS: [f32; 8] = [1.596, 0.9957, 0.5860, 0.3352, 0.1881, 0.1041, 0.0
 
 /// Encodes `rows * dim` floats against one centroid. Appends whole 32-row blocks to `near` (the last
 /// is padded) and `rows` extended codes to `ext`. For cosine the centroid belongs near unit vectors.
+/// Squared lengths must be finite. To add rows to a node that already has some, encode them into
+/// buffers of their own and `copy_row` them over.
 pub fn encode(s: Spec, centroid: [f32], vectors: [f32], mut near: std.bytes.Bytes, mut ext: std.bytes.Bytes)
-    requires centroid.len == s.dim.to_u64() && s.dim > 0 && s.ext_bits < 8 && vectors.len % s.dim.to_u64() == 0
+    requires centroid.len == s.dim.to_u64() && s.dim > 0 && s.dim <= MAX_DIM && s.ext_bits < 8 && vectors.len % s.dim.to_u64() == 0
 {
     let dim = s.dim.to_u64()
     let rows = vectors.len / dim
@@ -137,18 +148,20 @@ pub fn encode(s: Spec, centroid: [f32], vectors: [f32], mut near: std.bytes.Byte
     while row < rows {
         let at = row % 32
         if at == 0 { for b in mut block { b = 0 } }
-        load(s.metric, vectors[row * dim..(row + 1) * dim], mut v)
+        // Half the squared distance from a unit query to a zero vector is 0.5, and its cosine distance is 1.
+        let more = if load(s.metric, vectors[row * dim..(row + 1) * dim], mut v) { 0.0 } else { 0.5 }
         r.clear()
         for i in 0..dim { r.push(v[i] - centroid[i]) }
         rotate(turn, mut r)
-        encode_row(s, c, r, at, codes, mut block, mut small, mut ext)
+        encode_row(s, c, r, more, at, codes, mut block, mut small, mut ext)
         row += 1
         if at == 31 || row == rows { near.push_bytes(block) }
     }
 }
 
-/// Encodes one rotated residual `r` as row `at` of `block`, and appends its extended code.
-priv fn encode_row(s: Spec, c: [f32], r: [f32], at: u64, codes: u64, mut block: Vec<u8>, mut small: Vec<u8>, mut ext: std.bytes.Bytes) {
+/// Encodes one rotated residual `r` as row `at` of `block`, and appends its extended code. `more` is
+/// added to every distance of the row.
+priv fn encode_row(s: Spec, c: [f32], r: [f32], more: f32, at: u64, codes: u64, mut block: Vec<u8>, mut small: Vec<u8>, mut ext: std.bytes.Bytes) {
     let dim = s.dim.to_u64()
     let sum = std.simd.f32x8.splat(0.0)
     let i: u64 = 0
@@ -177,13 +190,14 @@ priv fn encode_row(s: Spec, c: [f32], r: [f32], at: u64, codes: u64, mut block: 
     let k = if l1 > 0.0 { square / l1 } else { 0.0 }
     // `f` is the cosine between `r` and its signs. What it misses is spread evenly over the other
     // `dim - 1` directions, which gives the standard error.
-    let f2 = if square > 0.0 { l1 * l1 / (square * dim.to_f32()) } else { 1.0 }
-    let err = (square * std.f32.max(0.0, 1.0 - f2) / (f2 * std.num.max(dim, 2).to_f32() - f2)).sqrt()
+    let size = square.sqrt()
+    let f = if size > 0.0 { l1 / size / dim.to_f32().sqrt() } else { 1.0 }
+    let err = size / f * (std.f32.max(0.0, 1.0 - f * f) / std.num.max(dim - 1, 1).to_f32()).sqrt()
     let (add, scale, wide) = factors(s.metric, square, rc, k, sc)
-    std.bytes.store_u32_le_slice(mut block, codes + 4 * at, add.to_bits())
+    std.bytes.store_u32_le_slice(mut block, codes + 4 * at, (add + more).to_bits())
     std.bytes.store_u32_le_slice(mut block, codes + 128 + 4 * at, scale.to_bits())
     std.bytes.store_u32_le_slice(mut block, codes + 256 + 4 * at, (err * wide).to_bits())
-    encode_ext(s, c, r, square, rc, mut small, mut ext)
+    encode_ext(s, c, r, more, square, rc, mut small, mut ext)
 }
 
 /// `add`, `scale` and the factor on the error, for an estimate `r . x = k * (code . x)`.
@@ -197,7 +211,7 @@ priv fn factors(metric: lp.types.Metric, square: f32, rc: f32, k: f32, code_c: f
 
 /// The extended code: the bits below the sign of a `1 + ext_bits` bit number per dimension. That
 /// number counts steps, and `number - half` is the quantized coordinate.
-priv fn encode_ext(s: Spec, c: [f32], r: [f32], square: f32, rc: f32, mut small: Vec<u8>, mut ext: std.bytes.Bytes) {
+priv fn encode_ext(s: Spec, c: [f32], r: [f32], more: f32, square: f32, rc: f32, mut small: Vec<u8>, mut ext: std.bytes.Bytes) {
     let dim = s.dim.to_u64()
     let bits = s.ext_bits.to_u64()
     let top = (1u32 << s.ext_bits.to_u32()) - 1
@@ -219,7 +233,7 @@ priv fn encode_ext(s: Spec, c: [f32], r: [f32], square: f32, rc: f32, mut small:
     }
     pack(small, bits, mut ext)
     let (add, scale, _) = factors(s.metric, square, rc, if xr > 0.0 { square / xr } else { 0.0 }, xc)
-    ext.push_u32_le(add.to_bits())
+    ext.push_u32_le((add + more).to_bits())
     ext.push_u32_le(scale.to_bits())
 }
 
@@ -324,7 +338,7 @@ pub struct Query {
     priv base: f32, priv away: f32,
 }
 
-pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() && s.ext_bits < 8 {
+pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() && s.dim > 0 && s.dim <= MAX_DIM && s.ext_bits < 8 {
     let made = Query {
         spec: s, turn: rotation(s), plain: [], rotated: [], lut: Vec.filled(lp.kern.block_bytes(s.dim), 0),
         step: 0.0, zero: 0.0, slack: 0.0, small: [], small_step: 0.0, ext_step: 0.0, ext_zero: 0.0, base: 0.0, away: 0.0,
@@ -335,7 +349,7 @@ pub fn Query.new(s: Spec, q: [f32]) -> Query requires q.len == s.dim.to_u64() &&
 
 /// Replaces the vector. Aim again before scanning.
 pub fn Query.set(mut q: Query, v: [f32]) requires v.len == q.spec.dim.to_u64() {
-    load(q.spec.metric, v, mut q.plain)
+    let _ = load(q.spec.metric, v, mut q.plain)
     q.rotated.clear()
     for x in q.plain { q.rotated.push(x) }
     rotate(q.turn, mut q.rotated)
@@ -418,7 +432,7 @@ priv fn after(a: Hit, b: Hit) -> bool {
 }
 
 /// The best `k` hits seen, as a heap with the worst first. `bound()` is the k-th distance, or infinity
-/// while fewer than `k` are held.
+/// while fewer than `k` are held. Smaller is better, so offer a score negated.
 pub struct TopK { priv k: u32, priv hits: Vec<Hit> }
 pub fn TopK.new(k: u32) -> TopK requires k > 0 { TopK { k, hits: Vec.with_capacity(std.num.min(k, 65536).to_u64()) } }
 @inline
@@ -472,7 +486,7 @@ priv fn floats8(sums: [u16; 32], at: u64) -> simd<f32, 8> {
 
 /// Scores the rows of one block whose bit is set in `mask`. A row whose error-bounded lower estimate
 /// is at or past `top.bound()` is dropped; the rest are refined with their extended code and offered.
-/// Returns how many rows it refined.
+/// Returns how many rows it refined. Bits of padding rows, past the node's last row, must be clear.
 ///
 /// `near` starts at the block and `ext` at the block's first row. Both may run on to the end of the
 /// node, which will let the scan load later blocks into cache ahead of their turn.
@@ -490,7 +504,7 @@ pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, first_r
     let away = std.simd.f32x8.splat(q.away)
     let bound = std.simd.f32x8.splat(top.bound())
     let least: [f32; 32] = [0.0; 32]
-    let live: u32 = 0
+    let drop: u32 = 0
     let i: u64 = 0
     while i < 32 {
         let x = floats8(sums, i).fma(step, zero)
@@ -498,11 +512,12 @@ pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, first_r
         let scale = std.simd.f32x8.load(near, codes + 128 + 4 * i)
         let err = std.simd.f32x8.load(near, codes + 256 + 4 * i)
         let low = base + add + x * scale - err * away
-        live = live | ((low < bound).bitmask() << i.to_u32())
+        drop = drop | ((low >= bound).bitmask() << i.to_u32())
         low.store_slice(mut least, i)
         i += 8
     }
-    live = live & mask
+    // An open heap takes every row, even one at infinity.
+    let live = if top.hits.len() < top.k.to_u64() { mask } else { mask & ~drop }
     let bits = q.spec.ext_bits.to_u64()
     let each = q.spec.ext_bytes()
     let refined: u32 = 0
@@ -510,7 +525,7 @@ pub fn scan_block(q: Query, near: [u8], ext: [u8], mask: u32, unit: u32, first_r
         let r = live.trailing_zeros().to_u64()
         live = live & (live - 1)
         // The bound may have dropped since the block was scored.
-        if !(least[r] < top.bound()) { continue }
+        if top.hits.len() == top.k.to_u64() && least[r] >= top.bound() { continue }
         refined += 1
         let sum = sums[r].to_f32()
         let dist = if bits == 0 {

@@ -71,6 +71,7 @@ test "the rotation keeps lengths and angles" (seed: u64) {
 test "scan_block agrees with its twin for every metric and width" (seed: u64) {
     let r = std.rand.seeded(seed)
     let dim: u32 = [1u32, 5, 64, 100, 127, 130, 384, 768][seed]
+    let n = dim.to_u64()
     for metric: lp.types.Metric in METRICS {
         for bits: u8 in 0u8..8 {
             let s = Spec { dim, metric, seed, ext_bits: bits }
@@ -85,13 +86,23 @@ test "scan_block agrees with its twin for every metric and width" (seed: u64) {
             let top = TopK.new(40)
             assert scan_block(q, near, ext, 0xffff_ffff, 7, 100, mut top) == 32
             assert scan_block(q, near.view_of()[s.near_block()..], ext.view_of()[32 * s.ext_bytes()..], 0xff, 7, 132, mut top) == 8
-            let size = lp.kern.dot(q.plain, q.plain) + lp.kern.dot(c, c) + 1.0
             for h in top.sorted() {
                 assert h.unit == 7 && !h.exact
                 let (first, _, second) = slow(q, near, ext, (h.row - 100).to_u64())
                 let want = if bits == 0 { first } else { second }
-                // The tables round the query to 8 bits.
-                assert (h.dist - want).abs() <= 0.02 * size
+                // Six standard errors of rounding the query: a table entry per 4 dimensions, times the
+                // weight of the sign bit, and a signed byte per dimension, times a code below 2^bits.
+                let levels = (1u32 << bits.to_u32()).to_f32()
+                let row = (h.row - 100).to_u64()
+                let (scale, table) = if bits == 0 {
+                    (f32_at(near, row / 32 * s.near_block() + lp.kern.block_bytes(dim) + 128 + 4 * (row % 32)), q.step)
+                } else {
+                    (f32_at(ext, (row + 1) * s.ext_bytes() - 4), q.ext_step)
+                }
+                let a = table * ((n + 3) / 4).to_f32().sqrt()
+                let b = if bits == 0 { 0.0 } else { q.small_step * levels * n.to_f32().sqrt() }
+                let room = 6.0 * scale.abs() * ((a * a + b * b) / 12.0).sqrt()
+                assert (h.dist - want).abs() <= room + 1e-4 * (1.0 + h.dist.abs() + q.base.abs())
             }
         }
     }
@@ -145,6 +156,75 @@ test "the lower bound fails for fewer than 1 row in 1,000" {
             assert bad < 33
         }
     }
+}
+
+/// Ten tight groups of 320 rows, one query near the first. Returns rows refined and top-10 rows lost,
+/// with the data moved `shift` from the origin and multiplied by `size`.
+priv fn groups(shift: f32, size: f32) -> (u32, u64) {
+    let r = std.rand.seeded(21)
+    let n: u64 = 256
+    let s = Spec { dim: 256, metric: .L2, seed: 3 }
+    let c = Vec.filled<f32>(n, shift)
+    let v: Vec<f32> = []
+    let given: Vec<f32> = []
+    for g in 0..10u64 {
+        let at = cloud(mut r, 256, 1, c)
+        for x in cloud(mut r, 256, 320, []) { v.push(0.3 * x + at[v.len() % n]) }
+        if g == 0 { for x in cloud(mut r, 256, 1, []) { given.push(0.3 * x + at[given.len()]) } }
+    }
+    for x in mut v { x = x * size }
+    for x in mut given { x = x * size }
+    for x in mut c { x = x * size }
+    let near = std.bytes.Bytes.new()
+    let ext = std.bytes.Bytes.new()
+    encode(s, c, v, mut near, mut ext)
+    let q = Query.new(s, given)
+    Query.aim(mut q, c)
+    let pool = TopK.new(30)
+    let truth = TopK.new(10)
+    let refined: u32 = 0
+    for b in 0..100u64 { refined += scan_block(q, near.view_of()[b * s.near_block()..], ext.view_of()[b * 32 * s.ext_bytes()..], 0xffff_ffff, 0, (32 * b).to_u32(), mut pool) }
+    for i in 0..3200u64 { truth.offer(Hit { dist: exact(.L2, given, row_of(v, n, i)), unit: 0, row: i.to_u32(), exact: true }) }
+    let lost: u64 = 0
+    for h in truth.hits() { if !pool.hits().any({ p => p.row == h.row }) { lost += 1 } }
+    (refined, lost)
+}
+
+test "a scan prunes most rows and loses none, at any scale and near any origin" {
+    for (shift, size) in [(0.0f32, 1.0f32), (0.0, 1e-10), (0.0, 1e15), (3.0, 1.0), (5.0, 1.0)] {
+        let (refined, lost) = groups(shift, size)
+        assert lost == 0
+        // The query's own group is a tenth of the rows.
+        assert refined < 800
+    }
+}
+
+test "each extra bit brings estimates closer to the exact distance" {
+    let r = std.rand.seeded(8)
+    let last = std.f32.INFINITY
+    let v = cloud(mut r, 768, 1024, [])
+    let zero = Vec.filled<f32>(768, 0.0)
+    let given = cloud(mut r, 768, 1, [])
+    for bits: u8 in 0u8..7 {
+        let s = Spec { dim: 768, metric: .L2, seed: 4, ext_bits: bits }
+        let near = std.bytes.Bytes.new()
+        let ext = std.bytes.Bytes.new()
+        encode(s, zero, v, mut near, mut ext)
+        let q = Query.new(s, given)
+        Query.aim(mut q, zero)
+        let top = TopK.new(1024)
+        for b in 0..32u64 { let _ = scan_block(q, near.view_of()[b * s.near_block()..], ext.view_of()[b * 32 * s.ext_bytes()..], 0xffff_ffff, 0, (32 * b).to_u32(), mut top) }
+        let sum = 0.0f32
+        for h in top.hits() {
+            let d = h.dist - exact(.L2, given, row_of(v, 768, h.row.to_u64()))
+            sum += d * d
+        }
+        let rms = (sum / 1024.0).sqrt()
+        assert rms < 0.8 * last
+        last = rms
+    }
+    // Distances are near 1,536 and spread by 78.
+    assert last < 2.0
 }
 
 test "scanning everything and ranking a small pool exactly gives the true top 10" {
@@ -236,10 +316,36 @@ test "vectors equal to the centroid, zero vectors and zero queries give finite d
         }
         let q = Query.new(s, c)
         Query.aim(mut q, c)
+        let both = TopK.new(2)
+        let _ = scan_block(q, near, ext, 3, 0, 0, mut both)
+        for h in both.hits() { assert (h.dist - exact(metric, c, row_of(v, 70, h.row.to_u64()))).abs() < 5e-3 }
+        let q = Query.new(s, c)
+        Query.aim(mut q, c)
         let top = TopK.new(1)
         let _ = scan_block(q, near, ext, 3, 0, 0, mut top)
         assert top.hits()[0].row == 0 && (top.hits()[0].dist - exact(metric, c, c)).abs() < 1e-5
     }
+}
+
+test "cosine is right for long and short vectors" {
+    let a: Vec<f32> = [3e15, 4e15]
+    let b: Vec<f32> = [4e-15, 3e-15]
+    assert (exact(.Cosine, a, b) - 0.04).abs() < 1e-6
+}
+
+test "the widest vectors work" {
+    let r = std.rand.seeded(1)
+    let s = Spec { dim: MAX_DIM, metric: .Cosine, seed: 1 }
+    let zero = Vec.filled<f32>(MAX_DIM.to_u64(), 0.0)
+    let v = cloud(mut r, MAX_DIM, 32, [])
+    let near = std.bytes.Bytes.new()
+    let ext = std.bytes.Bytes.new()
+    encode(s, zero, v, mut near, mut ext)
+    let q = Query.new(s, row_of(v, MAX_DIM.to_u64(), 5))
+    Query.aim(mut q, zero)
+    let top = TopK.new(1)
+    let _ = scan_block(q, near, ext, 0xffff_ffff, 0, 0, mut top)
+    assert top.hits()[0].row == 5 && top.hits()[0].dist.abs() < 0.03
 }
 
 test "TopK keeps the best k in any order of offers" (seed: u64) {
