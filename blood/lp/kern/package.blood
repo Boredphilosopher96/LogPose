@@ -2,6 +2,7 @@
 Package {
     name: "lp.kern"
     caps: []
+    ffi: Ffi { symbols: ["llvm.prefetch.p0"] }
     deps: [
     ]
 }

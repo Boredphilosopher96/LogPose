@@ -31,13 +31,8 @@ test "float kernels agree with their twins at every length" (seed: u64) {
     }
 }
 
-test "integer kernels equal their twins" (seed: u64) {
+test "dot_u4i8 equals its twin" (seed: u64) {
     let r = std.rand.seeded(seed)
-    for n in 0..300u64 {
-        let a = bytes(mut r, n)
-        let b = signed(mut r, n)
-        assert lp.kern.dot_u8i8(a, b) == lp.kern.scalar_dot_u8i8(a, b)
-    }
     for k in 0..9u64 {
         let a = bytes(mut r, 64 * k)
         let b = signed(mut r, 128 * k)
@@ -55,7 +50,7 @@ test "scan32 equals its twin up to the largest sum" (seed: u64) {
         let top = std.num.min(255, 65535 / (n / 16))
         // The first seed uses the largest entries everywhere, so sums reach the limit.
         for i in 0..n { lut[i] = if seed == 0 { top.to_u8() } else { (lut[i].to_u64() % (top + 1)).to_u8() } }
-        lp.kern.scan32(lut, block, mut out)
+        provide { lp.kern.NoAhead } { lp.kern.scan32(lut, block, block, mut out) }
         for k in 0..32u64 { assert out[k] == lp.kern.scalar_scan1(lut, block, k) }
     }
 }

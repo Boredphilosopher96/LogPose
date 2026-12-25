@@ -78,7 +78,7 @@ priv fn vector_of(row: [lp.types.Value]) -> Vec<f32> { if row[6] is .Vector(v) {
 
 /// The rows as one unit, and its dead rows. With a router it goes through a merge, as routed rows do, and
 /// with a path it is then read from the disk.
-priv fn part_of(s: lp.types.Schema, id: u64, rows: [Vec<lp.types.Value>], dead: [bool], router: Option<lp.router.Router>, path: Option<str>) -> lp.collection.Part needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn part_of(s: lp.types.Schema, id: u64, rows: [Vec<lp.types.Value>], dead: [bool], router: Option<lp.router.Router>, path: Option<str>) -> lp.collection.Part needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let unit = lp.unit.build(s, lp.types.UnitId { n: id }, rows)?
     if router is .Some(r) {
         let live = [lp.rowset.RowSet.full(unit.rows())]
@@ -168,7 +168,7 @@ priv fn random_row(mut g: std.rand.Rng, id: i64) -> Vec<lp.types.Value> {
 
 /// Units as a collection leaves them: some filed before a split, some after, one not routed yet, all with
 /// deaths, in memory and on the disk.
-priv fn random_version(mut g: std.rand.Rng, rows: u64) -> (Model, lp.collection.Version) needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn random_version(mut g: std.rand.Rng, rows: u64) -> (Model, lp.collection.Version) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let dir = "d${g.below(1 << 40)}"
     let _ = lp.disk.Disk.lock(dir)?
     let sample = [g.normal_f32() + ((i / DIM) % 5).to_f32() * 2.0 for i in 0..DIM * 200]

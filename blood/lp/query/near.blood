@@ -43,7 +43,7 @@ priv fn settle(v: lp.collection.Version, mut m: Matches) needs { lp.disk.Disk } 
 
 /// Without a `beta` every match is compared.
 priv fn near(v: lp.collection.Version, f: lp.types.Filter, field: lp.types.FieldId, vector: [f32], beta: Option<f32>, limit: u32, mut t: Explain)
-    -> Vec<Found> needs { lp.disk.Disk } fails { lp.types.Error }
+    -> Vec<Found> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let m = matches_near(v, f, field)?
     let pool = pool_of(limit)
@@ -62,7 +62,7 @@ priv fn near(v: lp.collection.Version, f: lp.types.Filter, field: lp.types.Field
 
 /// Scans clusters into `top`, nearest first, until the next one can't improve the `limit` best.
 priv fn visit(v: lp.collection.Version, move m: Matches, field: lp.types.FieldId, vector: [f32], beta: f32, limit: u32, mut top: lp.quant.TopK, mut t: Explain)
-    needs { lp.disk.Disk } fails { lp.types.Error }
+    needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     // Rows are stored in cluster order of the first vector field only. For another field a node's range
     // is not a range of rows, so its matches can't be counted or checked ahead of the scan.
@@ -87,7 +87,7 @@ priv fn visit(v: lp.collection.Version, move m: Matches, field: lp.types.FieldId
         // `kth` only falls, so an old value is safe.
         kth = kth_of(top.hits(), limit, mut dists)
         while round.len() < size {
-            let .Some(step) = p.walk.next() else { last = true; break }
+            let .Some(step) = v.routers[p.router].with() { r => p.walk.next(r) } else { last = true; break }
             if step.key > kth { last = true; break }
             up.clear()
             above(v, p, step.id, mut up)
@@ -129,7 +129,7 @@ priv fn check_round(v: lp.collection.Version, keep: [lp.rowset.RowSet], f: lp.ty
 
 /// Scans one node in every unit, and says how many matches it holds.
 priv fn scan_node(v: lp.collection.Version, pass: [lp.rowset.RowSet], ordered: bool, mut p: Probe, node: lp.types.NodeId, mut top: lp.quant.TopK, mut t: Explain) -> u64
-    needs { lp.disk.Disk } fails { lp.types.Error }
+    needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     t.clusters += 1
     let found = 0u64
@@ -240,7 +240,7 @@ priv const SAMPLE_LIMIT: u32 = 10
 /// Measures the `beta` that reaches each recall, by running sampled rows as queries. Each sample
 /// also reads every vector for the exact answer, so this is background work.
 /// The engine reruns it after the collection grows fourfold.
-pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if !(field_of(v.schema, field)?.kind is .Vector { .. }) { fail bad("only a vector field can be calibrated") }
     let m = matches_near(v, .True, field)?
     let n = total(m.keep)

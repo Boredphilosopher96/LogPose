@@ -40,7 +40,7 @@ priv fn encoded_key(k: u64) -> Vec<u8> fails { lp.types.Error } {
 priv fn whole(v: lp.types.Value) -> i64 { if v is .I64(n) { n } else { GONE } }
 
 /// The rows of a version by key, or none if two rows share a key or a row has another's vector.
-priv fn scan(v: Version) -> Option<Vec<i64>> needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn scan(v: Version) -> Option<Vec<i64>> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let out = Vec.filled<i64>(KEYS, GONE)
     let fine = true
     for p in v.parts {
@@ -58,10 +58,10 @@ priv fn scan(v: Version) -> Option<Vec<i64>> needs { lp.disk.Disk } fails { lp.t
     if fine && clustered(v)? { .Some(out) } else { .None }
 }
 /// Every live row with a vector is found once, under a node of the router whose centroid its code was made with.
-priv fn clustered(v: Version) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn clustered(v: Version) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     filed(v, 0, POINT, [20.0f32, -50.0])? && filed(v, 1, ARROW, [1.0f32, 2.0, 3.0])?
 }
-priv fn filed(v: Version, router: u64, field: lp.types.FieldId, q: [f32]) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn filed(v: Version, router: u64, field: lp.types.FieldId, q: [f32]) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let .Some(spec) = lp.unit.spec_of(v.schema, field) else { return false }
     let query = lp.quant.Query.new(spec, q)
     let nodes = v.routers[router].with() { r => [r.centroid(n.id).to_vec() for n in r.nodes()] }
@@ -92,7 +92,7 @@ priv fn filed(v: Version, router: u64, field: lp.types.FieldId, q: [f32]) -> boo
     }
     fine
 }
-priv fn pinned_scan(s: Store) -> Option<Vec<i64>> needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn pinned_scan(s: Store) -> Option<Vec<i64>> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let v = s.pin()
     defer unpin(move v)
     given(v.with() { v => try scan(v) })?
@@ -113,7 +113,7 @@ priv fn fetch_one(v: Version, at: Spot) -> Vec<Vec<lp.types.Value>> needs { lp.d
     given(v.parts[at.part.to_u64()].unit.with() { u => try u.fetch([at.row], [VALUE]) })?
 }
 /// Both ways to read agree with `want`.
-priv fn holds(s: Store, want: Vec<i64>) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn holds(s: Store, want: Vec<i64>) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let .Some(got) = pinned_scan(s)? else { return false }
     if got != want { return false }
     for k in 0..KEYS { if get(s, k)? != want[k] { return false } }
@@ -133,7 +133,7 @@ priv fn batch(mut r: Run, mut after: Vec<i64>) -> lp.types.Batch {
     lp.types.Batch { writes }
 }
 /// One random step. An `Io` error must leave everything as it was. Sets `ended` after `Unknown`.
-priv fn step(mut r: Run, s: Store, mut ended: bool) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+priv fn step(mut r: Run, s: Store, mut ended: bool) needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
     match r.roll(16) {
         0 => s.flush()?,
         1 | 2 | 3 | 4 => { let _ = s.maintain()? },
@@ -157,7 +157,7 @@ priv fn opened_log(from: lp.wal.Lsn, mut at: Vec<lp.wal.Lsn>, mut frames: Vec<lp
     lp.wal.Wal.open_with("w", from, lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 }) { l, f => { at.push(l); frames.push(f.clone()) } }?
 }
 /// Opens the log and the collection as an engine would, and lets it work.
-priv fn with_old(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn with_old(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let s = Store.open("c", 1, r.o)?
     defer s.close()
     let at: Vec<lp.wal.Lsn> = []
@@ -170,7 +170,7 @@ priv fn with_old(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.D
     }
 }
 /// The log is older than the collection, and trimmed.
-priv fn with_new(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn with_new(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let w = opened_log(r.base, mut [], mut [])?
     provide { lp.wal.Log.Grouped(move w) } {
         for _i in 0..2u64 { let _ = lp.wal.Log.commit([lp.wal.Frame { collection: 2, seq: lp.types.Seq { n: 1 }, body: Vec.filled<u8>(20_000, 1) }])? }
@@ -182,7 +182,7 @@ priv fn with_new(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.D
     }
 }
 /// Runs `steps` steps. `strict` lets no error pass, and reads everything back.
-priv fn live(mut r: Run, s: Store, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.wal.Log } {
+priv fn live(mut r: Run, s: Store, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } {
     let ended = false
     for _i in 0..steps {
         if ended { break }
@@ -201,19 +201,19 @@ priv fn tidy(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
     [f.clone() for f in lp.disk.Disk.list("c")? if f.ends_with(".unit")].len() == named.len()
 }
 /// After a restart the store holds what was acknowledged, with or without the commit that ended `Unknown`.
-priv fn judge(mut r: Run, s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn judge(mut r: Run, s: Store) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if r.maybe is .Some(other) { if holds(s, other)? { r.want = other.clone() } }
     r.maybe = .None
     holds(s, r.want)?
 }
 /// One process. Fails only while opening.
-priv fn life(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn life(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if !(lp.disk.Disk.list("c") ?? []).contains(NAME) { with_new(mut r, steps, strict)? } else { with_old(mut r, steps, strict)? }
 }
 
 test "random writes, merges, flushes and restarts match a model" (seed: u64) {
     for n in 0u64..15 {
-        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
             let r = Run.new(seed * 1000 + n)
             for _round in 0u64..4 {
                 assert life(mut r, 60, true)?
@@ -227,7 +227,7 @@ test "random writes, merges, flushes and restarts match a model" (seed: u64) {
 /// death. What a kill leaves is visible to the next process, and a power cut can still take it. So after
 /// a kill the next death comes early, while the store opens.
 priv fn survives(seed: u64, lives: u64, faults: lp.disk_sim.Faults, first_cut: u64) -> bool fails { lp.types.Error } {
-    provide { lp.disk_sim.Sim(faults) } {
+    provide { lp.disk_sim.Sim(faults), lp.kern.NoAhead } {
         let r = Run.new(seed)
         let cut = first_cut
         for n in 0..lives {
@@ -251,7 +251,7 @@ test "a power cut or kill at any change loses nothing acknowledged" {
 /// the older one names must outlive the next opening.
 test "a kill during a file merge, then a power cut while opening, loses nothing" {
     for first in 1u64..12 { for second in 1u64..20 { for seed in 0u64..8 {
-        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: seed + first * 50 + second * 1000 }) } {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: seed + first * 50 + second * 1000 }), lp.kern.NoAhead } {
             let r = Run.new(1)
             r.o = Options { flush_bytes: 1_000_000, fanout: 2 }
             assert two_files_merge(mut r, first)?
@@ -264,7 +264,7 @@ test "a kill during a file merge, then a power cut while opening, loses nothing"
     } } }
 }
 /// Merges two files, and dies at change `cut` of that.
-priv fn two_files_merge(mut r: Run, cut: u64) -> bool needs { lp.disk.Disk, lp.disk_sim.Power } fails { lp.types.Error } {
+priv fn two_files_merge(mut r: Run, cut: u64) -> bool needs { lp.disk.Disk, lp.disk_sim.Power, lp.kern.Ahead } fails { lp.types.Error } {
     let w = opened_log(r.base, mut [], mut [])?
     provide { lp.wal.Log.Grouped(move w) } {
         let s = Store.create("c", 1, small_schema(), r.o)?
@@ -291,7 +291,7 @@ test "failed writes and syncs lose nothing acknowledged" (seed: u64) {
 
 /// Four writers with their own keys, while others scan, get, merge and flush. A writer's own reads and every
 /// reader's view of a key must never go back.
-priv fn crowd(s: Store, seed: u64, bad: std.sync.Atomic<u64>) needs { lp.disk.Disk, lp.wal.Log, std.tasks.Tasks } {
+priv fn crowd(s: Store, seed: u64, bad: std.sync.Atomic<u64>) needs { lp.disk.Disk, lp.wal.Log, std.tasks.Tasks, lp.kern.Ahead } {
     let left = std.sync.Atomic.new<u64>(4)
     std.tasks.parallel_for(8, { t =>
         let fine = try { if t < 4 { writer(s, seed, t, left)? } else if t < 6 { reader(s, left)? } else { keeper(s, t == 6, left)? } }
@@ -318,7 +318,7 @@ priv fn writer(s: Store, seed: u64, t: u64, left: std.sync.Atomic<u64>) -> bool 
     fine
 }
 /// A get between two pins of one version must return what that version holds.
-priv fn reader(s: Store, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn reader(s: Store, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let seen = Vec.filled<i64>(KEYS, GONE)
     let k = 0u64
     while left.load(.Relaxed) > 0 {
@@ -338,7 +338,7 @@ priv fn reader(s: Store, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Dis
     true
 }
 /// One merges, and the other flushes and trims the log.
-priv fn keeper(s: Store, flushes: bool, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+priv fn keeper(s: Store, flushes: bool, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
     while left.load(.Relaxed) > 0 {
         if flushes { s.flush()?; lp.wal.Log.trim(s.checkpoint())? } else { let _ = s.maintain()? }
     }
@@ -346,7 +346,7 @@ priv fn keeper(s: Store, flushes: bool, left: std.sync.Atomic<u64>) -> bool need
 }
 test "writers, readers, merges and flushes at once: no read goes back, and a crash loses nothing" {
     for seed in 0u64..12 {
-        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), std.tasks.PoolTasks } {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead, std.tasks.PoolTasks } {
             let bad = std.sync.Atomic.new<u64>(0)
             let r = Run.new(seed)
             let w = opened_log(r.base, mut [], mut [])?
@@ -364,7 +364,7 @@ test "writers, readers, merges and flushes at once: no read goes back, and a cra
 }
 
 test "a get that meets a dead place looks again" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
         provide { lp.wal.Log.Grouped(move w) } {
             let s = Store.create("c", 1, small_schema(), Options {})?
@@ -387,7 +387,7 @@ test "a get that meets a dead place looks again" {
 }
 test "merges in memory hold nothing back, and units too large to merge are flushed" {
     for max_unit_rows in [1u32, 100_000] {
-        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
             let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
             provide { lp.wal.Log.Grouped(move w) } {
                 let s = Store.create("c", 1, small_schema(), Options { max_unit_rows })?
@@ -403,7 +403,7 @@ test "merges in memory hold nothing back, and units too large to merge are flush
 }
 
 test "clusters are split in step with a load, and stay split after a restart" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let r = Run.new(1)
         r.o = Options { flush_bytes: 10_000_000, leaf_rows: 32 }
         let w = opened_log(r.base, mut [], mut [])?
@@ -426,7 +426,7 @@ test "clusters are split in step with a load, and stay split after a restart" {
 }
 priv fn anywhere(k: u64) -> f32 { (std.rand.splitmix_mix(k) % 10_000).to_f32() }
 /// No node holds over 1.5 times `leaf_rows`, and there are not many more than it takes.
-priv fn well_split(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn well_split(s: Store) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let v = s.pin()
     defer unpin(move v)
     let nodes = v.with() { v => v.routers[0].with() { r => r.nodes().len() } }
@@ -438,7 +438,7 @@ priv fn well_split(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Err
     all == 8000 && nodes < 600 && most <= 48 && given(v.with() { v => try clustered(v) })?
 }
 test "null and repeated vectors don't add clusters, and aren't sampled again at every merge" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
         provide { lp.wal.Log.Grouped(move w) } {
             let s = Store.create("c", 1, small_schema(), Options { flush_bytes: 10_000_000, leaf_rows: 64 })?
@@ -466,7 +466,7 @@ test "null and repeated vectors don't add clusters, and aren't sampled again at 
     }
 }
 test "a file that can't be read doesn't stop flushes of other rows" {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
         let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
         provide { lp.wal.Log.Grouped(move w) } {
             let s = Store.create("c", 1, small_schema(), Options { leaf_rows: 32 })?

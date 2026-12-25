@@ -11,7 +11,7 @@ priv fn router_of(s: lp.types.Schema, field: lp.types.FieldId) -> u64 {
     for f in s.fields { if f.id == field { break }; if f.kind is .Vector { .. } { n += 1 } }
     n
 }
-priv fn probe(v: lp.collection.Version, field: lp.types.FieldId, vector: [f32], beta: f32) -> Probe fails { lp.types.Error } {
+priv fn probe(v: lp.collection.Version, field: lp.types.FieldId, vector: [f32], beta: f32) -> Probe needs { lp.kern.Ahead } fails { lp.types.Error } {
     let router = router_of(v.schema, field)
     let .Some(spec) = lp.unit.spec_of(v.schema, field) else { fail bad("field ${field.n} is not a vector") }
     if router >= v.routers.len() { fail .Corrupt { at: "the router of field ${field.n} is missing" } }
@@ -22,7 +22,7 @@ priv fn above(v: lp.collection.Version, p: Probe, leaf: lp.types.NodeId, mut out
 /// Readies the probe for `scan_in` of one node.
 priv fn aim(v: lp.collection.Version, mut p: Probe, node: lp.types.NodeId) { v.routers[p.router].with() { r => p.code.aim(r.centroid(node)) } }
 priv fn node_rows(v: lp.collection.Version, slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { v.parts[slot.to_u64()].unit.with() { u => u.node_rows(field, node) } }
-priv fn scan_in(v: lp.collection.Version, slot: u32, node: lp.types.NodeId, p: Probe, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn scan_in(v: lp.collection.Version, slot: u32, node: lp.types.NodeId, p: Probe, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let r = v.parts[slot.to_u64()].unit.with() { u => try u.scan(p.field, node, p.code, keep, slot, mut top) }
     r?
 }

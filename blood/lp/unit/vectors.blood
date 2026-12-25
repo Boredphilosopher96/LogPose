@@ -78,7 +78,7 @@ pub fn Unit.rows_under(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) 
 /// Scores the rows of `node` that are in `keep`, and returns how many it refined. `q` is aimed at the node.
 /// Rows without a vector are passed over.
 pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.quant.Query, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK)
-    -> u32 needs { lp.disk.Disk } fails { lp.types.Error }
+    -> u32 needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let (c, s) = u.vector(field)?
     let .Some(i) = find_node(u.columns[c].nodes, node.n) else { return 0 }
@@ -190,7 +190,7 @@ priv const PORTION: u64 = 1_048_576
 
 /// Finds the new node of every row. A row stays where it is if its node is still a leaf.
 fn file_rows(column: u64, spec: lp.quant.Spec, inputs: [std.sync.Shared<Unit>], router: std.sync.Shared<lp.router.Router>, o: Order)
-    -> Filing needs { lp.disk.Disk } fails { lp.types.Error }
+    -> Filing needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error }
 {
     let n = o.row.len()
     let f = Filing { column, spec, old: Vec.filled<u32>(n, 0), slot: Vec.filled<u32>(n, 0), node: Vec.filled<u32>(n, DROPPED) }

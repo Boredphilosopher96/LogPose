@@ -7,7 +7,7 @@ priv const MAX_INPUTS: u64 = 16
 
 /// Persists every row committed so far, and moves the checkpoint to the end of the log. A collection
 /// that is not written to needs this too, or its checkpoint would keep the log from being trimmed.
-pub fn Store.flush(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+pub fn Store.flush(s: Store) needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
     let upto = s.advance()
     s.flush_work.with() { mut _w =>
         while s.unflushed_before(upto) { s.flush_some()? }
@@ -30,7 +30,7 @@ fn Store.advance(s: Store) -> lp.wal.Lsn needs { lp.disk.Disk, lp.wal.Log } {
 /// Runs the most valuable merge or flush, if any is due. Returns false when nothing is.
 /// Call it from as many tasks as you like: at most three find work, one flush, one merge of units in
 /// memory and one of files.
-pub fn Store.maintain(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn Store.maintain(s: Store) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let v = s.pin()
     let (units, bytes) = v.with() { v => v.held() }
     unpin(move v)
@@ -41,7 +41,7 @@ pub fn Store.maintain(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.
     if s.merging.try_with({ mut taken => s.merge_due(false, taken)? }) ?? false { return true }
     s.file_work.try_with() { mut _w => s.merge_due(true, [])? } ?? false
 }
-fn Store.merge_due(s: Store, files: bool, taken: Vec<lp.types.UnitId>) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+fn Store.merge_due(s: Store, files: bool, taken: Vec<lp.types.UnitId>) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let v = s.pin()
     let pick = v.with() { v => choose(v, s.o, files, taken) }
     if pick.is_empty() { unpin(move v); return false }
@@ -59,7 +59,7 @@ fn Store.unflushed_before(s: Store, l: lp.wal.Lsn) -> bool needs { lp.disk.Disk 
 }
 /// Writes units in memory to one file, as many as fit. It waits for a merge in memory to end, takes its
 /// units, and lets merges of the others go on while it writes.
-fn Store.flush_some(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } {
+fn Store.flush_some(s: Store) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     let (v, pick) = s.merging.with() { mut taken => s.take_held(mut taken) }
     let done = if pick.is_empty() { unpin(move v); Result<(), lp.types.Error>.Ok(()) } else { try s.replace(move v, pick, true) }
     s.merging.with() { mut taken => taken = [] }
@@ -128,7 +128,7 @@ priv fn settling(v: Version, id: lp.types.UnitId) -> bool {
 
 /// Merges `pick` of `v` and installs the result. After a merge into a file, `v` keeps the inputs' files
 /// until a manifest without them is durable.
-fn Store.replace(s: Store, move v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk } fails { lp.types.Error } {
+fn Store.replace(s: Store, move v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     match try s.merge(v, pick, file) {
         .Ok(_) => (),
         .Err(e) => { unpin(move v); fail e },
@@ -136,7 +136,7 @@ fn Store.replace(s: Store, move v: std.sync.Shared<Version>, pick: [u64], file: 
     // A merge in memory takes no file away.
     if file { s.keep(move v); s.save()? } else { unpin(move v) }
 }
-fn Store.merge(s: Store, v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk } fails { lp.types.Error } {
+fn Store.merge(s: Store, v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if v.with({ v => total_alive(v, pick) }) >= s.o.leaf_rows.to_u64() { s.split()? }
     let id = s.next_unit()
     let inputs: Vec<std.sync.Shared<lp.unit.Unit>> = Vec.new_linear()
