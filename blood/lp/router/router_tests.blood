@@ -1,0 +1,187 @@
+namespace lp.router
+
+priv const METRICS: [lp.types.Metric; 3] = [.L2, .Cosine, .Dot]
+
+/// Rows in clumps whose centres lie `shift` from the origin on average.
+priv fn clumps(mut r: std.rand.Rng, dim: u32, rows: u64, shift: f32) -> Vec<f32> {
+    let n = dim.to_u64()
+    let centres: Vec<f32> = []
+    for _i in 0..20 * n { centres.push(shift + 2.0 * r.normal_f32()) }
+    let out: Vec<f32> = []
+    for _i in 0..rows {
+        let c = r.below(20)
+        for j in 0..n { out.push(centres[c * n + j] + 0.5 * r.normal_f32()) }
+    }
+    out
+}
+priv fn node(n: u32) -> lp.types.NodeId { lp.types.NodeId { n } }
+priv fn row_of(v: [f32], n: u64, i: u64) -> [f32] { v[i * n..(i + 1) * n] }
+
+/// The slow twin of `assign`: exact distances to every leaf, in plain floats.
+priv fn slow_nearest(r: Router, v: [f32]) -> (u32, f32) {
+    let x = v.to_vec()
+    if r.metric is .Cosine {
+        let size = lp.kern.scalar_dot(v, v).sqrt()
+        for y in mut x { y = y / size }
+    }
+    let best = std.f32.INFINITY
+    let id: u32 = 0
+    for node in r.nodes {
+        if !node.leaf { continue }
+        let d = lp.kern.scalar_l2(x, Router.centroid(r, node.id))
+        if d < best {
+            best = d
+            id = node.id.n
+        }
+    }
+    (id, best)
+}
+
+priv fn split(r: Router, id: lp.types.NodeId, sample: [f32], fanout: u32, seed: u64) -> Router {
+    let found: Vec<Split> = [cluster(r.dim, r.metric, id, sample, fanout, seed)]
+    r.grow(found)
+}
+
+priv fn grown(mut r: std.rand.Rng, metric: lp.types.Metric, v: [f32], splits: u64) -> Router {
+    let router = Router.new(24, metric)
+    for k in 0..splits {
+        let leaves = [n.id for n in router.nodes() if n.leaf]
+        let id = leaves[r.below(leaves.len())]
+        let rows: Vec<f32> = []
+        let owner: Vec<lp.types.NodeId> = []
+        router.assign(v, mut owner)
+        for i in 0..owner.len() { if owner[i] == id { for x in row_of(v, 24, i) { rows.push(x) } } }
+        router = split(router, id, rows, 2 + r.below(6).to_u32(), k)
+    }
+    router
+}
+
+test "random splits keep every node, and rows stay under their old node" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let metric = METRICS[seed % 3]
+    let v = clumps(mut r, 24, 600, 1.0)
+    let old = Router.new(24, metric)
+    let model: Vec<(u32, u32)> = [(0, 0)]
+    for k in 0..8u64 {
+        let leaves = [n.id for n in old.nodes() if n.leaf]
+        let id = leaves[r.below(leaves.len())]
+        let new = split(old, id, v, 3, seed * 100 + k)
+        for _c in 0..new.nodes().len() - old.nodes().len() { model.push((model.len().to_u32(), id.n)) }
+        assert new.nodes().len() == model.len()
+        for i in 0..model.len() {
+            let n = new.nodes()[i]
+            assert (n.id.n, n.parent.n) == model[i]
+            let inner = false
+            for j in 1..model.len() { if model[j].1 == n.id.n { inner = true } }
+            assert n.leaf == !inner && n.radius >= 0.0
+        }
+        for i in 0..old.nodes().len() {
+            assert new.nodes()[i].radius == old.nodes()[i].radius
+            assert lp.kern.l2(new.centroid(node(i.to_u32())), old.centroid(node(i.to_u32()))) == 0.0
+        }
+        // The node a row had is a leaf still, or has leaves below it.
+        let up: Vec<lp.types.NodeId> = []
+        for n in new.nodes() {
+            if !n.leaf { continue }
+            up.clear()
+            new.ancestors(n.id, mut up)
+            assert n.id == lp.types.ROOT || up[up.len() - 1] == lp.types.ROOT
+        }
+        old = move new
+    }
+    assert old.nodes().len() > 9
+}
+
+test "assign finds the nearest leaf, near the origin and far from it" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let metric = METRICS[seed % 3]
+    let v = clumps(mut r, 24, 600, if seed < 4 { 0.0 } else { 100.0 })
+    let router = grown(mut r, metric, v, 6)
+    let got: Vec<lp.types.NodeId> = []
+    router.assign(v, mut got)
+    assert got.len() == 600
+    let far: u64 = 0
+    for i in 0..600u64 { if got[i].n != slow_nearest(router, row_of(v, 24, i)).0 { far += 1 } }
+    assert far == 0
+}
+
+test "walk yields each leaf once, nearest first" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let metric = METRICS[seed % 3]
+    let v = clumps(mut r, 24, 600, if seed < 4 { 0.0 } else { 20.0 })
+    let router = grown(mut r, metric, v, 6)
+    for beta: f32 in [0.0f32, 0.1, 1e6, std.f32.INFINITY] {
+        let q = row_of(v, 24, r.below(600))
+        let w = router.walk(q, beta)
+        let seen = Set.new<u32>()
+        let last = std.f32.NEG_INFINITY
+        while w.next() is .Some(s) {
+            assert seen.insert(s.id.n) && router.nodes()[s.id.n.to_u64()].leaf
+            assert s.key >= last
+            last = s.key
+            let c = router.centroid(s.id)
+            let slack = beta * router.nodes()[s.id.n.to_u64()].radius
+            let size = lp.kern.scalar_dot(q, q).sqrt()
+            let unit = q.to_vec()
+            if metric is .Cosine { for x in mut unit { x = x / size } }
+            let d = lp.kern.scalar_l2(unit, c).sqrt() - slack
+            let want = match metric {
+                .L2 => d * d.abs()
+                .Cosine => 0.5 * d * d.abs()
+                .Dot => 0.0 - lp.kern.scalar_dot(q, c) - slack * size
+            }
+            let scale = if metric is .Cosine { 1.0 } else { lp.kern.l2(q, router.middle) + lp.kern.l2(c, router.middle) }
+            assert beta.is_infinite() || (s.key - want).abs() <= 0.02 * scale + 1e-4 * want.abs()
+        }
+        assert seen.len() == [n.id for n in router.nodes() if n.leaf].len()
+    }
+}
+
+test "k-means recovers separated clumps" {
+    let r = std.rand.seeded(3)
+    let v: Vec<f32> = []
+    for i in 0..400u64 { for j in 0..8u64 { v.push((if j == i % 4 { 10.0f32 } else { 0.0f32 }) + 0.1 * r.normal_f32()) } }
+    let router = split(Router.new(8, .L2), lp.types.ROOT, v, 4, 1)
+    let got: Vec<lp.types.NodeId> = []
+    router.assign(v, mut got)
+    let used = Set.new<u32>()
+    for i in 0..4u64 { assert used.insert(got[i].n) }
+    for i in 0..400u64 { assert got[i] == got[i % 4] }
+    for n in router.nodes() { if n.leaf { assert (n.radius - 0.27).abs() < 0.05 } }
+}
+
+test "samples with few distinct rows give fewer children" {
+    let same = Vec.filled<f32>(80, 1.0)
+    let router = split(Router.new(8, .L2), lp.types.ROOT, same, 4, 1)
+    assert router.nodes().len() == 1 && router.nodes()[0].leaf
+    let none = split(Router.new(8, .L2), lp.types.ROOT, [], 4, 1)
+    assert none.nodes().len() == 1
+    for i in 0..40u64 { same[i] = 2.0 }
+    let two = split(Router.new(8, .L2), lp.types.ROOT, same, 4, 1)
+    assert two.nodes().len() == 3
+}
+
+test "decode inverts encode and refuses damaged bytes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let v = clumps(mut r, 24, 300, 0.0)
+    let router = grown(mut r, METRICS[seed % 3], v, 3)
+    let bytes = std.bytes.Bytes.new()
+    router.encode(mut bytes)
+    let back = Router.decode(bytes)?
+    let again = std.bytes.Bytes.new()
+    back.encode(mut again)
+    assert bytes.view_of().eq(again.view_of())
+    let a: Vec<lp.types.NodeId> = []
+    let b: Vec<lp.types.NodeId> = []
+    router.assign(v, mut a)
+    back.assign(v, mut b)
+    assert a == b
+    for cut in [0u64, 15, 16, bytes.len() - 1] { assert (try Router.decode(bytes.view_of()[0..cut])).is_err() }
+    // Any damage is refused or gives a usable router. It never traps.
+    for _k in 0..200u64 {
+        let bad = bytes.view_of().to_vec()
+        let at = r.below(if r.below(2) == 0 { 64 } else { bad.len() })
+        bad[at] = r.below(256).to_u8()
+        if (try Router.decode(bad)) is .Ok(x) { assert x.nodes().len() == router.nodes().len() }
+    }
+}

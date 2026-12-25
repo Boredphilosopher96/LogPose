@@ -1,0 +1,248 @@
+/// Recall and speed of kern, quant and router on real embeddings, without the rest of the engine.
+///
+///     BLOOD_CPU=native blood build lp.vecbench.main -o vecbench
+///     ./vecbench rows.f32 queries.f32 DIM [ROWS_PER_CLUSTER] [EXT_BITS]
+///
+/// Both files are plain little-endian floats. The metric is cosine. Exact answers come from a full
+/// scan here, so a dataset needs no answer file, and filters can be any rule on row numbers.
+namespace lp.vecbench
+
+priv const K: u64 = 10
+
+/// Rows in cluster order, as a unit holds them.
+priv struct Index {
+    priv spec: lp.quant.Spec, priv router: lp.router.Router,
+    /// `starts[n]..starts[n + 1]` are the places of node `n`'s rows. `rows` maps a place to a row number.
+    priv starts: Vec<u64>, priv rows: Vec<u32>,
+    /// Codes of each node.
+    priv codes: Vec<Codes>,
+}
+priv struct Codes { priv near: Vec<u8>, priv ext: Vec<u8> }
+@derive(Copy) priv enum Rule { All, OneIn { n: u64 }, FarClusters }
+@derive(Copy) priv struct Cost { priv leaves: u64, priv codes: u64, priv refined: u64 }
+
+priv fn floats(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    [std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)) for i in 0..bytes.len() / 4]
+}
+priv fn row_of(v: [f32], dim: u64, i: u64) -> [f32] { v[i * dim..(i + 1) * dim] }
+priv fn ms(from: u64) -> str { "${(std.perf.now_ns() - from) / 1_000_000} ms" }
+
+/// The leaf of every row, on all cores.
+priv fn assign(r: lp.router.Router, x: [f32], dim: u64) -> Vec<lp.types.NodeId> needs { std.tasks.Tasks } {
+    let part: u64 = 4096
+    let starts = [i * part for i in 0..(x.len / dim + part - 1) / part]
+    let found = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let out: Vec<lp.types.NodeId> = []
+        r.assign(x[from * dim..std.num.min(x.len, (from + part) * dim)], mut out)
+        out
+    }
+    let all = Vec.with_capacity<lp.types.NodeId>(x.len / dim)
+    for v in found { for id in v { all.push(id) } }
+    all
+}
+/// Places of rows by node: a counting sort.
+priv fn order(owner: [lp.types.NodeId], nodes: u64) -> (Vec<u64>, Vec<u32>) {
+    let starts = Vec.filled<u64>(nodes + 1, 0)
+    for id in owner { starts[id.n.to_u64() + 1] = starts[id.n.to_u64() + 1] + 1 }
+    for i in 0..nodes { starts[i + 1] = starts[i + 1] + starts[i] }
+    let next = starts.clone()
+    let rows = Vec.filled<u32>(owner.len, 0)
+    for i in 0..owner.len {
+        let n = owner[i].n.to_u64()
+        rows[next[n]] = i.to_u32()
+        next[n] = next[n] + 1
+    }
+    (starts, rows)
+}
+
+/// Splits until no leaf holds over `1.5 * size` rows, as the engine does while it merges.
+priv fn build(spec: lp.quant.Spec, x: [f32], size: u64) -> Index needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dim = spec.dim.to_u64()
+    let router = lp.router.Router.new(spec.dim, spec.metric)
+    let t0 = std.perf.now_ns()
+    let owner = assign(router, x, dim)
+    let (starts, rows) = order(owner, router.nodes().len())
+    for _round in 0..8u64 {
+        let big = [n.id for n in router.nodes() if n.leaf && 2 * (starts[n.id.n.to_u64() + 1] - starts[n.id.n.to_u64()]) > 3 * size]
+        if big.len() == 0 { break }
+        let found = std.tasks.par_map_dynamic(big, 1) { id =>
+            let from = starts[id.n.to_u64()]
+            let count = starts[id.n.to_u64() + 1] - from
+            let fanout = std.num.min(64, (count + size - 1) / size)
+            let take = std.num.min(count, 128 * fanout)
+            let sample = Vec.with_capacity<f32>(take * dim)
+            for i in 0..take { for f in row_of(x, dim, rows[from + i * count / take].to_u64()) { sample.push(f) } }
+            lp.router.cluster(spec.dim, spec.metric, id, sample, std.num.max(2, fanout).to_u32(), spec.seed + id.n.to_u64())
+        }
+        router = router.grow(found)
+        std.sys.Stdio.write_out("  split ${big.len()} nodes, ${ms(t0)}\n")?
+        owner = assign(router, x, dim)
+        let sorted = order(owner, router.nodes().len())
+        starts = move sorted.0
+        rows = move sorted.1
+        std.sys.Stdio.write_out("  assigned to ${router.nodes().len()} nodes, ${ms(t0)}\n")?
+    }
+    let t1 = std.perf.now_ns()
+    let ids = [i for i in 0..router.nodes().len()]
+    let codes = std.tasks.par_map_dynamic(ids, 1) { i =>
+        let own = Vec.with_capacity<f32>((starts[i + 1] - starts[i]) * dim)
+        for p in starts[i]..starts[i + 1] { for f in row_of(x, dim, rows[p].to_u64()) { own.push(f) } }
+        let near = std.bytes.Bytes.new()
+        let ext = std.bytes.Bytes.new()
+        lp.quant.encode(spec, router.centroid(lp.types.NodeId { n: i.to_u32() }), own, mut near, mut ext)
+        Codes { near: std.bytes.Bytes.into_vec(move near), ext: std.bytes.Bytes.into_vec(move ext) }
+    }
+    std.sys.Stdio.write_out("  encoded, ${ms(t1)}; build ${ms(t0)}\n")?
+    Index { spec, router, starts, rows, codes }
+}
+
+/// The distance of the `K`-th best hit, or infinity.
+priv fn kth(t: lp.quant.TopK, mut best: Vec<f32>) -> f32 {
+    best.clear()
+    for h in t.hits() {
+        if best.len() == K && h.dist >= best[K - 1] { continue }
+        if best.len() < K { best.push(h.dist) }
+        let i = best.len() - 1
+        while i > 0 && best[i - 1] > h.dist {
+            best[i] = best[i - 1]
+            i -= 1
+        }
+        best[i] = h.dist
+    }
+    if best.len() < K { std.f32.INFINITY } else { best[K - 1] }
+}
+
+/// One search: nodes nearest first until the next cannot improve the `K`-th hit, then exact distances
+/// for the pool. `keep` holds a mask per 32 places, counted from each node's start.
+priv fn search(ix: Index, x: [f32], v: [f32], beta: f32, keep: [Vec<u32>], mut q: lp.quant.Query, mut pool: lp.quant.TopK, mut top: lp.quant.TopK, mut best: Vec<f32>, mut cost: Cost) {
+    let dim = ix.spec.dim.to_u64()
+    let block = ix.spec.near_block()
+    let each = 32 * ix.spec.ext_bytes()
+    lp.quant.Query.set(mut q, v)
+    pool.clear()
+    top.clear()
+    let last = std.f32.INFINITY
+    let walk = ix.router.walk(v, beta)
+    while walk.next() is .Some(step) {
+        if step.key > last { break }
+        let n = step.id.n.to_u64()
+        if ix.codes[n].near.len() == 0 { continue }
+        lp.quant.Query.aim(mut q, ix.router.centroid(step.id))
+        let near: [u8] = ix.codes[n].near.view_of()
+        let ext: [u8] = ix.codes[n].ext.view_of()
+        cost.leaves += 1
+        for b in 0..near.len / block {
+            let mask = keep[n][b]
+            if mask == 0 { continue }
+            cost.codes += 32
+            cost.refined += lp.quant.scan_block(q, near[b * block..], ext[b * each..], mask, step.id.n, (32 * b).to_u32(), mut pool).to_u64()
+        }
+        last = kth(pool, mut best)
+    }
+    for h in pool.hits() {
+        let row = ix.rows[ix.starts[h.unit.to_u64()] + h.row.to_u64()]
+        top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row, exact: true })
+    }
+}
+
+/// Which rows a query may return. `FarClusters` keeps a tenth of the rows, none in its 20 nearest leaves.
+priv fn allowed(rule: Rule, row: u32, near: bool) -> bool {
+    match rule {
+        .All => true
+        .OneIn(n) => std.rand.splitmix_mix(row.to_u64()) % n == 0
+        .FarClusters => !near && std.rand.splitmix_mix(row.to_u64()) % 10 == 0
+    }
+}
+priv fn masks(ix: Index, rule: Rule, v: [f32]) -> Vec<Vec<u32>> {
+    let near = Set.new<u32>()
+    if rule is .FarClusters {
+        let walk = ix.router.walk(v, 0.0)
+        for _i in 0..20u64 { if walk.next() is .Some(s) { near.insert(s.id.n) } }
+    }
+    let out: Vec<Vec<u32>> = []
+    for n in 0..ix.codes.len() {
+        let close = near.contains(n.to_u32())
+        let count = ix.starts[n + 1] - ix.starts[n]
+        let words = Vec.filled<u32>((count + 31) / 32, 0)
+        for i in 0..count { if allowed(rule, ix.rows[ix.starts[n] + i], close) { words[i / 32] = words[i / 32] | (1u32 << (i % 32).to_u32()) } }
+        out.push(move words)
+    }
+    out
+}
+/// The true best rows of a query under `keep`.
+priv fn truth(ix: Index, x: [f32], v: [f32], keep: [Vec<u32>]) -> Vec<u32> {
+    let dim = ix.spec.dim.to_u64()
+    let top = lp.quant.TopK.new(K.to_u32())
+    for n in 0..ix.codes.len() {
+        for i in 0..ix.starts[n + 1] - ix.starts[n] {
+            if (keep[n][i / 32] >> (i % 32).to_u32()) & 1 == 0 { continue }
+            let row = ix.rows[ix.starts[n] + i]
+            top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row, exact: true })
+        }
+    }
+    [h.row for h in top.sorted()]
+}
+
+priv fn run(ix: Index, x: [f32], qs: [f32], name: str, rule: Rule, queries: u64, pools: [u32], betas: [f32]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dim = ix.spec.dim.to_u64()
+    let ids = [i for i in 0..queries]
+    // Only the far filter depends on the query.
+    let keep = std.tasks.par_map_dynamic(if rule is .FarClusters { ids.clone() } else { Vec.filled<u64>(1, 0) }, 1) { i => masks(ix, rule, row_of(qs, dim, i)) }
+    let want = std.tasks.par_map_dynamic(ids, 1) { i => truth(ix, x, row_of(qs, dim, i), keep[std.num.min(i, keep.len() - 1)]) }
+    let q = lp.quant.Query.new(ix.spec, row_of(qs, dim, 0))
+    let top = lp.quant.TopK.new(K.to_u32())
+    let best: Vec<f32> = []
+    for size in pools {
+        let pool = lp.quant.TopK.new(size)
+        for beta in betas {
+            let fastest = std.u64.MAX
+            let right: u64 = 0
+            let cost = Cost { leaves: 0, codes: 0, refined: 0 }
+            for round in 0..3u64 {
+                cost = Cost { leaves: 0, codes: 0, refined: 0 }
+                right = 0
+                let spent: u64 = 0
+                for i in 0..queries {
+                    let t = std.perf.now_ns()
+                    search(ix, x, row_of(qs, dim, i), beta, keep[std.num.min(i, keep.len() - 1)], mut q, mut pool, mut top, mut best, mut cost)
+                    spent += std.perf.now_ns() - t
+                    for h in top.hits() { if want[i].contains(h.row) { right += 1 } }
+                }
+                fastest = std.num.min(fastest, spent)
+                let _ = round
+            }
+            let total: u64 = 0
+            for w in want { total += w.len() }
+            let recall = right.to_f64() / total.to_f64()
+            let qps = 1e9 * queries.to_f64() / fastest.to_f64()
+            std.sys.Stdio.write_out("$name pool $size beta $beta: recall ${(recall * 10000.0).round() / 10000.0}, ${qps.to_u64()} queries/s, ${cost.leaves / queries} clusters, ${cost.codes / queries} codes, ${cost.refined / queries} refined\n")?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.write_out("usage: vecbench ROWS.f32 QUERIES.f32 DIM [ROWS_PER_CLUSTER] [EXT_BITS]\n")?
+        return
+    }
+    let dim = std.num.parse_u64(args[2])?
+    let size = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 512 }
+    let bits = if args.len() > 4 { std.num.parse_u64(args[4])? } else { 4 }
+    let spec = lp.quant.Spec { dim: dim.to_u32(), metric: .Cosine, seed: 42, ext_bits: bits.to_u8() }
+    let t = std.perf.now_ns()
+    let x = floats(args[0])?
+    let qs = floats(args[1])?
+    std.sys.Stdio.write_out("${x.len() / dim} rows, ${qs.len() / dim} queries, dim $dim, ext_bits $bits, loaded in ${ms(t)}\n")?
+    provide { std.tasks.PoolTasks } {
+        let ix = build(spec, x, size)?
+        let many = std.num.min(1000, qs.len() / dim)
+        let few = std.num.min(120, many)
+        run(ix, x, qs, "no filter", .All, many, [10u32, 20, 40], [0.0f32, 0.025, 0.05, 0.075, 0.1, 0.15])?
+        run(ix, x, qs, "10% match", .OneIn(10), few, [40u32], [0.0f32, 0.05, 0.1])?
+        run(ix, x, qs, "1% match", .OneIn(100), few, [40u32], [0.0f32, 0.05, 0.1])?
+        run(ix, x, qs, "0.1% match", .OneIn(1000), few, [40u32], [0.0f32, 0.05, 0.1])?
+        run(ix, x, qs, "10%, none near", .FarClusters, few, [40u32], [0.0f32, 0.05, 0.1])?
+    }
+}

@@ -44,6 +44,7 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 | `lp.collection` | Versions, commits, merges, flush, manifest, recovery | unit, wal, keymap, router, rowset, disk |
 | `lp.query` | Plan, run, explain | unit, collection (types and service only), router, quant, oindex, tindex |
 | `lp.engine` | Catalog, memory budget, background work | collection, query, wal, disk |
+| `lp.vecbench` | Recall and speed of kern, quant and router alone | kern, quant, router, types |
 
 ## Invariants and proofs
 
@@ -76,6 +77,9 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 - Ids are never reused, and a split keeps every other node unchanged.
 - `walk` yields each leaf once, in ascending key order.
+- An infinite `beta` puts every key at minus infinity, so a scan never stops early and is exact.
+- `ROOT` is a leaf, and a step of `walk`, until its first split.
+- To split many nodes, `cluster` each on its own, in parallel if wanted, and `grow` once. A sample without two distinct vectors leaves its node a leaf.
 - For any vector, each older router's assigned node is a leaf of the newer router or an ancestor of leaves there.
 - Proof: random split sequences against a plain array model.
 
