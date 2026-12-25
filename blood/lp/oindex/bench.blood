@@ -1,49 +1,32 @@
-/// `blood bench -k oindex`. One unit of 1,048,576 rows, rows in random order of their terms.
+/// `blood bench -k oindex` checks the target in `CONTRACTS.md`: a range over 1M rows in under 1 ms.
 namespace lp.oindex.bench
 
 priv const ROWS: u64 = 1_048_576
 
-/// Eight-byte terms, each on `ROWS / count` rows.
-priv fn section(count: u64) -> std.bytes.Bytes {
+/// A unique field in random row order. Both ends just miss a bitmap, so this range adds the most rows
+/// one by one.
+pub fn bench_oindex_worst_range(mut b: std.perf.Bencher) -> u64 {
     let terms = std.bytes.Bytes.new()
     let ends: Vec<u64> = []
     let rows: Vec<u32> = []
-    let each = ROWS / count
-    let group: Vec<u32> = []
-    for t in 0..count {
-        group.clear()
-        for i in 0..each { group.push(((t * each + i) * 641_345 % ROWS).to_u32()) }
-        group.sort()
-        for i in 0..each {
-            terms.push_u64_be(t)
-            ends.push(terms.len())
-            rows.push(group[i])
-        }
+    for t in 0..ROWS {
+        terms.push_u64_be(t)
+        ends.push(terms.len())
+        rows.push((t * 641_345 % ROWS).to_u32())
     }
-    let out = std.bytes.Bytes.new()
-    lp.oindex.build(terms, ends, rows, ROWS.to_u32(), mut out)
-    out
-}
-
-/// Selects terms `lo..hi`.
-priv fn run(mut b: std.perf.Bencher, count: u64, lo: u64, hi: u64) -> u64 {
-    let index = section(count)
-    let low = std.bytes.Bytes.new()
-    low.push_u64_be(lo)
-    let high = std.bytes.Bytes.new()
-    high.push_u64_be(hi)
-    let r = lp.oindex.Range { lo: low.into_vec(), lo_at: .At(true), hi: high.into_vec(), hi_at: .At(false) }
+    let index = std.bytes.Bytes.new()
+    lp.oindex.build(terms, ends, rows, ROWS.to_u32(), mut index)
+    let lo = std.bytes.Bytes.new()
+    lo.push_u64_be(1)
+    let hi = std.bytes.Bytes.new()
+    hi.push_u64_be(ROWS - 1)
+    let r = lp.oindex.Range { lo: lo.into_vec(), lo_at: .At(true), hi: hi.into_vec(), hi_at: .At(false) }
     let out = lp.rowset.RowSet.empty(ROWS.to_u32())
     let bad: u64 = 0
     while b.step() {
         out.clear()
         if (try lp.oindex.select(index, r, mut out)) is .Err(_) { bad += 1 }
     }
-    assert bad == 0 && out.count().to_u64() == (hi - lo) * (ROWS / count)
-    out.count().to_u64()
+    assert bad == 0 && out.count().to_u64() == ROWS - 2
+    bad
 }
-
-pub fn bench_oindex_unique_one_row(mut b: std.perf.Bencher) -> u64 { run(mut b, ROWS, 500_000, 500_001) }
-/// Both ends just miss a bitmap: the most rows that are added one by one.
-pub fn bench_oindex_unique_worst_range(mut b: std.perf.Bencher) -> u64 { run(mut b, ROWS, 1, ROWS - 131_073) }
-pub fn bench_oindex_16_terms_15(mut b: std.perf.Bencher) -> u64 { run(mut b, 16, 0, 15) }

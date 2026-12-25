@@ -201,8 +201,8 @@ pub fn walk(index: [u8], r: Range, desc: bool, keep: lp.rowset.RowSet, each: ([u
 
 /// Up to this many terms, a set per term costs less than ordered rows and reads as fast.
 priv const FEW_TERMS: u64 = 16
-/// How many pairs one bitmap covers. A bitmap has a bit per row, so an eighth of the rows makes it cost
-/// one byte per pair, however few rows have the field. A range adds fewer than two spans one by one.
+/// How many pairs one bitmap covers. A bitmap has a bit per row, so an eighth of the rows makes it cost about
+/// one byte per pair in all but tiny units, however few rows have the field. A range adds fewer than two spans one by one.
 @inline priv fn span(rows: u32) -> u64 { std.num.max(rows.to_u64() / 8, 1) }
 priv const BLOCK_TERMS: u64 = 16
 priv const HEADER: u64 = 44
