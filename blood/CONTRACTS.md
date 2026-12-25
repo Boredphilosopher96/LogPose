@@ -104,6 +104,8 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 - Every byte goes through `Disk`, io_uring included, so the crash tests cover all of it.
 - Atomic orderings are written as literals. A variable ordering hid a race from the race detector.
 - `sync` is the only durability point. After a failed `sync` the file is never written again.
+- `lp.disk_sim` is meaner than a file system. Unsynced sectors land in any subset, a name can land without its bytes, and a failed `sync` drops some of them while readers still see them. Tests steer it with `lp.disk_sim.Power`: `cut(n)` stops the machine during the nth change, and `crash(seed)` restarts it.
+- Both disks refuse writes and syncs on a file whose `sync` failed.
 - `Wal.commit` is all or nothing. Replay returns exactly the acknowledged frames, plus possibly a whole last group whose acknowledgement was lost.
 - A frame whose checksum fails is a torn tail only if no whole frame follows it. Otherwise it is corruption.
 - Proof: `lp.disk_sim` with a crash after every write and sync, for thousands of seeds.
