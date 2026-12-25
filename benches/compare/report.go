@@ -30,7 +30,8 @@ func report(w io.Writer, paths []string) error {
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
-	var blocks []string
+	blocks := []string{"# Results", "Each JSON file holds a full run, with its settings and notes. " +
+		"† marks a figure the client may have limited. Anything without a row here was not measured."}
 	for _, key := range keys {
 		rs := groups[key]
 		slices.SortFunc(rs, func(a, b Report) int { return cmp.Compare(label(a), label(b)) })
@@ -93,10 +94,12 @@ func dagger(clientCores float64) string {
 	return ""
 }
 
-// cell shows peak throughput, p99 at that load, and p50 with one client.
+// cell shows peak throughput, the cores the server and client used then, p99 at
+// that load, and p50 with one client.
 func cell(runs []Stats) string {
 	best := slices.MaxFunc(runs, func(a, b Stats) int { return cmp.Compare(a.QPS, b.QPS) })
-	text := fmt.Sprintf("%s/s%s, %.1f, %.2f", count(best.QPS), dagger(best.ClientCores), best.P99, runs[0].P50)
+	text := fmt.Sprintf("%s/s%s (%.1f+%.1f), %.1f, %.2f", count(best.QPS), dagger(best.ClientCores),
+		best.ServerCores, best.ClientCores, best.P99, runs[0].P50)
 	errors := 0
 	for _, s := range runs {
 		errors += s.Errors
@@ -135,7 +138,7 @@ func docTable(rs []Report) string {
 		}
 		rows = append(rows, row)
 	}
-	return "Each cell: peak throughput, p99 in ms at that load, p50 in ms with one client.\n\n" + table(header, rows)
+	return "Each cell: peak throughput (server+client cores used, of 2+2), p99 in ms at that load, p50 in ms with one client.\n\n" + table(header, rows)
 }
 
 func vectorTable(rs []Report) string {
@@ -158,7 +161,7 @@ func vectorTable(rs []Report) string {
 			rows = append(rows, row)
 		}
 	}
-	return "Each cell: peak throughput, p99 in ms at that load, p50 in ms with one client, at the cheapest setting that reaches the recall.\n\n" + table(header, rows)
+	return "Each cell: peak throughput (server+client cores used, of 2+2), p99 in ms at that load, p50 in ms with one client, at the cheapest setting that reaches the recall.\n\n" + table(header, rows)
 }
 
 func churnTable(rs []Report) string {
@@ -179,5 +182,5 @@ func rankedTable(rs []Report) string {
 	for _, r := range rs {
 		rows = append(rows, []string{r.System, fmt.Sprintf("%.3f", r.Ranked.Recall), cell(r.Ranked.Runs)})
 	}
-	return table([]string{"System", "Recall", "Peak throughput, p99 ms, p50 ms with one client"}, rows)
+	return table([]string{"System", "Recall", "Peak throughput (server+client cores), p99 ms, p50 ms with one client"}, rows)
 }

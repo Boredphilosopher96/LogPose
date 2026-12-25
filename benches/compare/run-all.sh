@@ -37,11 +37,4 @@ run vectors milvus -rows 1000000
 run tiny cassandra
 run tiny scylladb
 
-{
-  echo "# Results"
-  echo
-  echo "Each JSON file holds a full run, with its settings and notes."
-  echo "† marks a run where the client was close to its limit, so the server may be faster."
-  echo
-  "${TMPDIR:-/tmp}/compare" report results/*.json
-} | tee results/README.md
+"${TMPDIR:-/tmp}/compare" report results/*.json > results/README.md
