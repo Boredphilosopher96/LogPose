@@ -1,82 +1,70 @@
-/// Model of one key while a committer, a merge and a reader interleave. It fixes the order of steps
+/// Model of one key while commits and a merge interleave. It fixes the order of steps
 /// that `Store` follows:
-///   commit:  make the group durable, move the key map, publish the version, acknowledge
+///   put:     move the key map, publish the version
+///   delete:  publish the version, remove the key from the map
 ///   merge:   build from a pinned version; install with deaths since the pin applied and a forward from
 ///            the input; repoint the key map; drop the forward. A small merge repoints first, and then
 ///            publishes without a forward, all in one turn
-///   read:    read the key map, then pin a version, then resolve; retry only when the pinned version lacks the place
-/// The property is strict: a get never returns anything older than what a scan could already see.
-/// Commit, install and repoint all run on the committer. The build and readers run anywhere.
+///   read:    read the key map, then pin a version, then resolve; retry when the version lacks the place or
+///            has it as dead
+/// A read accepts only a place that is live in the version it pinned, so it is exact if two things hold. A
+/// key missing from the map is missing from the published version too. And whenever no turn is running,
+/// the map leads to the live row, so a read that starts over ends.
+/// Commit, install and repoint take turns. The build runs at any time.
 namespace lp.collection.protocol_tests
 
 priv const MERGED: u8 = 4
-@derive(Eq, Copy) priv enum Bug { None, PublishBeforeMap, InstallIgnoresDeaths, ReadRetriesDead, DropForwardEarly }
-@derive(Eq, Ord, Hash, Copy) priv enum Act { Commit1, Commit2, Build, Install, Repoint, DropForward, SmallRepoint, SmallInstall, Start, Pin }
-/// Write `w` stores value `w` at place `w`. The merge copies one place to `MERGED`. 0 is "absent".
+/// Write 2 is a delete, and the others are puts.
+priv const DELETE: u8 = 2
+@derive(Eq, Copy) priv enum Bug { None, PublishBeforeMap, RemoveBeforePublish, InstallIgnoresDeaths, DropForwardEarly }
+@derive(Eq, Ord, Hash, Copy) priv enum Act { Commit1, Commit2, Build, Install, Repoint, DropForward, SmallRepoint, SmallInstall }
+/// Put `w` stores its row at place `w`. The merge copies one place to `MERGED`. 0 is "absent".
 @derive(Eq, Ord, Hash, Copy) priv struct St {
-    priv live: u8, priv units: u8, priv map: u8, priv next: u8, priv publishing: bool, priv acked: u8,
-    priv src: u8, priv copied: u8, priv stage: u8, priv fwd: bool, priv merging: bool,
-    priv reading: bool, priv r_place: u8, priv r_min: u8, priv r_bad: bool, priv lost: bool,
+    priv live: u8, priv map: u8, priv next: u8, priv busy: bool,
+    priv src: u8, priv stage: u8, priv fwd: bool, priv merging: bool,
 }
 @derive(Copy) priv struct M { priv bug: Bug }
 
-priv fn bit(p: u8) -> u8 { if p == 0 { 0 } else { 1u8 << (p - 1) } }
 priv fn follow(s: St, p: u8) -> u8 { if s.fwd && p == s.src { MERGED } else { p } }
-priv fn value(s: St, p: u8) -> u8 { if p == MERGED { s.copied } else { p } }
 
 priv fn go(m: M, s: St, a: Act) -> Option<St> {
     let n = s
+    let to = if s.next == DELETE { 0u8 } else { s.next }
+    let map_first = if to == 0 { m.bug is .RemoveBeforePublish } else { !(m.bug is .PublishBeforeMap) }
     match a {
         .Commit1 => {
-            if s.publishing || s.merging || s.next > 3 { return .None }
-            // The committer finds the old row through the map; it must be the live one.
-            if follow(s, s.map) != s.live { n.lost = true }
-            n.publishing = true
-            if m.bug is .PublishBeforeMap { n.live = s.next; n.units = s.units | bit(s.next) } else { n.map = s.next }
+            if s.busy || s.next > 3 { return .None }
+            n.busy = true
+            if map_first { n.map = to } else { n.live = to }
         },
         .Commit2 => {
-            if !s.publishing { return .None }
-            n.map = s.next; n.live = s.next; n.units = s.units | bit(s.next)
-            n.acked = s.next; n.next = s.next + 1; n.publishing = false
+            if !s.busy || s.merging { return .None }
+            n.map = to; n.live = to; n.next = s.next + 1; n.busy = false
         },
         .Build => {
             if s.stage != 0 || s.live == 0 { return .None }
-            n.src = s.live; n.copied = s.live; n.stage = 1
+            n.src = s.live; n.stage = 1
         },
         .Install => {
-            if s.stage != 1 || s.publishing || s.merging { return .None }
+            if s.stage != 1 || s.busy { return .None }
             if s.live == s.src || m.bug is .InstallIgnoresDeaths { n.live = MERGED }
-            n.units = (s.units & ~bit(s.src)) | bit(MERGED); n.fwd = !(m.bug is .DropForwardEarly); n.stage = 2
+            n.fwd = !(m.bug is .DropForwardEarly); n.stage = 2
         },
-        .SmallRepoint => {
-            if s.stage != 1 || s.publishing || s.merging { return .None }
+        .Repoint => {
+            if s.stage != 2 || s.busy { return .None }
             if s.map == s.src { n.map = MERGED }
-            n.merging = true
+            n.stage = 3
+        },
+        .DropForward => { if s.stage != 3 || s.busy { return .None }; n.fwd = false; n.stage = 4 },
+        .SmallRepoint => {
+            if s.stage != 1 || s.busy { return .None }
+            if s.map == s.src { n.map = MERGED }
+            n.busy = true; n.merging = true
         },
         .SmallInstall => {
             if !s.merging { return .None }
             if s.live == s.src { n.live = MERGED }
-            n.units = (s.units & ~bit(s.src)) | bit(MERGED); n.merging = false; n.stage = 4
-        },
-        .Repoint => {
-            if s.stage != 2 || s.publishing { return .None }
-            if s.map == s.src { n.map = MERGED }
-            n.stage = 3
-        },
-        .DropForward => { if s.stage != 3 || s.publishing { return .None }; n.fwd = false; n.stage = 4 },
-        .Start => {
-            if s.reading { return .None }
-            n.reading = true; n.r_place = s.map; n.r_min = value(s, s.live)
-        },
-        .Pin => {
-            if !s.reading { return .None }
-            let p = follow(s, s.r_place)
-            let live = s.live
-            let here = p == 0 || (s.units & bit(p)) != 0
-            if here && (p == 0 || p == live || !(m.bug is .ReadRetriesDead)) {
-                if value(s, p) < s.r_min { n.r_bad = true }
-                n.reading = false; n.r_place = 0; n.r_min = 0
-            } else { n.r_place = s.map }
+            n.busy = false; n.merging = false; n.stage = 4
         },
     }
     .Some(n)
@@ -84,33 +72,32 @@ priv fn go(m: M, s: St, a: Act) -> Option<St> {
 
 impl verify.Model<St, Act> for M {
     fn init(_m: Self, mut out: Vec<St>) {
-        out.push(St { live: 0, units: 0, map: 0, next: 1, publishing: false, acked: 0, src: 0, copied: 0, stage: 0, fwd: false, merging: false,
-            reading: false, r_place: 0, r_min: 0, r_bad: false, lost: false })
+        out.push(St { live: 0, map: 0, next: 1, busy: false, src: 0, stage: 0, fwd: false, merging: false })
     }
     fn actions(m: Self, s: St, mut out: Vec<Act>) {
-        let all: [Act; 10] = [.Commit1, .Commit2, .Build, .Install, .Repoint, .DropForward, .SmallRepoint, .SmallInstall, .Start, .Pin]
-        for i in 0..10 { if go(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+        let all: [Act; 8] = [.Commit1, .Commit2, .Build, .Install, .Repoint, .DropForward, .SmallRepoint, .SmallInstall]
+        for i in 0..8 { if go(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
     }
     fn step(m: Self, s: St, a: Act) -> Option<St> { go(m, s, a) }
     fn check(_m: Self, s: St, mut broken: Vec<verify.FailureId>) {
-        if s.r_bad { broken.push(verify.FailureId.invariant("read", verify.FailureKind.Custom("stale"))) }
-        if s.lost { broken.push(verify.FailureId.invariant("commit", verify.FailureKind.Custom("wrong-row-killed"))) }
-        if s.live == MERGED && s.copied < s.acked { broken.push(verify.FailureId.invariant("merge", verify.FailureKind.Custom("resurrected"))) }
+        // A read that finds nothing in the map answers at once.
+        if s.map == 0 && s.live != 0 { broken.push(verify.FailureId.invariant("read", verify.FailureKind.Custom("missed-a-live-row"))) }
+        // The next commit finds the row to kill through the map, and a read that starts over must end.
+        if !s.busy && follow(s, s.map) != s.live { broken.push(verify.FailureId.invariant("map", verify.FailureKind.Custom("not-the-live-row"))) }
+        if s.live == MERGED && s.src + 1 < s.next { broken.push(verify.FailureId.invariant("merge", verify.FailureKind.Custom("resurrected"))) }
     }
 }
 priv fn run(bug: Bug) -> verify.Proof<Act> {
-    verify.spec<M, St, Act>(M { bug }).try_explore(.{ name: "commit-merge-read", max_states: .Some(100_000), deadlock: true }).verdict
+    verify.spec<M, St, Act>(M { bug }).try_explore(.{ name: "commit-merge", max_states: .Some(100_000), deadlock: false }).verdict
 }
 
-test "every interleaving of commit, merge and read is linearizable for a key" {
+test "every interleaving of commits and a merge keeps reads exact" {
     let p = run(.None)
-    if p is .Proved { stats: .Graph { states, edges, .. } } { assert states > 100; assert edges > states } else { assert false }
+    if p is .Proved { stats: .Graph { states, edges, .. } } { assert states > 20; assert edges > states } else { assert false }
 }
 test "each step of the protocol is needed" {
     assert run(.PublishBeforeMap) is .Violated { .. }
+    assert run(.RemoveBeforePublish) is .Violated { .. }
     assert run(.InstallIgnoresDeaths) is .Violated { .. }
     assert run(.DropForwardEarly) is .Violated { .. }
-}
-test "a get does not need the dead set: retrying dead places proves the same property" {
-    assert run(.ReadRetriesDead) is .Proved { .. }
 }

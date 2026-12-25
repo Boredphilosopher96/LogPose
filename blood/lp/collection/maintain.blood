@@ -9,7 +9,7 @@ priv const MAX_INPUTS: u64 = 16
 /// that is not written to needs this too, or its checkpoint would keep the log from being trimmed.
 pub fn Store.flush(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
     let upto = s.advance()
-    s.memory_work.with() { mut _w =>
+    s.flush_work.with() { mut _w =>
         while s.unflushed_before(upto) { s.flush_some()? }
         if s.checkpoint() < upto { s.save()? }
     }
@@ -19,7 +19,6 @@ pub fn Store.flush(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types
 fn Store.advance(s: Store) -> lp.wal.Lsn needs { lp.disk.Disk, lp.wal.Log } {
     s.turn()
     let end = lp.wal.Log.next()
-    s.lead.with() { mut c => c.logged = end }
     let v = s.pin()
     let next = v.with() { v => v.next([], []) }
     next.logged = end
@@ -29,27 +28,22 @@ fn Store.advance(s: Store) -> lp.wal.Lsn needs { lp.disk.Disk, lp.wal.Log } {
     end
 }
 /// Runs the most valuable merge or flush, if any is due. Returns false when nothing is.
-/// Call it from as many tasks as you like: at most two find work.
+/// Call it from as many tasks as you like: at most three find work, one flush, one merge of units in
+/// memory and one of files.
 pub fn Store.maintain(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
-    // Flushes and small merges first: they keep writers from waiting.
-    let tended = s.memory_work.try_with() { mut _w => s.tend_memory()? }
-    if tended ?? false { return true }
-    s.file_work.try_with() { mut _w => s.merge_due(true)? } ?? false
-}
-fn Store.tend_memory(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
     let v = s.pin()
-    let bytes = v.with() { v =>
-        let n = 0u64
-        for p in v.parts { p.unit.with() { u => if u.file() is .None { n += u.bytes() } } }
-        n
-    }
+    let (units, bytes) = v.with() { v => v.held() }
     unpin(move v)
-    if bytes >= s.o.flush_bytes { s.flush_some()?; return true }
-    s.merge_due(false)?
+    // Too many units means that no merge can take them, because each is near `max_unit_rows`.
+    if bytes >= s.o.flush_bytes || units >= MAX_HELD / 2 {
+        if s.flush_work.try_with({ mut _w => s.flush_some()? }) is .Some(_) { return true }
+    }
+    if s.merging.try_with({ mut taken => s.merge_due(false, taken)? }) ?? false { return true }
+    s.file_work.try_with() { mut _w => s.merge_due(true, [])? } ?? false
 }
-fn Store.merge_due(s: Store, files: bool) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+fn Store.merge_due(s: Store, files: bool, taken: Vec<lp.types.UnitId>) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
     let v = s.pin()
-    let pick = v.with() { v => choose(v, s.o, files) }
+    let pick = v.with() { v => choose(v, s.o, files, taken) }
     if pick.is_empty() { unpin(move v); return false }
     s.replace(move v, pick, files)?
     true
@@ -63,21 +57,28 @@ fn Store.unflushed_before(s: Store, l: lp.wal.Lsn) -> bool needs { lp.disk.Disk 
         any
     }
 }
-/// Writes units in memory to one file, oldest first, as many as fit.
+/// Writes units in memory to one file, as many as fit. It waits for a merge in memory to end, takes its
+/// units, and lets merges of the others go on while it writes.
 fn Store.flush_some(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let (v, pick) = s.merging.with() { mut taken => s.take_held(mut taken) }
+    let done = if pick.is_empty() { unpin(move v); Result<(), lp.types.Error>.Ok(()) } else { try s.replace(move v, pick, true) }
+    s.merging.with() { mut taken => taken = [] }
+    given(move done)?
+}
+fn Store.take_held(s: Store, mut taken: Vec<lp.types.UnitId>) -> (std.sync.Shared<Version>, Vec<u64>) {
     let v = s.pin()
-    let pick = v.with() { v =>
-        let out: Vec<u64> = []
-        let rows = 0u64
-        for i in 0..v.parts.len() {
-            if v.parts[i].in_file() { continue }
-            rows += v.parts[i].alive()
-            if out.is_empty() || rows <= s.o.max_unit_rows.to_u64() { out.push(i) }
-        }
-        out
+    let pick = v.with() { v => held_units(v, s.o.max_unit_rows.to_u64(), mut taken) }
+    (move v, move pick)
+}
+priv fn held_units(v: Version, limit: u64, mut ids: Vec<lp.types.UnitId>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let rows = 0u64
+    for i in 0..v.parts.len() {
+        if v.parts[i].in_file() { continue }
+        rows += v.parts[i].alive()
+        if out.is_empty() || rows <= limit { out.push(i); ids.push(v.parts[i].id()) }
     }
-    if pick.is_empty() { unpin(move v); return }
-    s.replace(move v, pick, true)?
+    out
 }
 
 fn Part.alive(p: Part) -> u64 { (p.dead.rows() - p.dead.count()).to_u64() }
@@ -87,11 +88,12 @@ fn Part.weight(p: Part) -> u64 { p.unit.with() { u => u.bytes() } * p.alive() / 
 /// The units to merge next, among those in files or those in memory. Units are tiered by size, each tier
 /// `fanout` times the one before, and a tier is due when it holds `fanout` units. Every row is then
 /// rewritten once per tier. A unit that is mostly dead is due alone.
-priv fn choose(v: Version, o: Options, files: bool) -> Vec<u64> {
+/// Units in `taken` belong to a flush.
+priv fn choose(v: Version, o: Options, files: bool, taken: Vec<lp.types.UnitId>) -> Vec<u64> {
     let tiers: Vec<Vec<u64>> = []
     let limit = o.max_unit_rows.to_u64()
     for i in 0..v.parts.len() {
-        if v.parts[i].in_file() != files || settling(v, v.parts[i].id()) { continue }
+        if v.parts[i].in_file() != files || settling(v, v.parts[i].id()) || taken.contains(v.parts[i].id()) { continue }
         if files && v.parts[i].dead.count().to_u64() * 2 > v.parts[i].dead.rows().to_u64() { return [i] }
         if v.parts[i].alive() * 2 > limit { continue }
         let t = 0u64
@@ -119,15 +121,15 @@ priv fn settling(v: Version, id: lp.types.UnitId) -> bool {
     any
 }
 
-/// Merges `pick` of `v` and installs the result. `v` keeps the inputs' files until a manifest without
-/// them is durable.
+/// Merges `pick` of `v` and installs the result. After a merge into a file, `v` keeps the inputs' files
+/// until a manifest without them is durable.
 fn Store.replace(s: Store, move v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk } fails { lp.types.Error } {
     match try s.merge(v, pick, file) {
         .Ok(_) => (),
         .Err(e) => { unpin(move v); fail e },
     }
-    s.keep(move v)
-    if file { s.save()? }
+    // A merge in memory takes no file away.
+    if file { s.keep(move v); s.save()? } else { unpin(move v) }
 }
 fn Store.merge(s: Store, v: std.sync.Shared<Version>, pick: [u64], file: bool) needs { lp.disk.Disk } fails { lp.types.Error } {
     let id = s.next_unit()

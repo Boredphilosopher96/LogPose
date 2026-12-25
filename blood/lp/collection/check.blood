@@ -4,7 +4,10 @@ namespace lp.collection
 
 priv fn invalid(why: str) -> lp.types.Error { .Invalid { why: why.clone() } }
 
+priv const LONG_KEY: str = "a key longer than 1,000 bytes"
+
 priv fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
+    if s.fields.len() > 1024 { fail invalid("a schema has at most 1,024 fields") }
     if s.key.is_empty() { fail invalid("a schema needs a key") }
     for i in 0..s.key.len() {
         for j in 0..i { if s.key[i] == s.key[j] { fail invalid("a key field appears twice") } }
@@ -13,7 +16,7 @@ priv fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
     }
     for i in 0..s.fields.len() {
         for j in 0..i { if s.fields[i].id == s.fields[j].id || s.fields[i].name == s.fields[j].name { fail invalid("two fields share an id or a name") } }
-        if s.fields[i].kind is .Vector { dim, .. } { if dim == 0 || dim > 65_535 { fail invalid("a vector needs 1 to 65,535 dimensions") } }
+        if s.fields[i].kind is .Vector { .. } { fail invalid("units do not store vector fields yet") }
     }
 }
 /// Checks a batch, encodes its part of the log frame, and takes its writes.
@@ -30,13 +33,16 @@ priv fn prepare(s: lp.types.Schema, mut b: lp.types.Batch) -> Prepared fails { l
                 let from = body.len()
                 put_row(row, mut body)
                 if body.len() - from > MAX_ROW { fail invalid("a row larger than 2 MiB") }
-                ops.push(put_op(s, move row)?)
+                let op = put_op(s, move row)?
+                if op.key.len() > MAX_KEY { fail invalid(LONG_KEY) }
+                ops.push(move op)
             },
             .Delete { key } => {
                 if key.len() != s.key.len() { fail invalid("a key needs one value for each key field") }
                 for i in 0..key.len() { check_key(s, s.key[i], key[i])? }
                 let bytes = std.bytes.Bytes.new()
                 lp.types.encode_key(key, mut bytes)?
+                if bytes.len() > MAX_KEY { fail invalid(LONG_KEY) }
                 put_delete(bytes, mut body)
                 ops.push(delete_op(bytes.into_vec()))
             },
@@ -77,5 +83,6 @@ priv fn fits(v: lp.types.Value, k: lp.types.Kind) -> bool {
         },
     }
 }
-priv fn finite(v: [f32]) -> bool { for i in 0..v.len { if !v[i].is_finite() { return false } }; true }
+/// Whether the squared length is finite.
+priv fn finite(v: [f32]) -> bool { let sum = 0.0f32; for i in 0..v.len { sum += v[i] * v[i] }; sum.is_finite() }
 priv fn is_json(text: str) -> bool { match try std.json.Doc.parse(text) { .Ok(_) => true, .Err(_) => false } }

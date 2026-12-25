@@ -41,7 +41,7 @@ pub fn KeyMap.close(move m: KeyMap) {
     stripes.drain_with { move s => let _ = std.sync.Mutex.into_inner(move s) }
 }
 /// Live keys.
-pub fn KeyMap.len(m: KeyMap) -> u64 {
+fn KeyMap.len(m: KeyMap) -> u64 {
     let n = 0u64
     for i in 0..STRIPES { n += m.stripes[i].with { mut s => s.live } }
     n

@@ -17,15 +17,17 @@ pub struct Store {
     /// Touched only by the leader, so the lock is never waited for.
     priv lead: std.sync.Mutex<Lead>,
     priv units: std.sync.Atomic<u64>,
-    /// One merge of units in memory, or flush, at a time, and one merge of files.
-    priv memory_work: std.sync.Mutex<()>, priv file_work: std.sync.Mutex<()>,
+    /// One flush at a time, and one merge of files.
+    priv flush_work: std.sync.Mutex<()>, priv file_work: std.sync.Mutex<()>,
+    /// Held by a merge of units in memory. It names the units that a flush is writing.
+    priv merging: std.sync.Mutex<Vec<lp.types.UnitId>>,
     priv saved: std.sync.Mutex<Saved>,
 }
 /// Tickets in order of arrival. While `led`, someone leads and later tickets wait to be answered.
 priv struct Line { priv waiting: Vec<Ticket>, priv led: bool }
 priv struct Lead {
     /// Replayed writes that are not applied yet, the size of their frames, and the position of the last.
-    priv replayed: Vec<Op>, priv replayed_bytes: u64, priv replayed_to: lp.wal.Lsn, priv seq: lp.types.Seq, priv logged: lp.wal.Lsn,
+    priv replayed: Vec<Op>, priv replayed_bytes: u64, priv replayed_to: lp.wal.Lsn, priv seq: lp.types.Seq,
 }
 
 priv enum Reply { Lead, Done { seq: lp.types.Seq }, Failed { why: lp.types.Error } }
@@ -43,7 +45,10 @@ priv const GROUP_BYTES: u64 = 16_777_216
 priv const MAX_BATCH: u64 = 1_048_576
 /// 1,024 rows must fit in a block of a unit, whose offsets are 32 bits.
 priv const MAX_ROW: u64 = 2_097_152
-priv const MAX_PARTS: u64 = 1024
+/// So the keys of the largest unit stay under 4 GiB, whose offsets are 32 bits too.
+priv const MAX_KEY: u64 = 1000
+/// `MAX_HELD` counts units in memory.
+priv const MAX_HELD: u64 = 1024
 
 // Reads.
 
@@ -51,22 +56,29 @@ pub fn Store.pin(s: Store) -> std.sync.Shared<Version> { s.now.with() { mut v =>
 
 /// A row's place in the version it comes with. Give the version back with `unpin`.
 pub struct Found { pub version: std.sync.Shared<Version>, pub spot: Spot }
-/// The row for an encoded key. Never older than anything a scan could see when the call began.
+/// The row for an encoded key, as of some moment during the call.
 pub fn Store.find(s: Store, key: [u8]) -> Option<Found> needs { lp.disk.Disk } fails { lp.types.Error } {
     let hash = lp.keymap.hash(key)
-    while true {
-        let near = nearby(s.keys, hash)
-        if near.is_empty() { return .None }
-        let v = s.pin()
-        match look(v, near, key) {
-            .Ok(.At { spot, .. }) => return .Some(Found { version: move v, spot }),
-            .Ok(.Absent) => { unpin(move v); return .None },
-            // The place is in a version about to be published, or was merged away since. Read it again.
-            .Ok(.Lost) => unpin(move v),
-            .Err(e) => { unpin(move v); fail e.clone() },
-        }
+    for _i in 0..3 {
+        if s.try_find(hash, key)? is .Some(found) { return move found }
     }
-    .None
+    // The place belongs to a commit or merge that is being installed. After it, the map and the version agree.
+    s.turn()
+    let last = try s.try_find(hash, key)
+    s.pass()
+    match move last { .Ok(.Some(found)) => move found, .Ok(.None) => fail bad("key map"), .Err(e) => fail e }
+}
+/// `.None` if the key map and the version were not of the same moment.
+fn Store.try_find(s: Store, hash: u64, key: [u8]) -> Option<Option<Found>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let near = nearby(s.keys, hash)
+    if near.is_empty() { return .Some(.None) }
+    let v = s.pin()
+    match look(v, near, key) {
+        .Ok(.At { spot, .. }) => .Some(.Some(Found { version: move v, spot })),
+        .Ok(.Absent) => { unpin(move v); .Some(.None) },
+        .Ok(.Lost) => { unpin(move v); .None },
+        .Err(e) => { unpin(move v); fail e.clone() },
+    }
 }
 /// `held` is what the key map holds, which a merge may have moved to `spot`.
 @derive(Copy) priv enum Look { Absent, At { held: lp.types.Loc, spot: Spot }, Lost }
@@ -86,6 +98,7 @@ priv fn look_in(v: Version, near: [lp.types.Loc], key: [u8]) -> Look needs { lp.
         match v.spot(near[i]) {
             .None => lost = true,
             .Some(spot) => {
+                if v.parts[spot.part.to_u64()].dead.has(spot.row) { lost = true; continue }
                 let same = given(v.parts[spot.part.to_u64()].unit.with() { u => try u.key_is(spot.row, key) })?
                 if same { return .At { held: near[i], spot } }
             },
@@ -228,15 +241,16 @@ fn Store.commit_ops(s: Store, mut c: Lead, v: std.sync.Shared<Version>, move ops
     -> lp.types.Seq needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error }
 {
     let staged = s.stage(v, move ops)?
-    s.log(mut c, body.into_vec())?
-    s.install(v, move staged, c.seq, c.logged)
+    let logged = s.log(mut c, body.into_vec())?
+    s.install(v, move staged, c.seq, logged)
     c.seq
 }
 /// Makes one frame durable, under the next sequence number.
-fn Store.log(s: Store, mut c: Lead, move body: Vec<u8>) needs { lp.wal.Log } fails { lp.types.Error } {
+fn Store.log(s: Store, mut c: Lead, move body: Vec<u8>) -> lp.wal.Lsn needs { lp.wal.Log } fails { lp.types.Error } {
     let seq = lp.types.Seq { n: c.seq.n + 1 }
-    c.logged = lp.wal.Log.commit([lp.wal.Frame { collection: s.id, seq, body }])?
+    let end = lp.wal.Log.commit([lp.wal.Frame { collection: s.id, seq, body }])?
     c.seq = seq
+    end
 }
 
 /// What a group will change, worked out before the log is touched so that nothing can fail after it.
@@ -270,13 +284,12 @@ fn Store.stage(s: Store, v: std.sync.Shared<Version>, move ops: Vec<Op>) -> Stag
     let unit: Option<lp.unit.Unit> = if rows.is_empty() { .None } else { .Some(lp.unit.build(v.with() { v => plan_of(v.schema) }, id, rows)?) }
     Staged { unit: move unit, moves: move moves, kills: move kills }
 }
-/// Moves the key map, then publishes. A reader that sees the map first waits for the version.
+/// New places enter the key map before the version is published, and those of deleted keys leave after.
+/// So a key that is missing from the map is missing from the version too, and a reader that meets a place
+/// the version doesn't have yet, or has as dead, looks again.
 fn Store.install(s: Store, v: std.sync.Shared<Version>, move g: Staged, seq: lp.types.Seq, logged: lp.wal.Lsn) needs { lp.disk.Disk } {
     let Staged { unit, moves, kills } = move g
-    for m in moves {
-        let ok = match m.to { .Some(to) => s.keys.move_to(m.hash, m.from, to), .None => if m.from is .Some(from) { s.keys.remove(m.hash, from) } else { true } }
-        assert ok
-    }
+    for m in moves { if m.to is .Some(to) { let ok = s.keys.move_to(m.hash, m.from, to); assert ok } }
     let next = v.with() { v => v.next(kills, []) }
     let since = next.logged
     next.seq = seq
@@ -286,6 +299,7 @@ fn Store.install(s: Store, v: std.sync.Shared<Version>, move g: Staged, seq: lp.
         next.parts.push_linear(Part { unit: std.sync.Shared.new(move u), dead: move dead, since })
     }
     s.publish(move next)
+    for m in moves { if m.to is .None { if m.from is .Some(from) { let ok = s.keys.remove(m.hash, from); assert ok } } }
 }
 fn Store.publish(s: Store, move v: Version) needs { lp.disk.Disk } {
     let new = std.sync.Shared.new(move v)
@@ -320,9 +334,15 @@ priv fn share_all(r: Vec<std.sync.Shared<lp.router.Router>>) -> Vec<std.sync.Sha
     for i in 0..r.len() { out.push_linear(r[i].share()) }
     out
 }
+/// The units in memory and their bytes.
+fn Version.held(v: Version) -> (u64, u64) {
+    let units = 0u64
+    let bytes = 0u64
+    for p in v.parts { p.unit.with() { u => if u.file() is .None { units += 1; bytes += u.bytes() } } }
+    (units, bytes)
+}
 /// Whether merges and flushes are too far behind to take more writes.
 priv fn backlog(v: Version, o: Options) -> bool {
-    let bytes = 0u64
-    for p in v.parts { p.unit.with() { u => if u.file() is .None { bytes += u.bytes() } } }
-    v.parts.len() >= MAX_PARTS || bytes >= o.flush_bytes * 4
+    let (units, bytes) = v.held()
+    units >= MAX_HELD || bytes >= o.flush_bytes * 4
 }

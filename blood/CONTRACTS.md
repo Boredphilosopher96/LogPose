@@ -118,10 +118,10 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 
 ### collection
 
-- Commit order: log is durable, key map moves, version is published, writer is acknowledged.
+- Commit order: log is durable, new places enter the key map, the version is published, places of deleted keys leave the key map, the writer is acknowledged.
 - The committer is whichever writer holds the turn. It takes everything that queued behind it as one group, and one frame. Merges take turns too, so nothing else changes the key map or the version.
 - Merge order: build from a pinned version; in a turn, apply deaths that happened since the pin and publish with `moved`; repoint the key map in slices of 4,096, each in its own turn; drop `moved`. A merge of at most one slice does it all in one turn, and then the key map moves first and nothing is `moved`.
-- A read takes places from the key map first and pins second. `Version.spot` follows `moved`. If the version lacks a place, the read starts again.
+- A read takes places from the key map first and pins second. `Version.spot` follows `moved`. If the version lacks a place, or has it as dead, the read starts again. So a get agrees with every scan around it.
 - Give a pin back with `unpin`: the last holder of a unit closes its file and deletes it.
 - Each key has at most one live row in a version.
 - A manifest names only files that are synced along with their directory. A checkpoint covers a log position only when every row before it is in a named file.
@@ -129,7 +129,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - `flush` and `start` move the checkpoint to the end of the log, in a turn. So an idle collection does not hold the log back.
 - Unit ids start with a generation that `start` makes durable, so no id is used twice.
 - `Unknown` from the log ends writes until the engine is opened again. `Busy` means that merges and flushes are behind.
-- Proof: `protocol_tests` checks every interleaving of a commit, a merge and a read. `store_tests` compares the store with a model across power cuts and kills at every change, failed syncs, and concurrent writers, readers and merges.
+- Proof: `protocol_tests` checks every interleaving of commits and a merge. `store_tests` compares the store with a model across power cuts and kills at every change, failed syncs, and concurrent writers, readers and merges.
 
 ### query
 

@@ -1,7 +1,7 @@
 /// The manifest, and everything that depends on it: creating, opening, replaying and closing.
 ///
 ///   magic | generation u32 | collection u32 | seq u64 | checkpoint u64 | schema | routers u16, each
-///   length and bytes | units u32, each id u64, rows u32, dead u32, dead rows u32.. | xxh64 of all before
+///   length and bytes | units u32, each id u64, rows u32, dead u32, dead rows u32.. or a bitmap | xxh64 of all before
 ///
 /// It is written beside the old one, synced and renamed over it. `checkpoint` is where replay starts: every
 /// row logged before it is in a named unit, and every death before it is in the lists. Replaying a frame
@@ -23,12 +23,14 @@ priv struct Manifest {
 }
 priv struct Listed { priv id: lp.types.UnitId, priv rows: u32, priv dead: Vec<u32> }
 
-/// Makes a collection. It is durable on return and takes writes at once.
+/// Makes a collection. It is durable on return and takes writes at once. A crash can leave one that nobody
+/// was told of: if `dir` has a manifest, open it instead.
 pub fn Store.create(dir: str, id: u32, move schema: lp.types.Schema, o: Options) -> Store needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
     check_schema(schema)?
     check_options(o)?
     let lock = lp.disk.Disk.lock(dir)?
     errdefer lp.disk.Disk.close(lock)
+    if lp.disk.Disk.list(dir)?.contains(NAME) { fail .Invalid { why: "$dir already holds a collection" } }
     let routers: Vec<lp.router.Router> = []
     for f in schema.fields { if f.kind is .Vector { dim, metric } { routers.push(lp.router.Router.new(dim, metric)) } }
     let m = Manifest { generation: 0, id, seq: lp.types.Seq { n: 0 }, checkpoint: lp.wal.Lsn { n: 0 }, schema, routers: move routers, units: [] }
@@ -68,7 +70,7 @@ priv fn open_units(dir: str, m: Manifest, keys: lp.keymap.KeyMap, mut parts: Vec
     }
 }
 priv fn check_options(o: Options) fails { lp.types.Error } {
-    if o.fanout < 2 || o.max_unit_rows == 0 || o.max_unit_rows >= lp.keymap.MAX_ROWS || o.flush_bytes == 0 || o.slice_rows == 0 { fail invalid("options out of range") }
+    if o.fanout < 2 || o.max_unit_rows == 0 || o.fanout > 64 || o.max_unit_rows > 4_194_304 || o.flush_bytes == 0 || o.slice_rows == 0 { fail invalid("options out of range") }
 }
 priv fn assemble(dir: str, move m: Manifest, o: Options, lock: lp.disk.File, move parts: Vec<Part>, move keys: lp.keymap.KeyMap) -> Store {
     let Manifest { generation, id, seq, checkpoint, schema, routers, .. } = move m
@@ -81,9 +83,9 @@ priv fn assemble(dir: str, move m: Manifest, o: Options, lock: lp.disk.File, mov
         dir: dir.clone(), id, o, lock, keys: move keys,
         now: std.sync.Mutex.new(std.sync.Shared.new(move v)),
         line: std.sync.Mutex.new(Line { waiting: Vec.new_linear(), led: false }),
-        lead: std.sync.Mutex.new(Lead { replayed: [], replayed_bytes: 0, replayed_to: checkpoint, seq, logged: checkpoint }),
+        lead: std.sync.Mutex.new(Lead { replayed: [], replayed_bytes: 0, replayed_to: checkpoint, seq }),
         units: std.sync.Atomic.new(g.to_u64() << 32),
-        memory_work: std.sync.Mutex.new(()), file_work: std.sync.Mutex.new(()),
+        flush_work: std.sync.Mutex.new(()), file_work: std.sync.Mutex.new(()), merging: std.sync.Mutex.new([]),
         saved: std.sync.Mutex.new(Saved { generation: g, checkpoint, kept: Vec.new_linear() }),
     }
 }
@@ -114,8 +116,7 @@ fn Store.apply_replayed(s: Store, mut c: Lead) needs { lp.disk.Disk } fails { lp
     defer unpin(move v)
     let staged = s.stage(v, move ops)?
     // The last frame's own position: replaying it once more would be harmless.
-    c.logged = c.replayed_to
-    s.install(v, move staged, c.seq, c.logged)
+    s.install(v, move staged, c.seq, c.replayed_to)
 }
 /// Ends replay. Nothing but `pin`, `find` and `checkpoint` may be called before it.
 pub fn Store.start(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
@@ -132,14 +133,15 @@ pub fn Store.start(s: Store) needs { lp.disk.Disk, lp.wal.Log } fails { lp.types
 /// `flush` persisted come back from the log.
 pub fn Store.close(move s: Store) needs { lp.disk.Disk } { s.shut(false) }
 fn Store.shut(move s: Store, delete: bool) needs { lp.disk.Disk } {
-    let Store { lock, keys, now, line, lead, memory_work, file_work, saved, .. } = move s
+    let Store { lock, keys, now, line, lead, flush_work, file_work, merging, saved, .. } = move s
     let Saved { kept, .. } = std.sync.Mutex.into_inner(move saved)
     kept.drain_with() { move v => drop_version(move v, delete) }
     drop_version(std.sync.Mutex.into_inner(move now), delete)
     let Line { waiting, .. } = std.sync.Mutex.into_inner(move line)
     waiting.drain_with() { move t => { let Ticket { seat, .. } = move t; leave(move seat) } }
     let _ = std.sync.Mutex.into_inner(move lead)
-    std.sync.Mutex.into_inner(move memory_work)
+    std.sync.Mutex.into_inner(move flush_work)
+    let _ = std.sync.Mutex.into_inner(move merging)
     std.sync.Mutex.into_inner(move file_work)
     keys.close()
     lp.disk.Disk.close(lock)
@@ -200,6 +202,8 @@ priv fn encoded(v: std.sync.Shared<Version>, generation: u32, id: u32) -> (std.b
     let checkpoint = v.with() { v => put_manifest(v, generation, id, mut bytes) }
     (move bytes, checkpoint)
 }
+/// Whether a bitmap of the dead rows is smaller than their numbers.
+priv fn as_bits(dead: u32, rows: u32) -> bool { dead > rows / 32 }
 /// Encodes `v` and returns its checkpoint.
 priv fn put_manifest(v: Version, generation: u32, id: u32, mut out: std.bytes.Bytes) -> lp.wal.Lsn {
     let checkpoint = v.logged
@@ -225,6 +229,7 @@ priv fn put_manifest(v: Version, generation: u32, id: u32, mut out: std.bytes.By
         out.push_u32_le(p.dead.count())
         let dead = lp.rowset.RowSet.full(p.dead.rows())
         dead.minus(p.live())
+        if as_bits(p.dead.count(), p.dead.rows()) { for w in dead.words() { out.push_u64_le(w) }; continue }
         let r = dead.next(0)
         while r < dead.rows() { out.push_u32_le(r); r = dead.next(r + 1) }
     }
@@ -247,11 +252,18 @@ priv fn take_manifest(bytes: [u8]) -> Manifest fails { lp.types.Error } {
         let id = lp.types.UnitId { n: take_u64(mut r)? }
         let rows = take_u32(mut r)?
         let dead: Vec<u32> = []
-        for _j in 0..take_u32(mut r)? {
+        let n = take_u32(mut r)?
+        if as_bits(n, rows) {
+            for w in 0..(rows.to_u64() + 63) / 64 {
+                let bits = take_u64(mut r)?
+                for b in 0u64..64 { if bits >> b & 1 != 0 { dead.push((w * 64 + b).to_u32()) } }
+            }
+            if dead.len() != n.to_u64() || (n > 0 && dead[dead.len() - 1] >= rows) { fail bad("manifest dead rows") }
+        } else { for _j in 0..n {
             let row = take_u32(mut r)?
             if row >= rows { fail bad("manifest dead rows") }
             dead.push(row)
-        }
+        } }
         units.push(Listed { id, rows, dead: move dead })
     }
     Manifest { generation, id, seq, checkpoint, schema: move schema, routers: move routers, units: move units }
