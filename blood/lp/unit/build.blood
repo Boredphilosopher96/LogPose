@@ -6,7 +6,6 @@ struct Keys { priv bytes: std.bytes.Bytes, priv ends: Vec<u64> }
 fn Keys.new() -> Keys { Keys { bytes: std.bytes.Bytes.new(), ends: [] } }
 fn Keys.key(k: Keys, i: u64) -> [u8] from { k } { k.bytes.view_range(if i == 0 { 0 } else { k.ends[i - 1] }, k.ends[i]) }
 fn Keys.push(mut k: Keys, key: [u8]) { k.bytes.push_bytes(key); k.ends.push(k.bytes.len()) }
-fn Keys.clear(mut k: Keys) { k.bytes.clear(); k.ends.clear() }
 /// The length that every key has, or 0 when they differ.
 priv fn Keys.width(k: Keys) -> u32 {
     let n = k.ends.len()
@@ -18,16 +17,14 @@ priv fn Keys.width(k: Keys) -> u32 {
 
 struct Builder {
     priv sink: Sink, priv rows: u32, priv done: u32,
-    priv fields: Vec<lp.types.Field>, priv columns: Vec<Column>, priv nulls: Vec<lp.rowset.RowSet>, priv terms: Vec<Terms>, priv scored: Vec<Scored>,
+    priv fields: Vec<lp.types.Field>, priv columns: Vec<Column>, priv nulls: Vec<lp.rowset.RowSet>, priv terms: Vec<Terms>,
     priv blocks: Vec<u64>,
 }
-/// Postings of one field for its scored index.
-struct Scored { priv postings: Vec<lp.tindex.Posting>, priv lengths: Vec<u32> }
 
 priv fn has_index(f: lp.types.Field) -> bool {
     !(f.indexing is .None) && match f.kind { .Bytes | .Sparse | .Vector { .. } => false, _ => true }
 }
-priv fn has_scores(f: lp.types.Field) -> bool {
+fn has_scores(f: lp.types.Field) -> bool {
     match f.kind { .Sparse => !(f.indexing is .None), .Str => f.indexing is .Words, _ => false }
 }
 fn check_rows(n: u64) fails { lp.types.Error } {
@@ -35,12 +32,11 @@ fn check_rows(n: u64) fails { lp.types.Error } {
 }
 
 fn Builder.new(s: lp.types.Schema, rows: u32, file: Option<lp.disk.File>) -> Builder {
-    let b = Builder { sink: Sink.new(file), rows, done: 0, fields: s.fields.clone(), columns: [], nulls: [], terms: [], scored: [], blocks: [0] }
+    let b = Builder { sink: Sink.new(file), rows, done: 0, fields: s.fields.clone(), columns: [], nulls: [], terms: [], blocks: [0] }
     for f in s.fields {
         b.columns.push(Column { id: f.id, kind: f.kind, nulls: 0, null_rows: .None, nodes: [] })
         b.nulls.push(lp.rowset.RowSet.empty(rows))
         b.terms.push(Terms.new())
-        b.scored.push(Scored { postings: [], lengths: [] })
     }
     b.sink.begin(.Blocks, NO_FIELD)
     b
@@ -64,7 +60,6 @@ fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types
                 b.nulls[c].set(row)
             }
             if has_index(b.fields[c]) { b.terms[c].add(values[c], i, row)? }
-            if has_scores(b.fields[c]) { b.scored[c].add(values[c][i], row) }
         }
     }
     if b.sink.buf.len() - start >= 1u64 << 32 { fail .Invalid { why: "1,024 rows in key order take 4 GiB or more" } }
@@ -77,33 +72,42 @@ fn Builder.block(mut b: Builder, values: [Vec<lp.types.Value>]) fails { lp.types
 priv fn is_null(v: lp.types.Value) -> bool fails { lp.types.Error } {
     match v { .Null => true, .Json(text) => json_is_null(text)?, _ => false }
 }
-fn Scored.add(mut s: Scored, v: lp.types.Value, row: u32) {
-    match v {
-        .Str(text) => {
-            let words = lp.tindex.words(text)
-            s.lengths.push(words.len().to_u32())
-            words.sort()
-            let i: u64 = 0
-            while i < words.len() {
-                let j = i + 1
-                while j < words.len() && words[j] == words[i] { j += 1 }
-                s.postings.push(lp.tindex.Posting { term: std.bytes.of_str(words[i]), row, weight: (j - i).to_f32() })
-                i = j
-            }
-        },
-        .Sparse { dims, weights } => for i in 0..dims.len() {
-            let term: Vec<u8> = []
-            term.push_u32_be(dims[i])
-            s.postings.push(lp.tindex.Posting { term, row, weight: weights[i] })
-        },
-        _ => s.lengths.push(0),
+/// Writes the scored index of field `c` for new rows.
+priv fn Builder.new_scores(mut b: Builder, c: u64, rows: [Vec<lp.types.Value>], order: [u32]) {
+    let words = b.fields[c].kind is .Str
+    // Words are filed once per occurrence, so a run of equal pairs is a count.
+    let t = Terms.new()
+    let weights: Vec<f32> = []
+    let lengths: Vec<u32> = []
+    for r in 0..order.len {
+        let before = t.rows.len()
+        match rows[order[r].to_u64()][c] {
+            .Str(text) => lp.tindex.each_word(text) { w => t.bytes.push_bytes(w); t.close(r.to_u32()) },
+            .Sparse { dims, weights: w } => for i in 0..dims.len() { t.bytes.push_u32_be(dims[i]); t.close(r.to_u32()); weights.push(w[i]) },
+            _ => {},
+        }
+        if words { lengths.push((t.rows.len() - before).to_u32()) }
     }
+    b.sink.begin(.Scored, b.fields[c].id)
+    let index = lp.tindex.Builder.new(lengths, b.rows, mut b.sink.buf)
+    let sorted = term_order(t)
+    let i: u64 = 0
+    while i < sorted.len() {
+        let at = sorted[i].to_u64()
+        let row = t.rows[at]
+        let j = i + 1
+        while words && j < sorted.len() && t.rows[sorted[j].to_u64()] == row && std.bytes.eq(t.term(sorted[j].to_u64()), t.term(at)) { j += 1 }
+        index.add(t.term(at), row, if words { (j - i).to_f32() } else { weights[at] }, mut b.sink.buf)
+        i = j
+    }
+    lp.tindex.Builder.finish(move index, mut b.sink.buf)
+    b.sink.end()
 }
 
-/// Writes everything that follows the blocks and vectors. `keys` are in row order. `by_key` lists the rows in
+/// Writes everything that follows the blocks, vectors and scored indexes. `keys` are in row order. `by_key` lists the rows in
 /// key order when that is another.
 fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys, by_key: Option<Vec<u32>>) -> Unit fails { lp.types.Error } {
-    let Builder { sink, rows, fields, columns, nulls, terms, scored, blocks, .. } = move b
+    let Builder { sink, rows, fields, columns, nulls, terms, blocks, .. } = move b
     let s = move sink
 
     let width = keys.width()
@@ -126,13 +130,6 @@ fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys, by_key: Opti
             let t = terms[c].sorted()
             s.begin(.Index, fields[c].id)
             lp.oindex.build(t.bytes, t.ends, t.rows, rows, mut s.buf)
-            s.end()
-        }
-        if has_scores(fields[c]) {
-            scored[c].postings.sort_by() { x, y => match std.bytes.cmp(x.term, y.term) { .Equal => x.row.cmp(y.row), o => o } }
-            s.begin(.Scored, fields[c].id)
-            let lengths: [u32] = if fields[c].kind is .Sparse { [] } else { scored[c].lengths }
-            lp.tindex.build(scored[c].postings, lengths, rows, mut s.buf)
             s.end()
         }
     }
@@ -175,6 +172,7 @@ pub fn build(s: lp.types.Schema, id: lp.types.UnitId, rows: [Vec<lp.types.Value>
     }
     b.sink.end()
     for c in 0..s.fields.len() { if spec_at(s.fields[c].id, s.fields[c].kind) is .Some(spec) { b.new_vectors(c, spec, rows, order) } }
+    for c in 0..s.fields.len() { if has_scores(s.fields[c]) { b.new_scores(c, rows, order) } }
     Builder.finish(move b, id, keys, .None)?
 }
 /// A value for `Builder.block`, which has no use for the numbers of a vector.

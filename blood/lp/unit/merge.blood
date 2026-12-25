@@ -86,6 +86,7 @@ fn merge_into(s: lp.types.Schema, id: lp.types.UnitId, inputs: [std.sync.Shared<
 
     b.sink.end()
     for i in 0..filings.len() { b.merged_vectors(inputs, routers[i], o, filings[i])? }
+    for c in 0..s.fields.len() { if has_scores(s.fields[c]) { b.merged_scores(c, inputs, to)? } }
     let unit = Builder.finish(move b, id, o.keys, by_key)?
     if file is .Some(f) {
         // Everything before `held` is in the file already.
@@ -101,6 +102,22 @@ fn merge_into(s: lp.types.Schema, id: lp.types.UnitId, inputs: [std.sync.Shared<
     Merged { unit: move unit, to: move to }
 }
 fn given<T>(move r: Result<T, lp.types.Error>) -> T fails { lp.types.Error } { match move r { .Ok(x) => x, .Err(e) => fail e } }
+
+/// Joins the scored indexes of field `c`, so that no text is split into words again.
+priv fn Builder.merged_scores(mut b: Builder, c: u64, inputs: [std.sync.Shared<Unit>], to: [Vec<u32>]) needs { lp.disk.Disk } fails { lp.types.Error } {
+    // All are needed at once, and an input is only lent for a call, so these are copies.
+    let old: Vec<std.bytes.Bytes> = Vec.from_fn(inputs.len) { _i => std.bytes.Bytes.new() }
+    for i in 0..inputs.len { given(inputs[i].with() { u => try u.copy_scores(b.fields[c].id, mut old[i]) })? }
+    let parts: Vec<lp.tindex.Part> = []
+    for i in 0..old.len() { parts.push(lp.tindex.Part { index: old[i], to: to[i] }) }
+    b.sink.begin(.Scored, b.fields[c].id)
+    lp.tindex.merge(parts, b.rows, mut b.sink.buf)?
+    b.sink.end()
+    b.sink.flush()?
+}
+priv fn Unit.copy_scores(u: Unit, field: lp.types.FieldId, mut out: std.bytes.Bytes) needs { lp.disk.Disk } fails { lp.types.Error } {
+    out.push_bytes(u.peek(u.section(.Scored, field)?.whole(), mut Loaded.new())?)
+}
 
 fn numbers(from: u64, to: u64) -> Vec<u32> { Vec.from_fn(to - from) { i => (from + i).to_u32() } }
 
