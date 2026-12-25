@@ -262,7 +262,7 @@ test "commits from many threads all replay, each thread's in order" {
     }
 }
 
-/// Keeps the file until `n` commits wait for it.
+/// Keeps the file until `n` commits have joined the group that waits for it.
 priv fn hold(w: std.sync.Shared<std.sync.Mutex<Wal>>, q: std.sync.Shared<std.sync.Mutex<Queue>>, held: std.sync.Latch, n: u64) {
     w.with_mutex({ mut _file =>
         held.count_down()
@@ -281,8 +281,8 @@ test "commits that wait for the file share one sync" {
         let before = lp.disk_sim.Power.syncs()
         let good = std.sync.Atomic.new<u64>(0)
         let held = std.sync.Latch.new(1)
-        // Every one of them blocks, so each needs a thread. Two CPUs or fewer show no sharing.
-        let n = std.num.min(std.tasks.Tasks.width() - 1, 3)
+        // `hold` spins, so the commits need a second CPU. On one, this shows nothing.
+        let n: u64 = if std.tasks.Tasks.width() < 2 { 0 } else { 3 }
         std.tasks.parallel_for(n + 1, { t =>
             if t == 0 {
                 hold(w, q, held, n)
