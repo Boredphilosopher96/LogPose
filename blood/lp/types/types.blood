@@ -43,8 +43,8 @@ pub enum Value {
 }
 
 @derive(Copy, Eq, Show) pub enum Cmp { Eq, Ne, Lt, Le, Gt, Ge }
-/// Three-valued logic is not used: a comparison with a null field is false, and `Not` is its complement
-/// over live rows. `path` selects inside a JSON field and is empty otherwise.
+/// Three-valued logic is not used: a null field matches no `Eq`, `Lt`, `Le`, `Gt` or `Ge`. `Ne` and `Not`
+/// are complements over live rows, so a null field does match `Ne`. `path` selects inside a JSON field and is empty otherwise.
 pub enum Filter {
     True,
     Compare { field: FieldId, path: str, op: Cmp, value: Value },
@@ -84,5 +84,119 @@ pub struct Batch { pub schema: u32, pub writes: Vec<Write> }
 
 /// Order-preserving encoding: `cmp(encode(a), encode(b))` as bytes equals the order of the values.
 /// Appends to `out`. Used for keys and index terms, so its bytes are part of the file format.
-pub fn encode_key(values: [Value], mut out: std.bytes.Bytes) fails { Error } { let _ = values.len(); fail .Invalid { why: "todo" } }
-pub fn decode_key(bytes: [u8], kinds: [Scalar]) -> Vec<Value> fails { Error } { let _ = kinds.len(); let _ = bytes.len(); fail .Invalid { why: "todo" } }
+///
+/// Two tuples compare only if they have the same kinds in the same places, so no kind is written:
+///
+/// | Value | Bytes |
+/// | --- | --- |
+/// | `Bool` | `00` or `01` |
+/// | `I64`, `Time` | 8, big-endian, sign bit flipped |
+/// | `F64` | 8, big-endian; a positive number has its sign bit flipped, a negative one every bit |
+/// | `Str` | UTF-8 with each `00` written as `00 ff`, then `00 00` |
+///
+/// `-0.0` is written as `0.0`. NaN and the kinds that are not a `Scalar` fail `Invalid`, and then
+/// `out` is as it was before the call. Strings that start with `p` are the ones whose encoding starts with
+/// `encode(p)` without its last two bytes; `prefix_end` gives the end of that range.
+pub fn encode_key(values: [Value], mut out: std.bytes.Bytes) fails { Error } {
+    let start = out.len()
+    for i in 0..values.len {
+        match values[i] {
+            .Bool(v) => out.push_byte(if v { 1u8 } else { 0u8 }),
+            .I64(v) => out.push_u64_be(v.to_u64() ^ SIGN),
+            .Time(v) => out.push_u64_be(v.to_u64() ^ SIGN),
+            .F64(v) => {
+                if v.is_nan() {
+                    out.truncate(start)
+                    fail .Invalid { why: "NaN has no place in a key or an index" }
+                }
+                let bits = if v == 0.0 { 0u64 } else { v.to_bits() }
+                out.push_u64_be(if bits & SIGN == 0 { bits ^ SIGN } else { ~bits })
+            },
+            .Str(v) => push_escaped(v, mut out),
+            _ => {
+                out.truncate(start)
+                fail .Invalid { why: "only bool, i64, f64, time and str values can be a key or an index term" }
+            },
+        }
+    }
+}
+
+/// Appends to `out` the least bytes above everything that starts with `prefix`, as an exclusive end, and
+/// returns true. Returns false when nothing is above it, because `prefix` is empty or all `ff`: the
+/// range is then open.
+pub fn prefix_end(prefix: [u8], mut out: std.bytes.Bytes) -> bool {
+    let n = prefix.len
+    while n > 0 && prefix[n - 1] == 0xff { n -= 1 }
+    if n == 0 { return false }
+    out.push_bytes(prefix[..n - 1])
+    out.push_byte(prefix[n - 1] + 1)
+    true
+}
+
+/// The inverse of `encode_key`. Accepts only bytes that `encode_key` can write for `kinds`, so two
+/// different byte strings never decode to equal tuples. Anything else fails `Corrupt`.
+pub fn decode_key(bytes: [u8], kinds: [Scalar]) -> Vec<Value> fails { Error } {
+    let out: Vec<Value> = Vec.with_capacity(kinds.len)
+    let at: u64 = 0
+    for k in 0..kinds.len {
+        match kinds[k] {
+            .Bool => {
+                if at >= bytes.len || bytes[at] > 1 { fail bad_key(at) }
+                out.push(.Bool(bytes[at] == 1))
+                at += 1
+            },
+            .I64 => out.push(.I64((take_word(bytes, mut at)? ^ SIGN).to_i64())),
+            .Time => out.push(.Time((take_word(bytes, mut at)? ^ SIGN).to_i64())),
+            .F64 => {
+                let from = at
+                let w = take_word(bytes, mut at)?
+                let v = std.f64.from_bits(if w & SIGN != 0 { w ^ SIGN } else { ~w })
+                if v.is_nan() || w == ~SIGN { fail bad_key(from) }
+                out.push(.F64(v))
+            },
+            .Str => out.push(.Str(take_escaped(bytes, mut at)?)),
+        }
+    }
+    if at != bytes.len { fail bad_key(at) }
+    out
+}
+
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+
+priv fn bad_key(at: u64) -> Error { .Corrupt { at: "key byte $at" } }
+
+priv fn take_word(bytes: [u8], mut at: u64) -> u64 fails { Error } {
+    if bytes.len - at < 8 { fail bad_key(at) }
+    let w = std.bytes.load_u64_be(bytes, at)
+    at += 8
+    w
+}
+
+priv fn push_escaped(s: [u8], mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    while from < s.len {
+        let zero = std.bytes.find_byte(s, from, s.len, 0u8)
+        out.push_bytes(s[from..zero])
+        if zero == s.len { break }
+        out.push_u16_be(0x00ffu16)
+        from = zero + 1
+    }
+    out.push_u16_be(0u16)
+}
+
+priv fn take_escaped(bytes: [u8], mut at: u64) -> str fails { Error } {
+    let from = at
+    let text = std.bytes.Bytes.new()
+    loop {
+        let zero = std.bytes.find_byte(bytes, at, bytes.len, 0u8)
+        if bytes.len - zero < 2 { fail bad_key(zero) }
+        text.push_bytes(bytes[at..zero])
+        at = zero + 2
+        match bytes[zero + 1] {
+            0 => break,
+            0xff => text.push_byte(0u8),
+            _ => fail bad_key(zero + 1),
+        }
+    }
+    text.into_str() catch { std.Malformed { .. } => fail bad_key(from) }
+}
