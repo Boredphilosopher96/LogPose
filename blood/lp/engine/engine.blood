@@ -20,9 +20,10 @@ pub shareable service Engine {
 
 /// What has to happen in the background: flushes, merges, trimming the log, freeing dropped collections.
 pub shareable service Upkeep {
-    /// Runs one merge or flush, if any is due. Returns false when none is. Three tasks can find work at once.
+    /// Runs one merge or flush, or measures how to search the vectors of a collection that has grown, which
+    /// may take minutes. Returns false when nothing is due. Three tasks can find merges at once.
     fn merge() -> bool fails { lp.types.Error };
     /// Everything else, for one task of its own, so that long merges can't hold it up: keeps to the memory
-    /// limit, moves the log on, measures vector fields, and deletes what was dropped. Returns whether it did any.
+    /// limit, moves the log on, and deletes what was dropped. Returns whether it did any.
     fn guard() -> bool fails { lp.types.Error };
 }

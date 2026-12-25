@@ -16,12 +16,14 @@ pub fn parse(body: [u8]) -> std.json.Doc fails { lp.types.Error } {
     doc
 }
 
-/// Refuses members that are not in `known`, so a misspelt option is an error and not a silent default.
+/// Refuses members that are not in `known`, or come twice, so that nothing a client sent is silently ignored.
 priv fn only(n: std.json.DocNode, what: str, known: [str]) fails { lp.types.Error } {
+    let seen = 0u64
     let it = n.fields()
     while it.next(n) is .Some(f) {
-        let found = for k in known { if f.key_eq(k) { break true } } else { false }
-        if !found { fail .Invalid { why: "$what has no option '${f.key_str()}'" } }
+        let i = for j in 0..known.len { if f.key_eq(known[j]) { break j } } else { fail .Invalid { why: "$what has no option '${f.key_str()}'" } }
+        if seen >> i & 1 == 1 { fail .Invalid { why: "$what has '${f.key_str()}' twice" } }
+        seen = seen | (1u64 << i)
     }
 }
 priv fn need(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { lp.types.Error } {
@@ -35,7 +37,8 @@ pub fn read_schema(n: std.json.DocNode) -> lp.types.Schema fails { lp.types.Erro
     only(n, "a schema", ["key", "fields"])?
     let list = need(n, "fields")?
     if !list.is_array() { fail expected("'fields'", "an array") }
-    if list.len() > 4096 { fail invalid("a schema has at most 4096 fields") }
+    // Ids have 16 bits. The engine's own limit is lower.
+    if list.len() > std.u16.MAX.to_u64() { fail invalid("a schema has too many fields") }
     let fields: Vec<lp.types.Field> = Vec.with_capacity(list.len())
     let it = list.elems()
     while it.next(list) is .Some(f) {
@@ -151,12 +154,9 @@ priv fn read_value(n: std.json.DocNode, kind: lp.types.Kind, name: str) -> lp.ty
             while it.next(n) is .Some(e) { items.push(read_scalar(e, of, name)?) }
             .List(items)
         },
-        .Vector { dim, .. } => {
-            let v = read_floats(n, name)?
-            if v.len() != dim.to_u64() { fail .Invalid { why: "$name has ${v.len()} dimensions and needs $dim" } }
-            .Vector(v)
-        },
+        .Vector { .. } => .Vector(read_floats(n, name)?),
         .Sparse => {
+            if n.is_object() { only(n, name, ["dims", "weights"])? }
             let (dims, weights) = read_sparse(n, name)?
             .Sparse { dims, weights }
         },
@@ -254,6 +254,7 @@ priv fn read_row(n: std.json.DocNode, s: lp.types.Schema) -> Vec<lp.types.Value>
         let i = if hint < s.fields.len() && f.key_eq(s.fields[hint].name) { hint } else {
             field_index(s.fields, f.key()) ?? fail .Invalid { why: "there is no field '${f.key_str()}'" }
         }
+        if !(row[i] is .Null) { fail .Invalid { why: "a row has '${s.fields[i].name}' twice" } }
         row[i] = read_value(f.value, s.fields[i].kind, s.fields[i].name)?
         hint = i + 1
     }
@@ -368,6 +369,8 @@ priv fn read_operand(n: std.json.DocNode, kind: lp.types.Kind) -> lp.types.Value
     }
 }
 
+/// Each is a search of its own.
+priv const MAX_RANKS: u64 = 16
 priv const DEFAULT_LIMIT: u32 = 10
 priv const DEFAULT_RECALL: f32 = 0.95
 
@@ -382,6 +385,7 @@ pub fn read_query(n: std.json.DocNode, s: lp.types.Schema) -> lp.query.Query fai
             while it.next(r) is .Some(one) { rank.push(read_rank(kind, one, s)?) }
         } else { rank.push(read_rank(kind, r, s)?) }
     }
+    if rank.len() > MAX_RANKS { fail .Invalid { why: "a query joins at most $MAX_RANKS rankings" } }
     let order: Option<lp.query.Order> = if n.get("order") is .Some(o) {
         if o.is_object() {
             only(o, "'order'", ["field", "desc"])?
@@ -428,7 +432,12 @@ priv fn read_fields(n: std.json.DocNode, s: lp.types.Schema) -> Vec<lp.types.Fie
     if !list.is_array() { fail expected("'fields'", "an array of field names") }
     let out: Vec<lp.types.FieldId> = Vec.with_capacity(list.len())
     let it = list.elems()
-    while it.next(list) is .Some(f) { out.push(field_named(s.fields, f, "'fields'")?) }
+    while it.next(list) is .Some(f) {
+        let id = field_named(s.fields, f, "'fields'")?
+        // Otherwise a short request could ask for a large value a million times.
+        if out.contains(id) { fail expected("'fields'", "field names without repeats") }
+        out.push(id)
+    }
     out
 }
 

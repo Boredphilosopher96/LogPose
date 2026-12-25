@@ -5,7 +5,7 @@ namespace lp.server
 
 /// Requests that may run or wait for the disk at once.
 priv const WORKERS: u64 = 64
-/// Requests that may wait for a worker. More are refused with 503.
+/// Requests that may wait or run. More are refused with 503.
 priv const QUEUE: u64 = 1024
 priv const MAX_BODY: u64 = 33_554_432
 
@@ -27,7 +27,7 @@ priv fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Get, "/v1/collections/{name}", DESCRIBE, .Discard)?
     b.add_with_plan(.Delete, "/v1/collections/{name}", DROP, heavy)?
     b.add_with_plan(.Post, "/v1/collections/{name}/write", WRITE, heavy)?
-    b.add_with_plan(.Post, "/v1/collections/{name}/get", GET, .Buffer {})?
+    b.add_with_plan(.Post, "/v1/collections/{name}/get", GET, heavy)?
     b.add_with_plan(.Post, "/v1/collections/{name}/query", QUERY, heavy)?
     b.add_with_plan(.Post, "/v1/collections/{name}/count", COUNT, heavy)?
 }
@@ -145,7 +145,7 @@ priv layer StopWhen(stop: std.sync.Shared<Stop>): http.Ticker {
 priv fn stopping(stop: std.sync.Shared<Stop>) -> bool { stop.with { s => s.now.load(.Acquire) } }
 priv fn halt(stop: std.sync.Shared<Stop>) { stop.with { s => s.now.store(true, .Release) } }
 
-/// Serves until SIGINT or SIGTERM, then lets open requests finish. Says on standard error where it
+/// Serves until SIGINT or SIGTERM, then gives open requests five seconds to finish. Says on standard error where it
 /// listens, since port 0 picks a free one. `signals` has to be opened before any thread starts, or the
 /// signal ends the process at once.
 pub fn serve(addr: u32, port: u16, signals: std.sys.SignalWatcher)

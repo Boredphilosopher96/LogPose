@@ -21,11 +21,11 @@ An error is `{"error": {"code", "message"}}`:
 | 400 | `invalid` | The request can't mean anything. The message says why |
 | 404 | `not_found` | No such collection, row or route |
 | 405 | `method_not_allowed` | The route takes other methods, which `Allow` lists |
-| 503 | `busy` | Writes came faster than flushes and merges. Retry after a delay |
+| 503 | `busy` | Writes came faster than flushes and merges. Retry after a delay. If it lasts, the keys and indexes need more than `--memory`: only deletes are taken until then |
 | 500 | `unknown` | The disk failed during a change, which may or may not have been saved. If the log failed, changes are refused until a restart |
 | 500 | `io`, `corrupt` | The disk failed, or stored bytes are damaged |
 
-A body over 32 MiB gets a 413, and a request that finds 1,024 others waiting gets a 503, both without that JSON.
+A body over 32 MiB gets a 413, and a request that finds 1,024 others waiting or running gets a 503, both without that JSON.
 
 ## Schema
 
@@ -52,9 +52,9 @@ A schema is fixed once created. A `json` field takes new members at any time, an
 | `vector` | Array of numbers, or base64 of little-endian 32-bit floats. For 768 dimensions, base64 is half the size and parses nine times as fast |
 | `sparse` | `{"dims": [3, 9], "weights": [0.5, 1.2]}`, with `dims` ascending |
 
-- Limits: 1,024 fields, 16,384 dimensions for a vector and 65,536 for all vectors of a schema, 1,000 bytes for a key, 2 MiB for a row, 16 MiB for the paths and values of a JSON document.
+- Limits: 1,024 fields, 16,384 dimensions for a vector and 65,536 for all vectors of a schema, 1,000 bytes for a key, 2 MiB for a row, 1,048,576 writes in a request, 128 bytes for a name, 16 MiB for the paths and values of a JSON document.
 - Key fields are `bool`, `int`, `float`, `time` or `string`.
-- `metric` is `cosine` (the default), `l2` or `dot`.
+- `metric` is `cosine` (the default; it refuses vectors of length zero), `l2` or `dot`.
 - `index` is `auto` (the default), `words` for full text on a string field, or `none`.
 - Fields may be null unless they are in the key or say `"nullable": false`.
 
@@ -80,7 +80,7 @@ Send many rows in one request, or many requests at once. Either way they share a
 | `after` | The `next` of the previous reply, for the page after it |
 | `explain` | `true` adds how the query ran |
 
-The reply is `{"rows": [{"score", "row"}], "next"}`. A higher `score` is better. For `l2` it is minus the squared distance. Several rankings, or an array of them, are joined by reciprocal rank. `score` is there only with a ranking, and `next` only without one, when there are more rows.
+The reply is `{"rows": [{"score", "row"}], "next"}`. A higher `score` is better. For `l2` it is minus the squared distance. Several rankings, or an array of them, 16 at most, are joined by reciprocal rank. `score` is there only with a ranking, and `next` only without one, when there are more rows.
 
 ## Filters
 
@@ -95,4 +95,4 @@ The reply is `{"rows": [{"score", "row"}], "next"}`. A higher `score` is better.
 | `is_null` | Null. Takes no `value` |
 | `match`, `match_any` | Text with all, or any, of these words |
 
-For a `json` field, `"path": "a.b"` names the member to compare.
+For a `json` field, `"path": "a.b"` names the member to compare. Filters nest 32 deep at most.

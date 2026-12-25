@@ -7,7 +7,7 @@ priv const CATALOG: str = "catalog"
 /// cut short. Their files are deleted before the id leaves the list. An id is never used twice, so
 /// log frames of a dropped collection can't reach another. `log` is a position the log had reached: where
 /// to open it when no collection says.
-@derive(Eq, Show) struct Catalog { next: u32, log: lp.wal.Lsn, gone: Vec<u32>, named: Vec<Named> }
+struct Catalog { next: u32, log: lp.wal.Lsn, gone: Vec<u32>, named: Vec<Named> }
 @derive(Eq, Show) struct Named { id: u32, name: str }
 
 fn taken(name: str) -> lp.types.Error { .Invalid { why: "there is already a collection '$name'" } }

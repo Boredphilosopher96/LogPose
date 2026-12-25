@@ -150,7 +150,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - The catalog on disk is right before files are deleted or the log is trimmed. A collection's id is never used again.
 - The log holds everything from the lowest checkpoint on.
 - A request names a collection once. If it is dropped meanwhile the rest of the request is `NotFound`, also when a new one has its name.
-- `Upkeep.guard` runs in a task of its own, so that a long merge never delays the flush that lets refused writes in again.
+- `Upkeep.guard` runs in a task of its own, so that a long merge or calibration never delays the flush that lets refused writes in again.
 - Proof: `lp.server` sends both the same requests over HTTP, with restarts, kills, power cuts and failed syncs between and during them.
 
 ### server

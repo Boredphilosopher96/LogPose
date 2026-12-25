@@ -97,7 +97,7 @@ test "bad requests say what is wrong and change nothing" {
 test "no damaged body stops the server" (seed: u64) {
     provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api } {
         let _ = call("PUT", "/v1/collections/shop", SCHEMA)
-        let s = std.hash.mix64(seed)
+        let s = std.hash.mix64(seed + 1)
         for _i in 0u64..200 {
             let bytes = std.bytes.of_str(ROWS)
             for _j in 0u64..1 + roll(mut s, 3) { bytes[roll(mut s, bytes.len())] = roll(mut s, 128).to_u8() }

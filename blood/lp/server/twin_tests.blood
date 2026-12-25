@@ -16,7 +16,7 @@ priv const TWO_KEYS: str = """
 """
 
 /// `faulty` if the disk may fail.
-priv struct Dice { s: u64, stamp: u64, faulty: bool }
+priv struct Dice { s: u64, stamp: u64, faulty: bool, asked: u64 = 0, busy: u64 = 0 }
 priv fn Dice.roll(mut d: Dice, n: u64) -> u64 { roll(mut d.s, n) }
 priv fn Dice.key(mut d: Dice) -> str { "[${d.roll(6)},\"${if d.roll(2) == 0 { "x" } else { "a longer key" }}\"]" }
 /// No two rows are as far from any query as each other, so the order of the answer is settled.
@@ -37,10 +37,12 @@ priv fn Dice.write(mut d: Dice) -> (str, str) {
 priv const NAMES: [str; 3] = ["one", "two", "three"]
 priv const ALL: str = "\"fields\":[\"a\",\"b\",\"stamp\",\"text\",\"v\"]"
 
+/// A failed disk may cost an answer, but never makes data look damaged.
+priv fn disk_failed(reply: str) -> bool { reply.contains("{\"error\":{\"code\":\"io\"") || reply.contains("{\"error\":{\"code\":\"unknown\"") }
 /// Both answer the same, unless a disk that may fail did.
 priv fn agree(d: Dice, method: str, path: str, body: str) -> bool needs { Twin, http.Exchange, http.SseHub, http.PipeLane } {
     let real = call(method, path, body)
-    if d.faulty && real.0 >= 500 { return true }
+    if d.faulty && disk_failed(real.1) { return true }
     let want = Twin.call(method, path, body)
     if real != want { dbg("$method $path $body: ${real.0} ${real.1} but the model says ${want.0} ${want.1}") }
     real == want
@@ -80,7 +82,7 @@ priv fn ask(mut d: Dice) -> bool needs { Twin, http.Exchange, http.SseHub, http.
     let rank = "\"near\":{\"field\":\"v\",\"vector\":[${d.roll(d.stamp * 8 + 1)}.25,0],\"recall\":1},"
     let query = "${if d.roll(2) == 0 { rank } else { order }}$filter,\"limit\":${1 + d.roll(7)}"
     let real = pages(true, "$at/query", query)
-    if d.faulty && real.contains("500 {") { return true }
+    if d.faulty && disk_failed(real) { return true }
     let want = pages(false, "$at/query", query)
     assert !want.starts_with("400")
     if real != want { dbg("$at $query\n$real but the model says\n$want") }
@@ -113,7 +115,8 @@ priv fn change(mut d: Dice, mut doubt: Option<Doubt>) -> bool needs { Twin, http
     }
     let got = call(method, path, body)
     // Refused, until some upkeep runs.
-    if got.0 == 503 { return true }
+    d.asked += 1
+    if got.0 == 503 { d.busy += 1; return true }
     if got.0 >= 500 { doubt = .Some(Doubt { method, path, body, check, sign }); return false }
     let want = Twin.call(method, path, body)
     if got != want { dbg("$method $path $body: ${got.0} ${got.1} but the model says ${want.0} ${want.1}") }
@@ -135,12 +138,12 @@ priv fn upkeep() -> bool needs { lp.engine.Upkeep } fails { lp.types.Error } { l
 /// One process: opens the directory, compares, and works until it ends or the disk fails.
 priv fn life(mut d: Dice, mut doubt: Option<Doubt>, steps: u64) -> bool needs { Twin, lp.disk.Disk } fails { lp.types.Error } {
     let tiny = lp.collection.Options { flush_bytes: 1500 + d.roll(4) * 1500, fanout: 2, max_unit_rows: 40, slice_rows: 3 }
-    let (found, log) = lp.engine.open("data", lp.engine.Options { store: tiny, log: lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 } })?
+    let (found, log) = lp.engine.open("data", lp.engine.Options { memory: 8_000 << d.roll(4) * 2, calibrate_from: 5, store: tiny, log: lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 } })?
     provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found), http.SseHub.None, http.PipeLane.None, Api } {
         settle(mut doubt)
         if !same(d) { return false }
         for _i in 0..steps {
-            if d.roll(3) == 0 { match try upkeep() { .Ok(_) => (), .Err(e) => if e is .Corrupt { .. } | .Invalid { .. } { dbg("upkeep: $e"); return false } } }
+            if d.roll(3) == 0 { match try { if d.roll(2) == 0 { lp.engine.Upkeep.merge()? } else { lp.engine.Upkeep.guard()? } } { .Ok(_) => (), .Err(e) => if e is .Corrupt { .. } | .Invalid { .. } { dbg("upkeep: $e"); return false } } }
             else if d.roll(3) == 0 { if !ask(mut d) { return false } }
             else if !change(mut d, mut doubt) {
                 // Upkeep goes on after a failed change, and must not act on what may not have been saved.
@@ -154,19 +157,20 @@ priv fn life(mut d: Dice, mut doubt: Option<Doubt>, steps: u64) -> bool needs { 
 
 test "the engine answers as the model does, across restarts" (seed: u64) {
     provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api, Model, lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
-        let d = Dice { s: std.hash.mix64(seed), stamp: 0, faulty: false }
+        let d = Dice { s: std.hash.mix64(seed + 1), stamp: 0, faulty: false }
         let doubt: Option<Doubt> = .None
         for _i in 0u64..12 {
             assert life(mut d, mut doubt, 60)? && doubt is .None
             lp.disk_sim.Power.kill()
         }
+        assert d.busy * 4 < d.asked
     }
 }
 
 test "power cuts, kills and failed syncs lose nothing that was acknowledged" (seed: u64) {
     for n in 0u64..12 {
         provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api, Model, lp.disk_sim.Sim(lp.disk_sim.Faults { seed: seed + n, fail_sync_every: if n % 3 == 0 { 20 } else { 0 } }) } {
-            let d = Dice { s: std.hash.mix64(seed * 100 + n), stamp: 0, faulty: true }
+            let d = Dice { s: std.hash.mix64(seed * 100 + n + 1), stamp: 0, faulty: true }
             let doubt: Option<Doubt> = .None
             for _i in 0u64..12 {
                 lp.disk_sim.Power.cut(if n % 3 == 0 { 0 } else { 1 + d.roll(150) })

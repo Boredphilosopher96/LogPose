@@ -31,6 +31,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Pol
 priv fn run(args: Args, signals: std.sys.SignalWatcher) -> u8
     needs { lp.disk.Disk, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { lp.types.Error }
 {
+    if args.memory < 64 { std.sys.Stdio.eprintln("logpose: --memory has to be at least 64"); return 1 }
     let (found, log) = lp.engine.open(args.dir, lp.engine.Options { memory: args.memory.saturating_mul(1_048_576) })?
     let stop = std.sync.Atomic.new(false)
     provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found) } {
@@ -43,8 +44,8 @@ priv fn run(args: Args, signals: std.sys.SignalWatcher) -> u8
     }
 }
 
-priv fn tend_all(stop: std.sync.Atomic<bool>) needs { lp.engine.Upkeep, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } { let _ = std.tasks.run_workers(4) { i => tend(i == 0, stop) } }
-/// One task guards, and three merge.
+priv fn tend_all(stop: std.sync.Atomic<bool>) needs { lp.engine.Upkeep, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } { let _ = std.tasks.run_workers(5) { i => tend(i == 0, stop) } }
+/// One task guards, three merge, and one more keeps merges going while another measures vectors.
 priv fn tend(guards: bool, stop: std.sync.Atomic<bool>) needs { lp.engine.Upkeep, std.sys.Clock, std.sys.Stdio } {
     while !stop.load(.Acquire) {
         let busy = try { if guards { lp.engine.Upkeep.guard()? } else { lp.engine.Upkeep.merge()? } } catch { e => { std.sys.Stdio.eprintln("logpose: background work failed: $e"); std.sys.Clock.sleep(std.time.seconds(1)); false } }

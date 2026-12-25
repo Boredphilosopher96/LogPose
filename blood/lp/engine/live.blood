@@ -7,7 +7,13 @@ namespace lp.engine
 
 /// `memory` is what all collections together may hold in memory. It bounds key maps and indexes as well as
 /// rows that wait for a flush, so writes are refused once it is spent.
-@derive(Copy, Show) pub struct Options { pub memory: u64 = 4_294_967_296, pub store: lp.collection.Options = lp.collection.Options {}, pub log: lp.wal.Options = lp.wal.Options {} }
+@derive(Copy, Show) pub struct Options {
+    pub memory: u64 = 4_294_967_296,
+    /// Vector searches are calibrated once a collection has this many rows. Below, they compare every match.
+    pub calibrate_from: u64 = 10_000,
+    pub store: lp.collection.Options = lp.collection.Options {},
+    pub log: lp.wal.Options = lp.wal.Options {},
+}
 
 /// The log may hold this many flushes' worth of writes that some collection still needs from it. More
 /// makes restarts slower, less writes more small files.
@@ -23,6 +29,8 @@ priv struct Running {
     priv dir: str, priv o: Options, priv lock: lp.disk.File,
     /// The memory in use when `guard` last looked.
     priv used: std.sync.Atomic<u64>,
+    /// Where the next `merge` starts to look, so that every collection gets its turn.
+    priv turn: std.sync.Atomic<u64>,
     priv admin: std.sync.Mutex<Admin>, priv tables: std.sync.Mutex<Vec<std.sync.Shared<Table>>>,
 }
 
@@ -162,7 +170,8 @@ pub layer Engine.Live(move found: Opened): Engine, Upkeep needs { lp.disk.Disk, 
         }
     }
     fn write(id: u32, move b: lp.types.Batch) fails { lp.types.Error } {
-        if e.used.load(.Relaxed) > e.o.memory { fail .Busy }
+        // Deleting is the way out when the keys alone take all the memory.
+        if e.used.load(.Relaxed) > e.o.memory && b.writes.any({ w => w is .Put { .. } }) { fail .Busy }
         let t = table_where(e.tables) { t => t.id == id }?
         defer let_go(move t)
         let writes = b.writes
@@ -203,8 +212,13 @@ pub layer Engine.Live(move found: Opened): Engine, Upkeep needs { lp.disk.Disk, 
         defer ts.drain_with() { move t => let_go(move t) }
         // One collection that can't merge must not hold up the rest.
         let failed: Option<lp.types.Error> = .None
-        for i in 0..ts.len() {
+        let from = e.turn.fetch_add(1, .Relaxed) % std.num.max(ts.len(), 1)
+        for n in 0..ts.len() {
+            let i = (from + n) % ts.len()
             match ts[i].with({ t => try t.store.maintain() }) { .Ok(did) => if did { return true }, .Err(why) => failed = .Some(why) }
+        }
+        for i in 0..ts.len() {
+            match ts[i].with({ t => try calibrate(t, e.o.calibrate_from) }) { .Ok(did) => if did { return true }, .Err(why) => failed = .Some(why) }
         }
         if failed is .Some(why) { fail why.clone() }
         false
@@ -212,19 +226,23 @@ pub layer Engine.Live(move found: Opened): Engine, Upkeep needs { lp.disk.Disk, 
     fn guard() -> bool fails { lp.types.Error } {
         let ts = everyone(e.tables)
         defer ts.drain_with() { move t => let_go(move t) }
-        if relieve(ts, e.o, e.used)? || catch_up(ts, e.o)? { return true }
-        for i in 0..ts.len() { if given(ts[i].with() { t => try calibrate(t) })? { return true } }
-        e.admin.with() { mut a => tidy(mut a, e.dir, e.tables)? }
+        // A collection that can't flush must not stop the log of the others from being trimmed.
+        let flushed = try { relieve(ts, e.o, e.used)? || catch_up(ts, e.o)? }
+        if flushed is .Ok(true) { return true }
+        let tidied = e.admin.with() { mut a => tidy(mut a, e.dir, e.tables)? }
+        let _ = given(flushed)?
+        tidied
     }
 }
 /// Takes writes from here on. The collections had to wait for the shared log.
 priv fn running(move f: Opened) -> Running needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
     let Opened { dir, o, lock, catalog, tables } = move f
     let e = Running {
-        dir, o, lock, used: std.sync.Atomic.new(0), tables: std.sync.Mutex.new(move tables),
-        admin: std.sync.Mutex.new(Admin { catalog, saved: true }),
+        dir, o, lock, used: std.sync.Atomic.new(0), turn: std.sync.Atomic.new(0), tables: std.sync.Mutex.new(move tables),
+        admin: std.sync.Mutex.new(Admin { catalog, saved: false }),
     }
-    let started = e.tables.with() { mut ts => try start_all(ts) }
+    // Written again, because a failed sync of the directory may have left the file on disk an older one.
+    let started = try { e.tables.with() { mut ts => start_all(ts)? }; e.admin.with() { mut a => save(mut a, e.dir)? } }
     if started is .Err(why) { shut(move e); fail why.clone() }
     e
 }
@@ -278,13 +296,15 @@ priv fn catch_up(ts: Vec<std.sync.Shared<Table>>, o: Options) -> bool needs { lp
     false
 }
 /// Measures how far queries must look for each recall, once a collection has grown fourfold.
-priv fn calibrate(t: Table) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+priv fn calibrate(t: Table, from: u64) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
     let rows = t.store.stats().rows
-    if rows < 10_000 || rows / 4 < t.betas.with({ mut b => b.rows }) { return false }
+    // Claims the work, since other tasks look too. If it fails, searches stay exact until the next growth.
+    let due = t.betas.with() { mut b => if rows < from || rows / 4 < b.rows { false } else { b.rows = rows; true } }
+    if !due { return false }
     let v = t.store.pin()
     defer lp.collection.unpin(move v)
     let all = given(v.with() { v => try calibrate_all(v) })?
-    t.betas.with() { mut b => { b.rows = rows; b.all = all } }
+    t.betas.with() { mut b => b.all = all }
     true
 }
 priv fn calibrate_all(v: lp.collection.Version) -> Vec<lp.query.Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
