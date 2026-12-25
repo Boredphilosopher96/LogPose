@@ -154,10 +154,11 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - The scan visits a node's rows in all units, plus rows filed under its ancestors, each once per query. `ROOT` rows are always scanned.
 - `estimate`s and actuals both appear in `Explain`.
 - A filter that bounds the key walks key order and stops at the limit, unless few rows in the range meet the other conditions.
-- Rows are fetched in steps of at most 16 MiB, or one row, from all units in one `read_many`. A page fails `Invalid` once its values pass 64 MiB, also when equal values are stored once.
+- Rows are fetched in steps of at most 16 MiB, or one row. A page's fields and exact distances come from all units in one `read_many`. A page fails `Invalid` once its values pass 64 MiB, also when equal values are stored once.
 - Exact distances are taken for the best `max(limit, 10)` candidates, then for those that could still get in, going by the worst error among the first. A tight cluster in front can hide a larger error behind it: 7 of 525 results were lost in a test built for that.
 - `run`, `count` and `calibrate` check the whole request, also on an empty collection. Callers don't repeat it.
 - The engine stores what `calibrate` returns, for all vector fields in one list, and passes the list to `run`.
+- Calibration can only widen the search that the reference run below needed for a recall. It asks with stored rows, which lie closer to other rows than real queries do: at 1M rows a request for 0.95 got 0.892 when it could also narrow it.
 - A higher `Row.score` is always better. `next` holds the order value and the key, so a scroll survives merges and restarts.
 - Proof: against brute force over random versions of real units. A recall of 1 equals it for every filter. Visiting every cluster can still miss a row, because codes choose the pool that exact distances are taken for.
 
