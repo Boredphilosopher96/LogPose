@@ -145,7 +145,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - `run`, `count` and `calibrate` check the whole request, also on an empty collection. Callers don't repeat it.
 - The engine stores what `calibrate` returns, for all vector fields in one list, and passes the list to `run`.
 - A higher `Row.score` is always better. `next` holds the order value and the key, so a scroll survives merges and restarts.
-- Proof: with `beta` large enough to visit everything, results equal an exact scan for random filters.
+- Proof: against brute force over random versions of real units. A recall of 1 equals it for every filter. Visiting every cluster can still miss a row, because codes choose the pool that exact distances are taken for.
 
 ### engine
 

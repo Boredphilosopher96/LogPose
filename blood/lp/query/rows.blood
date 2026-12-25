@@ -1,41 +1,9 @@
-/// What the operators read from: the units of one version by slot, `0..slots()`, with dead rows
-/// already gone from every set. A service, so the same operators run on a version and on the tests' model.
+/// Reads of one unit of a version, by its slot in `Version.parts`. A unit is shared, and is lent only to a
+/// closure, so each read is a function of its own. Dead rows are already gone from every set.
 namespace lp.query
 
-priv service Rows {
-    fn slots() -> u32;
-    fn rows(slot: u32) -> u32;
-    fn live(slot: u32) -> u32;
-    fn estimate(slot: u32, f: lp.types.Filter) -> (u32, u32);
-    /// The live rows that match.
-    fn select(slot: u32, f: lp.types.Filter) -> lp.rowset.RowSet fails { lp.types.Error };
-    fn fetch(slot: u32, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> fails { lp.types.Error };
-    /// Whether a row, given as the schema's fields in order, matches.
-    fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error };
-
-    fn probe(s: lp.types.Schema, field: lp.types.FieldId, vector: [f32], beta: f32) -> Probe fails { lp.types.Error };
-    /// The next leaf to visit, nearest first.
-    fn step(mut p: Probe) -> Option<lp.router.Step>;
-    /// The nodes above a leaf, `ROOT` included.
-    fn above(p: Probe, leaf: lp.types.NodeId, mut out: Vec<lp.types.NodeId>);
-    fn node_rows(slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32);
-    /// Readies the probe for `scan`s of one node.
-    fn aim(mut p: Probe, node: lp.types.NodeId);
-    fn scan(slot: u32, node: lp.types.NodeId, p: Probe, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 fails { lp.types.Error };
-    fn exact(slot: u32, field: lp.types.FieldId, vector: [f32], rows: [u32], mut out: Vec<f32>) fails { lp.types.Error };
-
-    /// Adds the unit's totals and each term's holders.
-    fn corpus(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], mut sum: lp.tindex.Totals, mut holders: Vec<u64>) fails { lp.types.Error };
-    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch) -> u64 fails { lp.types.Error };
-
-    /// Rows, dead ones too, in key order from the first key at or after `from`.
-    fn by_key(slot: u32, from: [u8], each: ([u8], u32) -> bool) fails { lp.types.Error };
-    /// The rows of `keep` by (term, row) from the term `from`, up or down. Null rows are left out.
-    fn by_term(slot: u32, field: lp.types.FieldId, from: [u8], desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool) fails { lp.types.Error };
-}
-
 /// One vector query on its way through the clusters.
-priv struct Probe { priv field: lp.types.FieldId, priv router: u64, priv vector: Vec<f32>, priv code: lp.quant.Query, priv walk: lp.router.Walk }
+priv struct Probe { priv field: lp.types.FieldId, priv router: u64, priv code: lp.quant.Query, priv walk: lp.router.Walk }
 
 /// The router's place in `Version.routers`: they follow the schema's vector fields in order.
 priv fn router_of(s: lp.types.Schema, field: lp.types.FieldId) -> u64 {
@@ -43,75 +11,80 @@ priv fn router_of(s: lp.types.Schema, field: lp.types.FieldId) -> u64 {
     for f in s.fields { if f.id == field { break }; if f.kind is .Vector { .. } { n += 1 } }
     n
 }
-
-priv layer LiveRows(v: view lp.collection.Version): Rows needs { lp.disk.Disk } {
-    fn slots() -> u32 { v.parts.len().to_u32() }
-    fn rows(slot: u32) -> u32 { v.parts[slot.to_u64()].dead.rows() }
-    fn live(slot: u32) -> u32 { v.parts[slot.to_u64()].dead.rows() - v.parts[slot.to_u64()].dead.count() }
-    fn estimate(slot: u32, f: lp.types.Filter) -> (u32, u32) { std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => u.estimate(f) } }
-    fn select(slot: u32, f: lp.types.Filter) -> lp.rowset.RowSet fails { lp.types.Error } {
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try u.select(f) }
-        let set = r?
-        if v.parts[slot.to_u64()].dead.count() > 0 { set.minus_dead(v.parts[slot.to_u64()].dead) }
-        set
-    }
-    fn fetch(slot: u32, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> fails { lp.types.Error } {
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try u.fetch(rows, fields) }
-        r?
-    }
-    fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error } { lp.unit.matches(s, row, f)? }
-    fn probe(s: lp.types.Schema, field: lp.types.FieldId, vector: [f32], beta: f32) -> Probe fails { lp.types.Error } {
-        let .Some(spec) = lp.unit.spec_of(s, field) else { fail .Invalid { why: "field ${field.n} has no vector index" } }
-        let router = router_of(s, field)
-        if router >= v.routers.len() { fail .Invalid { why: "field ${field.n} has no router yet" } }
-        let walk = std.sync.Shared.with(v.routers[router]) { r => r.walk(vector, beta) }
-        Probe { field, router, vector: vector.to_vec(), code: lp.quant.Query.new(spec, vector), walk: move walk }
-    }
-    fn step(mut p: Probe) -> Option<lp.router.Step> { p.walk.next() }
-    fn above(p: Probe, leaf: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) { std.sync.Shared.with(v.routers[p.router]) { r => r.ancestors(leaf, mut out) } }
-    fn node_rows(slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => u.node_rows(field, node) } }
-    fn aim(mut p: Probe, node: lp.types.NodeId) { std.sync.Shared.with(v.routers[p.router]) { r => p.code.aim(r.centroid(node)) } }
-    fn scan(slot: u32, node: lp.types.NodeId, p: Probe, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 fails { lp.types.Error } {
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try u.scan(p.field, node, p.code, keep, slot, mut top) }
-        r?
-    }
-    fn exact(slot: u32, field: lp.types.FieldId, vector: [f32], rows: [u32], mut out: Vec<f32>) fails { lp.types.Error } {
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try u.exact(field, vector, rows, mut out) }
-        r?
-    }
-    fn corpus(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], mut sum: lp.tindex.Totals, mut holders: Vec<u64>) fails { lp.types.Error } {
-        let got = std.bytes.Bytes.new()
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try add_corpus(u, field, terms, mut got, mut sum, mut holders) }
-        r?
-    }
-    fn score(slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch) -> u64 fails { lp.types.Error } {
-        let got = std.bytes.Bytes.new()
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try score_unit(u, field, terms, how, keep, slot, mut got, mut top, mut s) }
-        r?
-    }
-    fn by_key(slot: u32, from: [u8], each: ([u8], u32) -> bool) fails { lp.types.Error } {
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try u.keys_from(from, each) }
-        r?
-    }
-    fn by_term(slot: u32, field: lp.types.FieldId, from: [u8], desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool) fails { lp.types.Error } {
-        let r = std.sync.Shared.with(v.parts[slot.to_u64()].unit) { u => try u.walk(field, "", from, desc, keep, each) }
-        r?
-    }
+priv fn probe(v: lp.collection.Version, field: lp.types.FieldId, vector: [f32], beta: f32) -> Probe fails { lp.types.Error } {
+    let router = router_of(v.schema, field)
+    let .Some(spec) = lp.unit.spec_of(v.schema, field) else { fail bad("field ${field.n} is not a vector") }
+    if router >= v.routers.len() { fail .Corrupt { at: "the router of field ${field.n} is missing" } }
+    Probe { field, router, code: lp.quant.Query.new(spec, vector), walk: v.routers[router].with() { r => r.walk(vector, beta) } }
+}
+/// The nodes above a leaf, `ROOT` included.
+priv fn above(v: lp.collection.Version, p: Probe, leaf: lp.types.NodeId, mut out: Vec<lp.types.NodeId>) { v.routers[p.router].with() { r => r.ancestors(leaf, mut out) } }
+/// Readies the probe for `scan_in` of one node.
+priv fn aim(v: lp.collection.Version, mut p: Probe, node: lp.types.NodeId) { v.routers[p.router].with() { r => p.code.aim(r.centroid(node)) } }
+priv fn node_rows(v: lp.collection.Version, slot: u32, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { v.parts[slot.to_u64()].unit.with() { u => u.node_rows(field, node) } }
+priv fn scan_in(v: lp.collection.Version, slot: u32, node: lp.types.NodeId, p: Probe, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = v.parts[slot.to_u64()].unit.with() { u => try u.scan(p.field, node, p.code, keep, slot, mut top) }
+    r?
+}
+priv fn exact_in(v: lp.collection.Version, slot: u32, field: lp.types.FieldId, vector: [f32], rows: [u32], mut out: Vec<f32>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = v.parts[slot.to_u64()].unit.with() { u => try u.exact(field, vector, rows, mut out) }
+    r?
 }
 
-priv fn add_corpus(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.Term], mut got: std.bytes.Bytes, mut sum: lp.tindex.Totals, mut holders: Vec<u64>)
+/// The live rows that match.
+priv fn select_in(v: lp.collection.Version, slot: u32, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+    among_in(v, slot, f, v.parts[slot.to_u64()].live())?
+}
+/// The rows of `within` that match. Costs what `within` covers, not what the unit holds.
+priv fn among_in(v: lp.collection.Version, slot: u32, f: lp.types.Filter, within: lp.rowset.RowSet) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = v.parts[slot.to_u64()].unit.with() { u => try u.select(f, within) }
+    r?
+}
+priv fn estimate_in(v: lp.collection.Version, slot: u32, f: lp.types.Filter) -> (u32, u32) { v.parts[slot.to_u64()].unit.with() { u => u.estimate(f) } }
+/// One row of values for each of `rows`.
+priv fn fetch_in(v: lp.collection.Version, slot: u32, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = v.parts[slot.to_u64()].unit.with() { u => try u.fetch(rows, fields) }
+    r?
+}
+/// Rows, dead ones too, in key order from the first key at or after `from`.
+priv fn walk_keys(v: lp.collection.Version, slot: u32, from: [u8], each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = v.parts[slot.to_u64()].unit.with() { u => try u.keys_from(from, each) }
+    r?
+}
+/// The rows of `keep` by (term, row) from the term `from`, up or down. Null rows are left out.
+priv fn walk_terms(v: lp.collection.Version, slot: u32, field: lp.types.FieldId, from: [u8], desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = v.parts[slot.to_u64()].unit.with() { u => try u.walk(field, "", from, desc, keep, each) }
+    r?
+}
+
+/// Adds the unit's totals and each term's holders, over the rows that have the field.
+priv fn corpus_in(v: lp.collection.Version, slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], mut sum: lp.tindex.Totals, mut holders: Vec<u64>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let r = v.parts[slot.to_u64()].unit.with() { u => try add_corpus(u, field, terms, mut sum, mut holders) }
+    r?
+}
+priv fn score_in(v: lp.collection.Version, slot: u32, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch)
+    -> u64 needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let r = v.parts[slot.to_u64()].unit.with() { u => try score_unit(u, field, terms, how, keep, slot, mut top, mut s) }
+    r?
+}
+priv fn add_corpus(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.Term], mut sum: lp.tindex.Totals, mut holders: Vec<u64>)
     needs { lp.disk.Disk } fails { lp.types.Error }
 {
+    let got = std.bytes.Bytes.new()
     let index = u.scored(field, mut got)?
     if index.len == 0 { return }
     let t = lp.tindex.totals(index)?
-    sum.rows += t.rows
+    if t.rows != u.rows().to_u64() { fail .Corrupt { at: "unit ${u.id().n} scored index" } }
+    // A row without the field is no document of it. Counted, it would make every text look long.
+    sum.rows += t.rows - u.estimate(.IsNull { field, path: "" }).0.to_u64()
     sum.words += t.words
     for i in 0..terms.len { holders[i] += lp.tindex.holders(index, terms[i].term)?.to_u64() }
 }
-priv fn score_unit(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, slot: u32, mut got: std.bytes.Bytes, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch)
+priv fn score_unit(u: lp.unit.Unit, field: lp.types.FieldId, terms: [lp.tindex.Term], how: lp.tindex.Scoring, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK, mut s: lp.tindex.Scratch)
     -> u64 needs { lp.disk.Disk } fails { lp.types.Error }
 {
+    let got = std.bytes.Bytes.new()
     let index = u.scored(field, mut got)?
     if index.len == 0 { return 0 }
     lp.tindex.search(index, terms, how, keep, slot, mut top, mut s)?

@@ -160,6 +160,7 @@ fn take_meta(d: [u8], rows: u32, s: lp.types.Schema) -> Meta fails { lp.types.Er
         let .Some(have) = r.src.take(want.len()) else { fail short() }
         if !std.bytes.eq(have, want) { fail .Corrupt { at: "a unit's fields are not those of its schema" } }
         let c = Column { id: f.id, kind: f.kind, nulls: r.word32()?, null_rows: .None, nodes: [] }
+        if c.nulls > rows { fail .Corrupt { at: "unit nulls" } }
         if c.nulls > 0 && c.nulls < rows {
             let set = lp.rowset.RowSet.empty(rows)
             let .Some(words) = r.src.take(set.words().len * 8) else { fail short() }

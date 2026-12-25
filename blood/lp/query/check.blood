@@ -114,10 +114,10 @@ priv fn check_filter(s: lp.types.Schema, f: lp.types.Filter, depth: u32) fails {
 }
 
 /// A filter cut in two: `sure` is answered by indexes, and `rest` needs the rows themselves. Both must hold.
-priv struct Split { priv sure: lp.types.Filter, priv rest: Vec<lp.types.Filter>, priv fields: Vec<lp.types.FieldId> }
+priv struct Split { priv sure: lp.types.Filter, priv rest: Vec<lp.types.Filter> }
 priv fn split(s: lp.types.Schema, f: lp.types.Filter) -> Split {
     let sure: Vec<lp.types.Filter> = []
-    let out = Split { sure: .True, rest: [], fields: [] }
+    let out = Split { sure: .True, rest: [] }
     split_into(s, f, mut sure, mut out)
     out.sure = .And { of: move sure }
     out
@@ -128,7 +128,6 @@ priv fn split_into(s: lp.types.Schema, f: lp.types.Filter, mut sure: Vec<lp.type
     fields_in(f, mut used)
     if used.view_of().all({ id => indexed(s, id) }) { sure.push(f.clone()); return }
     out.rest.push(f.clone())
-    for id in used { if !out.fields.contains(id) { out.fields.push(id) } }
 }
 priv fn indexed(s: lp.types.Schema, id: lp.types.FieldId) -> bool {
     for f in s.fields { if f.id == id { return !(f.indexing is .None || f.kind is .Bytes) || f.kind is .Vector { .. } } }
