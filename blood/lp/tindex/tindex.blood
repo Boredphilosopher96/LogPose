@@ -22,16 +22,6 @@
 /// | Padding | 64, so a wide load never passes the end |
 namespace lp.tindex
 
-/// One term of one row. For words, `weight` is how often the term occurs; for sparse vectors, its weight.
-pub struct Posting { pub term: Vec<u8>, pub row: u32, pub weight: f32 }
-/// Appends an index section. Postings are sorted by term, then row. `lengths[row]` is the row's word
-/// count, and is empty for a sparse vector.
-pub fn build(postings: [Posting], lengths: [u32], unit_rows: u32, mut out: std.bytes.Bytes) {
-    let b = Builder.new(lengths, unit_rows, mut out)
-    for i in 0..postings.len { b.add(postings[i].term, postings[i].row, postings[i].weight, mut out) }
-    Builder.finish(move b, mut out)
-}
-
 /// What BM25 needs from a unit. A query adds these over all units first, so a row's score does not
 /// depend on which unit holds it. Dead rows count until a merge drops them.
 @derive(Copy, Show) pub struct Totals { pub rows: u64, pub words: u64 }
