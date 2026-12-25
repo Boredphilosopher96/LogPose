@@ -1,0 +1,53 @@
+---
+name: Blood
+
+on:
+  push:
+    branches: ["main", "blood-engine-design"]
+    paths: ["blood/**", ".github/workflows/blood.yml"]
+  pull_request:
+    paths: ["blood/**", ".github/workflows/blood.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    # Linux x64 with Clang 16 or newer, which Blood needs to build native tests.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # workspace.blood holds the pin, so a toolchain bump needs no change here.
+      - name: Install Blood toolchain
+        run: |
+          version=$(sed -nE 's/^ *toolchain: "([0-9.]+)".*/\1/p' workspace.blood)
+          test -n "$version"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      # Blood 0.0.22 has no formatter ("formatting is not implemented yet"). Add a format
+      # step here when the pinned version gets one.
+
+      - name: Check
+        run: blood check
+
+      # Fails on lint errors. Advice is printed and does not fail the job.
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: blood lint
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: blood test
