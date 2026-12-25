@@ -47,12 +47,12 @@ priv fn random_model(mut t: std.Tape, words: bool) -> Model {
 }
 
 priv fn index_of(m: Model) -> std.bytes.Bytes {
-    let postings: Vec<lp.tindex.Posting> = []
-    for t in 0..m.cells.len() { for (row, weight) in m.cells[t] { postings.push(lp.tindex.Posting { term: name(t), row, weight }) } }
     let out = std.bytes.Bytes.new()
     // A section may start anywhere in a file.
     out.push_str("before")
-    lp.tindex.build(postings, m.lengths, m.rows, mut out)
+    let b = lp.tindex.Builder.new(m.lengths, m.rows, mut out)
+    for t in 0..m.cells.len() { for (row, weight) in m.cells[t] { b.add(name(t), row, weight, mut out) } }
+    lp.tindex.Builder.finish(move b, mut out)
     std.bytes.Bytes.from_vec(out.view_of()[6..].to_vec())
 }
 
