@@ -133,6 +133,7 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - A merge keeps its own pin of the inputs until a manifest without them is durable, so a file outlives every manifest that may still name it. `start` writes a manifest before it removes leftovers, because one that a killed process renamed may not survive a power cut.
 - `flush` and `start` move the checkpoint to the end of the log, in a turn. So an idle collection does not hold the log back.
 - Unit ids start with a generation that `start` makes durable, so no id is used twice.
+- Only `split` replaces routers, one task at a time, and a manifest holds every router that its units were filed by. A merge that could fill a cluster first splits those expected to hold over 1.5 times `leaf_rows`, counting rows that still wait under a split node. A leaf that can't be split is tried again when it has doubled, and never fails the merge.
 - `Unknown` from the log ends writes until the engine is opened again. `Busy` means that merges and flushes are behind.
 - Proof: `protocol_tests` checks every interleaving of commits and a merge. `store_tests` compares the store with a model across power cuts and kills at every change, failed syncs, and concurrent writers, readers and merges.
 

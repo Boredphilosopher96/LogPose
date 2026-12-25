@@ -2,7 +2,7 @@
 Package {
     name: "lp.collection"
     caps: []
-    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "lp.disk_sim" }]
+    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "lp.disk_sim" }, Dep { name: "lp.quant" }]
     test_caps: [.Scheduler]
     deps: [
         Dep { name: "lp.types" }

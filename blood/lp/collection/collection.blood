@@ -83,4 +83,6 @@ priv fn unit_path(dir: str, id: lp.types.UnitId) -> str { "$dir/${unit_name(id)}
     pub flush_bytes: u64 = 268_435_456, pub fanout: u32 = 4, pub max_unit_rows: u32 = 4_194_304,
     /// The most rows a merge moves in the key map while writers wait.
     pub slice_rows: u32 = 4096,
+    /// Rows per vector cluster to aim for. One with more than 1.5 times as many is split.
+    pub leaf_rows: u32 = 512,
 }

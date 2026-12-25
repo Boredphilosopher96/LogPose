@@ -219,6 +219,8 @@ pub fn Walk.next(mut w: Walk) -> Option<Step> {
 /// installed together.
 pub struct Split { pub id: lp.types.NodeId, priv centroids: Vec<f32>, priv radii: Vec<f32> }
 
+pub fn Split.children(s: Split) -> u64 { s.radii.len() }
+
 /// Finds up to `fanout` children of `id` by k-means over `sample`, rows of that node. 128 rows per child
 /// are enough. Fewer children come back when the sample holds fewer distinct vectors.
 pub fn cluster(dim: u32, metric: lp.types.Metric, id: lp.types.NodeId, sample: [f32], fanout: u32, seed: u64) -> Split
