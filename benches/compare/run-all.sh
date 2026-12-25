@@ -10,7 +10,8 @@ go build -o "${TMPDIR:-/tmp}/compare" .
 
 run() { # workload system [flags]
   if [[ "$1 $2" =~ ${ONLY:-.} ]]; then
-    "${TMPDIR:-/tmp}/compare" run -workload "$1" -system "$2" "${@:3}" "${extra[@]}"
+    "${TMPDIR:-/tmp}/compare" run -workload "$1" -system "$2" "${@:3}" "${extra[@]}" ||
+      echo "FAILED: $1 $2 ${*:3}" >&2 # the other runs still count
   fi
 }
 extra=("$@")

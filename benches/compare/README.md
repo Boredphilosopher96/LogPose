@@ -33,7 +33,7 @@ Vector filters come in two kinds. `rank` is independent of the vectors. `near` k
 ## Reading the results
 
 - Only compare results with the same `machine` and `limits`.
-- LogPose has no client library, so its adapter uses `fasthttp` and `sonic`. With Go's own HTTP client and JSON decoder, the client ran out of CPU before the server did. The same server (923dacc) then reached 43,273 point reads/s where it now reaches 98,739, 3,849 key ranges/s against 7,944, and 2,926 index lookups/s against 3,067. Cassandra and Milvus use their official Go clients, which stayed under 1.4 of their 2 cores at every peak while the servers were at 1.7 to 2.0, except in Milvus writes, which wait on its log.
+- LogPose has no client library, so its adapter uses `fasthttp` and `sonic`. With Go's own HTTP client and JSON decoder, the client ran out of CPU before the server did. In an earlier run of the same server (923dacc) with those, whose report is not kept here, the client used 1.9 of its 2 cores and reached 43,273 point reads/s where it now reaches 98,739, 3,849 key ranges/s against 7,944, and 2,926 index lookups/s against 3,067. Cassandra and Milvus use their official Go clients, which stayed under 1.4 of their 2 cores at every peak while the servers were at 1.7 to 2.0, except in Milvus writes, which wait on its log.
 - Clients send their next request when the last one returns. Latency at high client counts is mostly queueing.
 - `mount_options` with `nobarrier` means the disk acknowledges syncs without flushing its cache. Synced writes are then faster than on ordinary hardware, for every system.
 - Everything fits in memory except in `tiny`. These runs say nothing about large disk-resident data, clusters or replication.
@@ -45,10 +45,12 @@ Vector filters come in two kinds. `rank` is independent of the vectors. `near` k
 These have not been measured, so the results make no claim about them:
 
 - ScyllaDB and MongoDB, on any workload.
-- Milvus at 1M vectors. It was still merging and indexing segments 30 minutes after the load, when the harness gave up. That limit is now longer.
+- Milvus at 1M vectors. It was still merging and indexing segments 30 minutes after the load, when the harness gave up. The harness now allows 30 minutes for background work after a system says it is done, instead of 30 minutes in all.
 - Milvus's compressed indexes (`milvus-sq8`, `milvus-rabitq`), which may be faster than the graph index measured here.
 - Cassandra's vector search, and `tiny` on any system.
 - Any system with its vendor's default durability.
+
+The Cassandra and Milvus runs are from before the harness waited for an idle server. They waited for each system's own flush, compaction and index build, but some background work may have overlapped the first `docs` measurements. Their document figures could be somewhat better in a rerun.
 
 The LogPose runs of `docs` and 1M `vectors` use main at 923dacc. Its runs of `words`, `sparse` and 100k `vectors` are older (a3fb548), with a memory budget of 80% of the limit and the slower client.
 

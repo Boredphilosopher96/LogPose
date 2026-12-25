@@ -54,7 +54,10 @@ func logPoseBinary() (string, error) {
 	return filepath.Abs(path)
 }
 
-func logPoseArgs(_ Durability, memoryMB int, _ string) ([]string, []string, error) {
+func logPoseArgs(d Durability, memoryMB int, _ string) ([]string, []string, error) {
+	if d == VendorDefault {
+		return nil, nil, errors.New("logpose always syncs: it has no other durability to measure")
+	}
 	path, err := logPoseBinary()
 	if err != nil {
 		return nil, nil, err

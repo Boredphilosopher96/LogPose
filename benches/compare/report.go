@@ -98,8 +98,8 @@ func dagger(clientCores float64) string {
 // that load, and p50 with one client.
 func cell(runs []Stats) string {
 	best := slices.MaxFunc(runs, func(a, b Stats) int { return cmp.Compare(a.QPS, b.QPS) })
-	text := fmt.Sprintf("%s/s%s (%.1f+%.1f), %.1f, %.2f", count(best.QPS), dagger(best.ClientCores),
-		best.ServerCores, best.ClientCores, best.P99, runs[0].P50)
+	text := fmt.Sprintf("%s/s%s @%d (%.1f+%.1f), %.1f, %.2f", count(best.QPS), dagger(best.ClientCores),
+		best.Clients, best.ServerCores, best.ClientCores, best.P99, runs[0].P50)
 	errors := 0
 	for _, s := range runs {
 		errors += s.Errors
@@ -138,7 +138,7 @@ func docTable(rs []Report) string {
 		}
 		rows = append(rows, row)
 	}
-	return "Each cell: peak throughput (server+client cores used, of 2+2), p99 in ms at that load, p50 in ms with one client.\n\n" + table(header, rows)
+	return "Each cell: peak throughput @clients (server+client cores used, of 2+2), p99 in ms at that load, p50 in ms with one client.\n\n" + table(header, rows)
 }
 
 func vectorTable(rs []Report) string {
@@ -155,13 +155,13 @@ func vectorTable(rs []Report) string {
 				if p.Met {
 					row = append(row, cell(p.Runs))
 				} else {
-					row = append(row, fmt.Sprintf("stops at %.3f", p.Recall))
+					row = append(row, fmt.Sprintf("%.3f at the highest setting tried", p.Recall))
 				}
 			}
 			rows = append(rows, row)
 		}
 	}
-	return "Each cell: peak throughput (server+client cores used, of 2+2), p99 in ms at that load, p50 in ms with one client, at the cheapest setting that reaches the recall.\n\n" + table(header, rows)
+	return "Each cell: peak throughput @clients (server+client cores used, of 2+2), p99 in ms at that load, p50 in ms with one client, at the cheapest setting that reaches the recall.\n\n" + table(header, rows)
 }
 
 func churnTable(rs []Report) string {
@@ -182,5 +182,5 @@ func rankedTable(rs []Report) string {
 	for _, r := range rs {
 		rows = append(rows, []string{r.System, fmt.Sprintf("%.3f", r.Ranked.Recall), cell(r.Ranked.Runs)})
 	}
-	return table([]string{"System", "Recall", "Peak throughput (server+client cores), p99 ms, p50 ms with one client"}, rows)
+	return table([]string{"System", "Recall", "Peak throughput @clients (server+client cores), p99 ms, p50 ms with one client"}, rows)
 }
