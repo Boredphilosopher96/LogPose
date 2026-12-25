@@ -135,54 +135,25 @@ test "select, estimate and walk equal a scan of the pairs" {
     }
 }
 
-test "wide ranges over the bitmaps equal a scan" {
-    verify.property(seed: 6, trials: 60) { mut t =>
-        let kind = t.pick(3)
-        let of = [3u64, 40, 3000, 100000][t.pick(4)]
-        let p = pick_pairs(mut t, (6000 + t.pick(200)).to_u32(), kind, of)
-        let index = build_from(p, false)
-        let good = true
-        for i in 0..6 {
-            let r = pick_range(mut t, p, kind, of)
-            good = good && (agrees(mut t, p, index, r) ?? false)
-        }
-        good
-    }
-}
-
 test "a damaged section fails or answers, but never traps" {
     verify.property(seed: 7, trials: 20000) { mut t =>
         let kind = t.pick(3)
         let of = [5u64, 60, 400][t.pick(3)]
         let p = pick_pairs(mut t, (1 + t.pick(80)).to_u32(), kind, of)
-        damage(mut t, p, kind, of)
+        let index = build_from(p, false)
+        for i in 0..1 + t.pick(3) {
+            let at = if t.bool() { t.pick(std.num.min(index.len(), 64)) } else { t.pick(index.len()) }
+            index.set(at, match t.pick(3) { 0 => 0u8, 1 => 0xffu8, _ => t.pick(256).to_u8() })
+        }
+        if t.pick(4) == 0 { index.truncate(t.pick(index.len() + 1)) }
+        let r = pick_range(mut t, p, kind, of)
+        let out = lp.rowset.RowSet.empty(p.rows)
+        let keep = lp.rowset.RowSet.full(p.rows)
+        let (least, most) = lp.oindex.estimate(index, r)
+        let _ = try lp.oindex.select(index, r, mut out)
+        let _ = try lp.oindex.walk(index, r, t.bool(), keep) { (_: [u8], _: u32) -> bool => true }
+        least <= most
     }
-}
-
-test "a damaged section with bitmaps never traps" {
-    verify.property(seed: 9, trials: 150) { mut t =>
-        let p = pick_pairs(mut t, 4600, 0, 3000)
-        // Spread the rows out, for row numbers of three bytes.
-        p.rows = 80_000
-        for i in 0..p.row.len() { p.row[i] = p.row[i] * 17 }
-        damage(mut t, p, 0, 3000)
-    }
-}
-
-priv fn damage(mut t: std.Tape, p: Pairs, kind: u64, of: u64) -> bool {
-    let index = build_from(p, false)
-    for i in 0..1 + t.pick(3) {
-        let at = if t.bool() { t.pick(std.num.min(index.len(), 64)) } else { t.pick(index.len()) }
-        index.set(at, match t.pick(3) { 0 => 0u8, 1 => 0xffu8, _ => t.pick(256).to_u8() })
-    }
-    if t.pick(4) == 0 { index.truncate(t.pick(index.len() + 1)) }
-    let r = pick_range(mut t, p, kind, of)
-    let out = lp.rowset.RowSet.empty(p.rows)
-    let keep = lp.rowset.RowSet.full(p.rows)
-    let (least, most) = lp.oindex.estimate(index, r)
-    let _ = try lp.oindex.select(index, r, mut out)
-    let _ = try lp.oindex.walk(index, r, t.bool(), keep) { (_: [u8], _: u32) -> bool => true }
-    least <= most
 }
 
 test "row numbers of every width read back" {

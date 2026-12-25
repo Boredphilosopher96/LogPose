@@ -1,0 +1,67 @@
+/// The log as many committers use it at once. Whoever gets the file first writes everything queued so
+/// far as one group; the rest find their frames already durable. So a slow sync makes groups larger
+/// instead of making a line longer.
+namespace lp.wal
+
+pub shareable service Log {
+    /// Returns once the frames are durable, with a position after them and at or before those of any
+    /// later commit. The frames of one call share a group, so they are atomic. Errors are those of
+    /// `Wal.commit`, and every caller in a failed group gets the same one.
+    fn commit(frames: [Frame]) -> Lsn fails { lp.types.Error };
+    fn trim(below: Lsn) fails { lp.types.Error };
+}
+
+priv struct Outcome { group: u64, result: Result<Lsn, lp.types.Error>, unread: u32 }
+/// `buf` is the group being filled, and `spare` the buffer of the one before it once that is written.
+priv struct Queue { buf: std.bytes.Bytes, spare: std.bytes.Bytes, callers: u32, group: u64, done: Vec<Outcome> }
+
+priv fn boxed_wal(move w: Wal) -> std.sync.Shared<std.sync.Mutex<Wal>> { std.sync.Shared.new_mutex(move w) }
+priv fn boxed_queue() -> std.sync.Shared<std.sync.Mutex<Queue>> {
+    std.sync.Shared.new_mutex(Queue { buf: std.bytes.Bytes.new(), spare: std.bytes.Bytes.new(), callers: 0, group: 0, done: [] })
+}
+priv fn shut(move w: std.sync.Shared<std.sync.Mutex<Wal>>) needs { lp.disk.Disk } {
+    std.sync.Shared.release_mutex_with(move w, { move x => Wal.close(move x) })
+}
+
+/// Shares `wal`, and closes it when the scope ends.
+pub layer Log.Grouped(move wal: Wal): Log needs { lp.disk.Disk } {
+    let w: std.sync.Shared<std.sync.Mutex<Wal>> = boxed_wal(move wal)
+    defer shut(move w)
+    let q: std.sync.Shared<std.sync.Mutex<Queue>> = boxed_queue()
+    fn commit(frames: [Frame]) -> Lsn fails { lp.types.Error } {
+        let mine = q.with_mutex({ mut s =>
+            add(mut s.buf, frames)?
+            s.callers += 1
+            s.group
+        })
+        w.with_mutex({ mut file =>
+            // The file is ours. Either our group is still filling, and we write it for everyone in it, or
+            // someone already did.
+            let batch = q.with_mutex({ mut s =>
+                if s.group == mine {
+                    s.group += 1
+                    let next = std.mem.take(mut s.spare)
+                    Option.Some((std.mem.replace(mut s.buf, move next), std.mem.replace(mut s.callers, 0)))
+                } else { Option.None }
+            })
+            if move batch is .Some(b) {
+                let (buf, unread) = move b
+                let result = try write(mut file, mut buf)
+                buf.clear()
+                q.with_mutex({ mut s =>
+                    s.spare = move buf
+                    s.done.push(Outcome { group: mine, result: move result, unread })
+                })
+            }
+        })
+        let got = q.with_mutex({ mut s =>
+            let i = s.done.find_index({ d => d.group == mine }) ?? 0
+            let result = s.done[i].result.clone()
+            s.done[i].unread -= 1
+            if s.done[i].unread == 0 { let _ = s.done.try_remove(i) }
+            result
+        })
+        match move got { .Ok(l) => l, .Err(e) => fail e }
+    }
+    fn trim(below: Lsn) fails { lp.types.Error } { w.with_mutex({ mut file => file.trim(below)? }) }
+}
