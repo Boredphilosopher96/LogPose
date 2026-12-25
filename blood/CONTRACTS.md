@@ -94,14 +94,9 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 - Fingerprint matches are hints. `find` returns a place only after `is_it` accepted it.
 - Only the committer writes. Readers take one stripe lock per lookup.
-<<<<<<< HEAD
-- Memory is at most 16 bytes per key above 100,000 keys, averaged over stripes, which grow one at a time.
-- A row number is below `MAX_ROWS` (2^24), so `max_unit_rows` may not pass it. At most 65,536 units may hold live keys at once.
-=======
 - Tables take at most 16 bytes per key above 100,000 keys, averaged over stripes, which grow and shrink one at a time. Each unit that holds live keys adds up to 24 bytes per stripe, 6 KB in all.
 - A reader whose pinned version lacks a place must look again, because `find` can't tell that from a missing key.
 - A row number is below `MAX_ROWS` (2^24), so `max_unit_rows` may not pass it. At most 65,536 units may hold live keys at once; past that `move_to` traps, so the collection refuses writes long before.
->>>>>>> origin/main
 - `hash` is XXH64 with seed 0. Units store it, so it can't change. It is not seeded: someone who picks keys to collide can slow lookups of those keys.
 - Proof: random inserts, moves and removes against a list of places, with and without colliding hashes; readers racing the committer through rebuilds.
 
