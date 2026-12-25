@@ -146,6 +146,21 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - A higher `Row.score` is always better. `next` holds the order value and the key, so a scroll survives merges and restarts.
 - Proof: against brute force over random versions of real units. A recall of 1 equals it for every filter. Visiting every cluster can still miss a row, because codes choose the pool that exact distances are taken for.
 
+### engine
+
+- `Engine.Live` answers as `Engine.Model` does. After a restart it has every acknowledged change, and an unacknowledged one as a whole or not at all.
+- The catalog on disk is right before files are deleted or the log is trimmed. A collection's id is never used again.
+- The log holds everything from the lowest checkpoint on.
+- A request names a collection once. If it is dropped meanwhile the rest of the request is `NotFound`, also when a new one has its name.
+- `Upkeep.guard` runs in a task of its own, so that a long merge or calibration never delays the flush that lets refused writes in again.
+- Proof: `lp.server` sends both the same requests over HTTP, with restarts, kills, power cuts and failed syncs between and during them.
+
+### server
+
+- [HTTP.md](HTTP.md) is the API. A body with an unknown member is refused, so that a misspelt option is not silently ignored.
+- JSON is fast enough: a query with 768 numbers takes 13 µs to parse, and 1.4 µs with base64. The limit was 5% of a 400 µs query.
+- `Time` is nanoseconds since 1970.
+
 ## Vector search targets
 
 Reference run: 549,000 real 768-dimension embeddings (arXiv abstracts, InstructorXL), recall at 10, 120 queries, 1,100 clusters, exact distances.
