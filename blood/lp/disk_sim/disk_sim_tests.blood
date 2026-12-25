@@ -1,0 +1,122 @@
+namespace lp.disk_sim
+
+priv fn whole(path: str) -> Vec<u8> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let f = lp.disk.Disk.open(path)?
+    let b = std.bytes.Bytes.new()
+    lp.disk.Disk.read_many([lp.disk.Read { file: f, at: 0, len: lp.disk.Disk.size(f)?.to_u32() }], mut b)?
+    lp.disk.Disk.close(f)
+    b.into_vec()
+}
+
+test "synced bytes survive, and unsynced sectors land in every mixture" {
+    let none = false
+    let all = false
+    let holes = false
+    for seed in 0u64..200 {
+        provide { Sim(Faults { seed: 1 }) } {
+            let f = lp.disk.Disk.create("d/a")?
+            lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(1024, 1))?
+            lp.disk.Disk.sync(f)?
+            lp.disk.Disk.sync_dir("d")?
+            lp.disk.Disk.write_at(f, 1024, Vec.filled<u8>(2048, 2))?
+            Power.crash(seed)
+            let got = whole("d/a")?
+            assert got.len() >= 1024
+            let bits = ""
+            for i in 0..got.len() {
+                if i < 1024 { assert got[i] == 1 } else {
+                    // A sector is whole.
+                    assert got[i] == got[i / SECTOR * SECTOR] && got[i] != 1
+                    if i % SECTOR == 0 { bits.push(if got[i] == 2 { "x" } else { "." }) }
+                }
+            }
+            if !bits.contains("x") { none = true }
+            if bits == "xxxx" { all = true }
+            if bits.contains(".x") { holes = true }
+        }
+    }
+    assert none && all && holes
+}
+
+test "a write is whole or absent without tearing" {
+    for seed in 0u64..100 {
+        provide { Sim(Faults { seed, tear: false }) } {
+            let f = lp.disk.Disk.create("d/a")?
+            lp.disk.Disk.sync_dir("d")?
+            lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(4096, 2))?
+            Power.crash(seed)
+            let got = whole("d/a")?
+            for b in got { assert b == got[0] }
+        }
+    }
+}
+
+test "names need a directory sync, and a rename is atomic" {
+    let lost: u64 = 0
+    let kept: u64 = 0
+    for seed in 0u64..100 {
+        provide { Sim(Faults { seed: 9 }) } {
+            let f = lp.disk.Disk.create("d/new")?
+            lp.disk.Disk.write_at(f, 0, [7])?
+            lp.disk.Disk.sync(f)?
+            let old = lp.disk.Disk.create("d/live")?
+            lp.disk.Disk.write_at(old, 0, [3])?
+            lp.disk.Disk.sync(old)?
+            lp.disk.Disk.sync_dir("d")?
+            lp.disk.Disk.rename("d/new", "d/live")?
+            let _ = lp.disk.Disk.create("d/x")?
+            Power.crash(seed)
+            let names = lp.disk.Disk.list("d")?
+            if names.contains("x") { kept += 1 } else { lost += 1 }
+            let moved = whole("d/live")? == [7]
+            assert moved != names.contains("new")
+            assert moved || whole("d/live")? == [3]
+            assert (try lp.disk.Disk.size(f)) is .Err(_)
+        }
+    }
+    assert lost > 0 && kept > 0
+}
+
+test "a failed sync is final, and hides what it dropped until the crash" {
+    let dropped = false
+    for seed in 0u64..50 {
+        provide { Sim(Faults { seed, fail_sync_every: 2 }) } {
+            let f = lp.disk.Disk.create("d/a")?
+            lp.disk.Disk.sync(f)?
+            lp.disk.Disk.sync_dir("d")?
+            lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(2048, 5))?
+            assert (try lp.disk.Disk.sync(f)) is .Err(.Io { .. })
+            assert (try lp.disk.Disk.sync(f)) is .Err(.Io { .. })
+            assert (try lp.disk.Disk.write_at(f, 0, [1])) is .Err(.Io { .. })
+            assert whole("d/a")? == Vec.filled<u8>(2048, 5)
+            Power.crash(seed)
+            if whole("d/a")? != Vec.filled<u8>(2048, 5) { dropped = true }
+        }
+    }
+    assert dropped
+}
+
+test "power fails at the chosen change and stays off until the crash" {
+    provide { Sim(Faults { seed: 3 }) } {
+        let f = lp.disk.Disk.create("d/a")?
+        lp.disk.Disk.sync_dir("d")?
+        Power.cut(2)
+        lp.disk.Disk.write_at(f, 0, [1])?
+        assert (try lp.disk.Disk.sync(f)) is .Err(.Io { .. })
+        assert (try lp.disk.Disk.list("d")) is .Err(.Io { .. })
+        Power.crash(1)
+        assert lp.disk.Disk.list("d")?.len() == 1
+        assert Power.syncs() == 0
+    }
+}
+
+test "the directory lock is exclusive and does not outlive a crash" {
+    provide { Sim(Faults { seed: 3 }) } {
+        let l = lp.disk.Disk.lock("d")?
+        assert (try lp.disk.Disk.lock("d")) is .Err(.Busy)
+        lp.disk.Disk.close(l)
+        let _ = lp.disk.Disk.lock("d")?
+        Power.crash(1)
+        let _ = lp.disk.Disk.lock("d")?
+    }
+}

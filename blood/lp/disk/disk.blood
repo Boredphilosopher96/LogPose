@@ -6,6 +6,9 @@ namespace lp.disk
 @derive(Copy, Eq, Hash, Show) pub struct File { pub n: u32 }
 @derive(Copy, Eq, Show) pub struct Read { pub file: File, pub at: u64, pub len: u32 }
 
+/// The file `lock` holds, inside the locked directory.
+pub const LOCK: str = "LOCK"
+
 pub shareable service Disk {
     /// Fails if `path` exists.
     fn create(path: str) -> File fails { lp.types.Error };
@@ -14,7 +17,8 @@ pub shareable service Disk {
     fn size(file: File) -> u64 fails { lp.types.Error };
     fn write_at(file: File, at: u64, bytes: [u8]) fails { lp.types.Error };
     /// Runs all reads together and appends their bytes to `out` in request order. This is the only
-    /// read call, so a query asks once for everything it needs next.
+    /// read call, so a query asks once for everything it needs next. A range past the end of its file
+    /// fails `Corrupt`. A failure leaves `out` as it was.
     fn read_many(reads: [Read], mut out: std.bytes.Bytes) fails { lp.types.Error };
     /// Returns once the file's bytes and length survive power loss. A failure is final for that
     /// file: the caller never retries a failed sync.
@@ -23,7 +27,8 @@ pub shareable service Disk {
     fn sync_dir(dir: str) fails { lp.types.Error };
     fn rename(from: str, to: str) fails { lp.types.Error };
     fn remove(path: str) fails { lp.types.Error };
+    /// Names directly inside `dir`, sorted, without the directory.
     fn list(dir: str) -> Vec<str> fails { lp.types.Error };
-    /// Takes the directory's exclusive lock, or fails `Busy`.
+    /// Takes the directory's exclusive lock, or fails `Busy`. Makes the directory first if it is missing.
     fn lock(dir: str) -> File fails { lp.types.Error };
 }
