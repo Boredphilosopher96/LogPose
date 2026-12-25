@@ -68,11 +68,13 @@ priv fn in_order(v: lp.collection.Version, q: Query, mut t: Explain) -> (Vec<Row
         t.access = .KeyOrder
         for slot in 0..v.parts.len().to_u32() { by_key(v, sort, slot, keep[slot.to_u64()], [], sort.after, mut out)? }
     }
-    // When every match is in the page, its fields come from the same read as its place.
-    let whole = !walks && t.matches < sort.need
-    let room = if whole { MAX_PAGE_BYTES } else { std.u64.MAX }
-    let fields: [lp.types.FieldId] = if whole { q.fields.view_of() } else { q.fields.view_of()[..0] }
-    for slot in 0..v.parts.len().to_u32() { sort_rows(v, sort, slot, sorts[slot.to_u64()], fields, mut room, mut out)? }
+    // When every match is in the page, its fields come from the same read as its place, unless they are large.
+    let whole = !walks && sort.after.is_empty() && t.matches < sort.need
+    if whole {
+        let room = STEP_BYTES
+        match try sort_all(v, sort, sorts, q.fields, mut room, mut out) { .Ok(_) => {}, .Err(.Invalid { .. }) => { whole = false; out.clear() }, .Err(e) => fail e }
+    }
+    if !whole { let room = std.u64.MAX; sort_all(v, sort, sorts, [], mut room, mut out)? }
     first(sort, mut out)
 
     let next: Option<Vec<u8>> = .None
@@ -257,6 +259,9 @@ priv fn add_places(v: lp.collection.Version, s: Sorting, slot: u32, rows: [u32],
 }
 priv fn flip(mut b: [u8]) { for x in mut b { x = ~x } }
 
+priv fn sort_all(v: lp.collection.Version, s: Sorting, keep: [lp.rowset.RowSet], more: [lp.types.FieldId], mut room: u64, mut out: Vec<Entry>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    for slot in 0..v.parts.len().to_u32() { sort_rows(v, s, slot, keep[slot.to_u64()], more, mut room, mut out)? }
+}
 /// Adds the first `need` rows of `keep` after the cursor by reading all of them.
 priv fn sort_rows(v: lp.collection.Version, s: Sorting, slot: u32, keep: lp.rowset.RowSet, more: [lp.types.FieldId], mut room: u64, mut out: Vec<Entry>) needs { lp.disk.Disk } fails { lp.types.Error } {
     let rows: Vec<u32> = []

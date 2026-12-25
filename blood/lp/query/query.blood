@@ -43,7 +43,7 @@ pub const MAX_LIMIT: u32 = 10_000
 @derive(Copy, Show) pub struct Beta { pub field: lp.types.FieldId, pub recall: f32, pub beta: f32 }
 
 /// Checks the whole request first, and fails `Invalid` if it can't mean anything. `betas` is what
-/// `calibrate` returned for the vector fields. A field without any uses the reference run's.
+/// `calibrate` returned for the vector fields. The reference run's are a floor, and serve a field without any.
 pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
     if !q.explain { return answer(v, betas, q)?.0 }
     let start = std.perf.now_ns()

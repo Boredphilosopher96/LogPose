@@ -166,6 +166,13 @@ test "a page that would pass 64 MiB is refused" {
         assert run(v, [], q)?.rows.len() == 200
         q.fields = [NOTE]
         assert (try run(v, [], q)) is .Err(.Invalid { .. })
+        // What a row is sorted by doesn't count, only what was asked for.
+        q.order = .Some(Order { field: NOTE, desc: false })
+        assert (try run(v, [], q)) is .Err(.Invalid { .. })
+        q.fields = [ID]
+        assert run(v, [], q)?.rows.len() == 200
+        q.fields = [NOTE]
+        q.order = .None
         q.limit = 100
         assert run(v, [], q)?.rows.len() == 100
         // One read never covers much more than a step, also when the field asked for is small.
