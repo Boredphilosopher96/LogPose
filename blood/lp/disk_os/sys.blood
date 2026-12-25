@@ -1,6 +1,6 @@
 /// The C calls behind the disk, and the one io_uring submission path. Addresses are plain `u64`s.
-/// Kernel-shared memory is only touched through `memcpy` calls and only while nothing is in flight,
-/// so no ordering between threads is involved.
+/// Kernel-shared memory is only touched through `memcpy` calls. The system call orders submissions, and a
+/// fence orders completions.
 namespace lp.disk_os
 
 pub shareable extern service Sys {
@@ -19,6 +19,7 @@ pub shareable extern service Sys {
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
     fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn lseek(fd: i32, off: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn statx(fd: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statx";
     fn flock(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "flock";
     fn rename(@ptr from: [u8], @ptr to: [u8]) -> i32 fails { std.os.Errno } = "rename";
     fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink";
@@ -29,7 +30,6 @@ priv const EINTR: i32 = 4
 priv const EIO: i32 = 5
 priv const EAGAIN: i32 = 11
 priv const ENOMEM: i32 = 12
-priv const EBUSY: i32 = 16
 priv const SETUP: i64 = 425
 priv const ENTER: i64 = 426
 priv const GETEVENTS: u32 = 1
@@ -93,7 +93,7 @@ priv fn open_lane() -> Lane needs { Sys } fails { std.os.Errno } {
         tail: 0, head: 0, buf, used: 0, pieces: [], slices: [],
     }
 }
-priv fn close_lane(move l: Lane) needs { Sys } {
+priv fn close_lane(l: Lane) needs { Sys } {
     let _ = Sys.munmap(l.buf, LANE)
     let _ = Sys.munmap(l.sqes, l.sqes_len)
     let _ = Sys.munmap(l.ring, l.ring_len)
@@ -141,9 +141,10 @@ priv fn run(mut l: Lane, op: u8) needs { Sys } fails { Fault } {
     while done < sent || sent < n && bad is .None {
         let more = if bad is .None { n - sent } else { 0 }
         try { sent += Sys.uring_enter(ENTER, l.fd.to_u32(), more, sent + more - done, GETEVENTS, 0, 0)?.to_u32() } catch {
-            std.os.Errno { code } => if code != EINTR && code != EAGAIN && code != EBUSY { bad = .Some(Fault { code, file: l.pieces[0].file, at: l.pieces[0].off }) }
+            std.os.Errno { code } => if code != EINTR && code != EAGAIN { bad = .Some(Fault { code, file: l.pieces[0].file, at: l.pieces[0].off }) }
         }
         let tail = get32(l.cq_tail)
+        std.sync.fence(.Acquire)
         while l.head != tail {
             let c = [0u8; 16]
             let _ = Sys.load(mut c, l.cqes + (l.head & l.cq_mask).to_u64() * 16, 16)

@@ -254,6 +254,7 @@ test "committers on many threads share syncs, and each group's frames replay" {
             })
         }
         assert bad.load(.Relaxed) == 0
+        // Needs two CPUs: on one, no commit arrives while another is being written.
         assert lp.disk_sim.Power.syncs() < 1200
         let again = open(Lsn { n: 0 }, mut got)?
         Wal.close(move again)

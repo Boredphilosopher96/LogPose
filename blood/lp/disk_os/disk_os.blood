@@ -3,9 +3,7 @@
 /// at a time. Other writes go through the page cache. The kernel keeps the two views in step.
 namespace lp.disk_os
 
-pub const ALIGN: u64 = 4096
-/// How many calls can use a ring at once. More wait their turn. Each holds a 2 MiB buffer.
-@derive(Copy, Show) pub struct Options { pub lanes: u32 = 8 }
+priv const ALIGN: u64 = 4096
 
 priv const O_RDWR: i32 = 2
 priv const O_CREAT: i32 = 64
@@ -15,11 +13,13 @@ priv const O_CLOEXEC: i32 = 0x80000
 priv const O_DIRECTORY: i32 = 0x10000
 priv const ENOENT: i32 = 2
 priv const EBADF: i32 = 9
+priv const EACCES: i32 = 13
 priv const EEXIST: i32 = 17
 priv const EINVAL: i32 = 22
 priv const EMFILE: i32 = 24
 priv const EFBIG: i32 = 27
-priv const EWOULDBLOCK: i32 = 11
+priv const AT_EMPTY_PATH: i32 = 0x1000
+priv const STATX_INO: u32 = 0x100
 priv const SEEK_END: i32 = 2
 /// LOCK_EX | LOCK_NB.
 priv const LOCK_NOW: i32 = 6
@@ -39,7 +39,11 @@ priv const SLOTS: u64 = 65536
 priv const OPEN: u64 = 1 << 47
 priv const FAILED: u64 = 1 << 46
 priv const FD: u64 = (1 << 23) - 1
-priv struct Names { free: Vec<u32>, used: u32, paths: Vec<str> }
+/// The file itself, whatever its name is now: device and inode.
+@derive(Copy, Eq) priv struct Id { dev: u64, inode: u64 }
+priv struct Named { path: str, id: Id }
+/// `files` is by slot. `failed` holds every file whose sync failed since the process started.
+priv struct Names { free: Vec<u32>, files: Vec<Named>, failed: Vec<Id> }
 priv struct Table { words: Vec<std.sync.Atomic<u64>>, names: std.sync.Mutex<Names> }
 
 priv fn Table.get(t: Table, f: lp.disk.File) -> Open fails { Fault } {
@@ -54,21 +58,20 @@ priv fn Table.writable(t: Table, f: lp.disk.File) -> Open fails { Fault } {
     if o.failed { fail Fault { code: EIO, file: f.n, at: 0 } }
     o
 }
-priv fn Table.add(t: Table, path: str, plain: i32, direct: i32) -> lp.disk.File fails { std.os.Errno } {
-    let slot = t.names.with({ mut s =>
-        let i = if s.free.try_pop() is .Some(i) { i } else {
-            if s.used.to_u64() == SLOTS || (plain.to_u64() | direct.to_u64()) > FD { fail std.os.Errno { code: EMFILE } }
-            s.used += 1
-            s.paths.push("")
-            s.used - 1
-        }
-        s.paths[i.to_u64()] = path.clone()
-        i
+priv fn Table.add(t: Table, path: str, id: Id, plain: i32, direct: i32, fresh: bool) -> lp.disk.File fails { std.os.Errno } {
+    let (slot, failed) = t.names.with({ mut s =>
+        let i = s.free.try_pop() ?? s.files.len().to_u32()
+        let at = i.to_u64()
+        if at == SLOTS { fail std.os.Errno { code: EMFILE } }
+        if at == s.files.len() { s.files.push(Named { path: path.clone(), id }) } else { s.files[at] = Named { path: path.clone(), id } }
+        // A new file can get the inode of a removed one.
+        if fresh { s.failed.retain({ x => x != id }) }
+        (at, s.failed.contains(id))
     })
     let words: [std.sync.Atomic<u64>] = t.words.view_of()
-    let gen = words[slot.to_u64()].load(.Acquire) >> 48
-    words[slot.to_u64()].store(gen << 48 | OPEN | direct.to_u64() << 23 | plain.to_u64(), .Release)
-    lp.disk.File { n: slot | (gen << 16).to_u32() }
+    let gen = words[slot].load(.Acquire) >> 48
+    words[slot].store(gen << 48 | OPEN | (if failed { FAILED } else { 0 }) | direct.to_u64() << 23 | plain.to_u64(), .Release)
+    lp.disk.File { n: slot.to_u32() | (gen << 16).to_u32() }
 }
 priv fn Table.retire(t: Table, f: lp.disk.File) -> Option<Open> {
     let o = t.get(f) catch { Fault { .. } => return .None }
@@ -80,9 +83,19 @@ priv fn Table.retire(t: Table, f: lp.disk.File) -> Option<Open> {
     if gen <= 0xFFFF { t.names.with({ mut s => s.free.push(slot.to_u32()) }) }
     .Some(o)
 }
+/// Refuses writes and syncs through every handle of the file, now and later: the kernel drops the
+/// pages it could not write and reports that once, so another sync would claim success.
+priv fn condemn(t: Table, f: lp.disk.File) {
+    t.names.with({ mut s =>
+        let words: [std.sync.Atomic<u64>] = t.words.view_of()
+        let id = s.files[f.n.to_u64() % SLOTS].id
+        s.failed.push(id)
+        for i in 0..s.files.len() { if s.files[i].id == id { let _ = words[i].fetch_or(FAILED, .AcqRel) } }
+    })
+}
 priv fn Table.explain(t: Table, f: Fault) -> lp.types.Error {
-    let slot = f.file.to_u64() % SLOTS
-    let path = t.names.with({ mut s => if slot < s.paths.len() { s.paths[slot].clone() } else { "" } })
+    let live = (try t.get(lp.disk.File { n: f.file })) is .Ok(_)
+    let path = if live { t.names.with({ mut s => s.files[f.file.to_u64() % SLOTS].path.clone() }) } else { "closed file" }
     if f.code == ENDED { .Corrupt { at: "$path:${f.at}: file ends early" } } else { .Io { code: f.code, at: "$path:${f.at}" } }
 }
 
@@ -96,30 +109,38 @@ priv fn c(path: str) -> Vec<u8> fails { std.os.Errno } {
     v.push(0)
     v
 }
+priv fn id_of(fd: i32) -> Id needs { Sys } fails { std.os.Errno } {
+    let b = [0u8; 256]
+    let _ = Sys.statx(fd, [0], AT_EMPTY_PATH, STATX_INO, mut b)?
+    Id { dev: std.bytes.load_u64_le(b, 136), inode: std.bytes.load_u64_le(b, 32) }
+}
 /// Opens the file twice. A file system without `O_DIRECT` gets two page-cache descriptors.
 priv fn open(t: Table, path: str, flags: i32) -> lp.disk.File needs { Sys } fails { std.os.Errno } {
     let p = c(path)?
+    let fresh = flags & O_EXCL != 0
     let plain = Sys.open(p, O_RDWR | O_CLOEXEC | flags, 0o644)?
-    errdefer { let _ = Sys.close(plain) }
-    let direct = Sys.open(p, O_RDWR | O_CLOEXEC | O_DIRECT, 0) catch {
-        std.os.Errno { code } => if code == EINVAL { Sys.open(p, O_RDWR | O_CLOEXEC, 0)? } else { fail std.os.Errno { code } }
+    errdefer { let _ = Sys.close(plain); if fresh { let _ = try Sys.unlink(p) } }
+    // By descriptor, because a rename may have put another file at `path`.
+    let same = "/proc/self/fd/$plain"
+    let direct = Sys.open(c(same)?, O_RDWR | O_CLOEXEC | O_DIRECT, 0) catch {
+        std.os.Errno { code } => if code == EINVAL { Sys.open(c(same)?, O_RDWR | O_CLOEXEC, 0)? } else { fail std.os.Errno { code } }
     }
     errdefer { let _ = Sys.close(direct) }
-    t.add(path, plain, direct)?
+    t.add(path, id_of(plain)?, plain, direct, fresh)?
 }
 priv fn sync_dir(dir: str) needs { Sys } fails { std.os.Errno } {
     let fd = Sys.open(c(if dir == "" { "." } else { dir })?, O_DIRECTORY | O_CLOEXEC, 0)?
     defer { let _ = Sys.close(fd) }
     let _ = Sys.fsync(fd)?
 }
-/// Makes `dir` and its missing parents, each durable in its own parent.
+/// Makes `dir` and its missing parents. Syncs every level, even ones that exist: a process may have died
+/// between making one and syncing it.
 priv fn make_dir(dir: str) needs { Sys } fails { std.os.Errno } {
     let up = std.path.parent(dir) ?? ""
-    let p = c(dir)?
-    try { let _ = Sys.mkdir(p, 0o755)? } catch {
-        std.os.Errno { code } => if code == ENOENT && up != "" && up != dir { make_dir(up)?; let _ = Sys.mkdir(p, 0o755)? } else if code != EEXIST { fail std.os.Errno { code } }
-    }
-    sync_dir(up)?
+    if up != "" { make_dir(up)? }
+    try { let _ = Sys.mkdir(c(dir)?, 0o755)? } catch { std.os.Errno { code } => if code != EEXIST { fail std.os.Errno { code } } }
+    // A directory we may not read is one we could not have added to.
+    sync_dir(up) catch { std.os.Errno { code } => if code != EACCES { fail std.os.Errno { code } } }
 }
 
 /// Appends the bytes of the batch in the lane to `out`.
@@ -133,12 +154,9 @@ priv fn drain(mut l: Lane, mut out: std.bytes.Bytes) needs { Sys } fails { Fault
     }
 }
 priv fn read_many(t: Table, mut l: Lane, reads: [lp.disk.Read], mut out: std.bytes.Bytes) needs { Sys } fails { Fault } {
-    let total: u64 = 0
-    for r in reads { total += r.len.to_u64() }
-    out.reserve(total)
     for r in reads {
         let f = t.get(r.file)?
-        if r.at > MAX { fail Fault { code: ENDED, file: f.n, at: r.at } }
+        if r.at > MAX || r.len == 0 && r.at > size(t, r.file)? { fail Fault { code: ENDED, file: f.n, at: r.at } }
         let at = r.at
         let end = r.at + r.len.to_u64()
         while at < end {
@@ -185,7 +203,7 @@ priv fn write_plain(f: Open, at: u64, bytes: [u8]) needs { Sys } fails { Fault }
 }
 
 /// Whole blocks go straight to the disk, and an unaligned start or end through the page cache.
-priv fn write(t: Table, lanes: std.sync.Channel<Lane>, file: lp.disk.File, at: u64, bytes: [u8]) needs { Sys } fails { Fault } {
+priv fn write(t: Table, lanes: Lanes, file: lp.disk.File, at: u64, bytes: [u8]) needs { Sys } fails { Fault } {
     let f = t.writable(file)?
     if at > MAX { fail Fault { code: EFBIG, file: f.n, at } }
     let head = std.num.min((ALIGN - at % ALIGN) % ALIGN, bytes.len)
@@ -208,12 +226,7 @@ priv fn rename(from: str, to: str) needs { Sys } fails { std.os.Errno } { let _ 
 priv fn remove(path: str) needs { Sys } fails { std.os.Errno } { let _ = Sys.unlink(c(path)?)? }
 priv fn sync(t: Table, file: lp.disk.File) needs { Sys } fails { Fault } {
     let f = t.writable(file)?
-    try { let _ = Sys.fdatasync(f.plain)? } catch { std.os.Errno { code } => {
-        // The kernel drops the pages it failed to write, so a second sync would report success.
-        let words: [std.sync.Atomic<u64>] = t.words.view_of()
-        let _ = words[f.n.to_u64() % SLOTS].fetch_or(FAILED, .AcqRel)
-        fail Fault { code, file: f.n, at: 0 }
-    } }
+    let _ = Sys.fdatasync(f.plain) catch { std.os.Errno { code } => { condemn(t, file); fail Fault { code, file: f.n, at: 0 } } }
 }
 priv fn lock(t: Table, dir: str) -> lp.disk.File needs { Sys } fails { std.os.Errno } {
     if dir != "" { make_dir(dir)? }
@@ -226,28 +239,32 @@ priv fn close(t: Table, f: lp.disk.File) needs { Sys } {
     if t.retire(f) is .Some(o) { let _ = Sys.close(o.plain); let _ = Sys.close(o.direct) }
 }
 
-/// Runs `body` with a ring and buffer of its own, waiting for one if all are in use.
-priv fn leased(lanes: std.sync.Channel<Lane>, body: |mut Lane| -> Result<(), Fault>) fails { Fault } {
-    let l = lanes.recv() catch { _ => { assert false; return } }
-    let r = body(mut l)
-    reset(mut l)
-    let _ = lanes.send(move l)
-    r?
+/// Runs `body` with a ring and buffer of its own, waiting for one if all are in use. Cancelling the
+/// caller's task does not end the wait, unlike with a channel.
+priv struct Lanes { count: std.sync.Semaphore, free: std.sync.Mutex<Vec<Lane>> }
+priv fn leased(lanes: Lanes, body: |mut Lane| -> Result<(), Fault>) fails { Fault } {
+    lanes.count.with_permit(1, || {
+        let l = match lanes.free.with({ mut v => v.try_pop() }) { .Some(l) => l, .None => { assert false; fail Fault { code: EIO, file: 0, at: 0 } } }
+        let r = body(mut l)
+        reset(mut l)
+        lanes.free.with({ mut v => v.push(move l) })
+        r?
+    })
 }
 
 priv fn new_table() -> Table {
-    Table { words: std.Vec.zeroed_atomic_u64(SLOTS), names: std.sync.Mutex.new(Names { free: [], used: 0, paths: [] }) }
+    Table { words: std.Vec.zeroed_atomic_u64(SLOTS), names: std.sync.Mutex.new(Names { free: [], files: [], failed: [] }) }
 }
-priv fn open_lanes(o: Options) -> std.sync.Channel<Lane> needs { Sys } fails { lp.types.Error } {
-    let ch = std.sync.Channel.new<Lane>(0)
-    errdefer close_lanes(move ch)
-    for _i in 0..std.num.max(o.lanes, 1) {
-        let l = open_lane() catch { std.os.Errno { code } => fail .Io { code, at: "io_uring_setup (is io_uring allowed here?)" } }
-        let _ = ch.send(move l)
-    }
-    ch
+priv fn open_lanes(n: u32) -> Lanes needs { Sys } fails { lp.types.Error } {
+    let v: Vec<Lane> = []
+    errdefer { for l in v { close_lane(l) } }
+    for _i in 0..n { v.push(open_lane() catch { std.os.Errno { code } => fail .Io { code, at: "io_uring_setup (is io_uring allowed here?)" } }) }
+    Lanes { count: std.sync.Semaphore.new(n.to_u64()), free: std.sync.Mutex.new(move v) }
 }
-priv fn close_lanes(move ch: std.sync.Channel<Lane>) needs { Sys } { for l in move std.sync.Channel.into_vec(move ch) { close_lane(move l) } }
+priv fn close_lanes(move x: Lanes) needs { Sys } {
+    let Lanes { count: _, free } = move x
+    for l in std.sync.Mutex.into_inner(move free) { close_lane(l) }
+}
 priv fn close_all(move t: Table) needs { Sys } {
     let words: [std.sync.Atomic<u64>] = t.words.view_of()
     for i in 0..words.len {
@@ -258,21 +275,22 @@ priv fn close_all(move t: Table) needs { Sys } {
     let _ = std.sync.Mutex.into_inner(move names)
 }
 
-/// Opening fails `Io` where the kernel forbids io_uring. Files still open are closed at the end of
+/// `lanes` is how many calls move data at once, each with a ring and a 2 MiB buffer; more wait. Give one to
+/// each thread that reads. A file holds two descriptors. Opening fails `Io` where the kernel forbids io_uring. Files still open are closed at the end of
 /// the scope.
-pub layer Os(o: Options): lp.disk.Disk needs { Sys, std.sys.Fs } fails { lp.types.Error } {
-    let lanes: std.sync.Channel<Lane> = open_lanes(o)?
-    defer close_lanes(move lanes)
+pub layer Os(lanes: u32): lp.disk.Disk needs { Sys, std.sys.Fs } fails { lp.types.Error } {
+    let pool: Lanes = open_lanes(lanes)?
+    defer close_lanes(move pool)
     let t: Table = new_table()
     defer close_all(move t)
     fn create(path: str) -> lp.disk.File fails { lp.types.Error } { open(t, path, O_CREAT | O_EXCL) catch { e => fail failure(e, path) } }
     fn open(path: str) -> lp.disk.File fails { lp.types.Error } { open(t, path, 0) catch { e => fail failure(e, path) } }
     fn close(file: lp.disk.File) { close(t, file) }
     fn size(file: lp.disk.File) -> u64 fails { lp.types.Error } { size(t, file) catch { e => fail t.explain(e) } }
-    fn write_at(file: lp.disk.File, at: u64, bytes: [u8]) fails { lp.types.Error } { write(t, lanes, file, at, bytes) catch { e => fail t.explain(e) } }
+    fn write_at(file: lp.disk.File, at: u64, bytes: [u8]) fails { lp.types.Error } { write(t, pool, file, at, bytes) catch { e => fail t.explain(e) } }
     fn read_many(reads: [lp.disk.Read], mut out: std.bytes.Bytes) fails { lp.types.Error } {
         let was = out.len()
-        leased(lanes, { mut l => try read_many(t, mut l, reads, mut out) }) catch { e => { out.truncate(was); fail t.explain(e) } }
+        leased(pool, { mut l => try read_many(t, mut l, reads, mut out) }) catch { e => { out.truncate(was); fail t.explain(e) } }
     }
     fn sync(file: lp.disk.File) fails { lp.types.Error } { sync(t, file) catch { e => fail t.explain(e) } }
     fn truncate(file: lp.disk.File, len: u64) fails { lp.types.Error } { truncate(t, file, len) catch { e => fail t.explain(e) } }
@@ -287,6 +305,6 @@ pub layer Os(o: Options): lp.disk.Disk needs { Sys, std.sys.Fs } fails { lp.type
         names
     }
     fn lock(dir: str) -> lp.disk.File fails { lp.types.Error } {
-        lock(t, dir) catch { e => fail if e.code == EWOULDBLOCK { lp.types.Error.Busy } else { failure(e, dir) } }
+        lock(t, dir) catch { e => fail if e.code == EAGAIN { lp.types.Error.Busy } else { failure(e, dir) } }
     }
 }

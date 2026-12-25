@@ -1,6 +1,6 @@
 /// The log as many committers use it at once. The first caller in a group writes it for everyone, once
 /// it has the file; until then the group keeps filling. So a slow sync makes groups larger instead of
-/// making a line longer, and at most one caller waits for the file.
+/// making a line longer, and at most one committer waits for the file.
 namespace lp.wal
 
 pub shareable service Log {
@@ -60,7 +60,7 @@ pub layer Log.Grouped(move wal: Wal): Log needs { lp.disk.Disk } {
         } else { ended.with({ l => l.wait() }) }
         std.sync.Shared.release(move ended)
         let got = q.with_mutex({ mut s =>
-            let i = s.done.find_index({ d => d.group == mine }) ?? 0
+            let i = s.done.find_index({ d => d.group == mine }) ?? s.done.len()
             let result = s.done[i].result.clone()
             s.done[i].unread -= 1
             if s.done[i].unread == 0 { let _ = s.done.try_remove(i) }

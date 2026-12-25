@@ -39,7 +39,7 @@ priv fn story(dir: str, seed: u64, steps: u64) -> Vec<str> needs { lp.disk.Disk 
             let reads: Vec<lp.disk.Read> = []
             for _i in 0..dice(mut rng, 5) {
                 let at = dice(mut rng, 4) * ALIGN + dice(mut rng, 3) * 100
-                reads.push(lp.disk.Read { file: f, at, len: [1u32, 90, 4096, 9000, 2_200_000][dice(mut rng, 5)] })
+                reads.push(lp.disk.Read { file: f, at, len: [0u32, 1, 90, 4096, 9000, 2_200_000][dice(mut rng, 6)] })
             }
             let b = std.bytes.Bytes.from_vec([7])
             let r = said(try lp.disk.Disk.read_many(reads, mut b))
@@ -61,7 +61,7 @@ test "the real disk and the simulated one answer alike" {
         for seed in 0u64..20 {
             let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
             defer { let _ = try std.r#test.TempDir.close(move tmp) }
-            let real = provide { Os(Options { lanes: 1 }) } { story(tmp.path(), seed, 200)? }
+            let real = provide { Os(1) } { story(tmp.path(), seed, 200)? }
             let sim = provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } { story("d", seed, 200)? }
             for i in 0..sim.len() { assert real[i] == sim[i] }
         }
@@ -73,7 +73,7 @@ test "calls on many threads share the rings without mixing their bytes" {
         let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let bad = std.sync.Atomic.new<u64>(0)
-        provide { Os(Options { lanes: 2 }), std.tasks.PoolTasks } {
+        provide { Os(2), std.tasks.PoolTasks } {
             let file = lp.disk.Disk.create("${tmp.path()}/a")?
             std.tasks.parallel_for(8, { t => for round in 0..50u64 {
                 // Each thread owns every eighth block.
@@ -86,5 +86,47 @@ test "calls on many threads share the rings without mixing their bytes" {
             } })
         }
         assert bad.load(.Relaxed) == 0
+    }
+}
+
+test "a failed sync holds for every handle of the file, and not for the next file" {
+    provide { std.os.Libc, std.sys.SystemFs, Sys } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let t = new_table()
+        defer close_all(move t)
+        let path = "${tmp.path()}/a"
+        let f = open(t, path, O_CREAT | O_EXCL)?
+        let g = open(t, path, 0)?
+        condemn(t, f)
+        close(t, f)
+        assert (try sync(t, g)) is .Err(_)
+        assert (try sync(t, open(t, path, 0)?)) is .Err(_)
+        close(t, g)
+        remove(path)?
+        sync(t, open(t, path, O_CREAT | O_EXCL)?)?
+    }
+}
+
+priv fn read_often(f: lp.disk.File, times: u64) needs { lp.disk.Disk } fails { lp.types.Error } {
+    for _i in 0..times {
+        let b = std.bytes.Bytes.new()
+        lp.disk.Disk.read_many([lp.disk.Read { file: f, at: 0, len: 2_000_000 }], mut b)?
+    }
+    if times < 9 { fail .NotFound }
+}
+
+test "cancelling calls that wait for a ring harms nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, Sys } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { Os(1), std.tasks.PoolTasks } {
+            let f = lp.disk.Disk.create("${tmp.path()}/a")?
+            lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(2_000_000, 7))?
+            // The last one fails, which cancels the rest.
+            let r = try { let _ = all { read_often(f, 50)?, read_often(f, 50)?, read_often(f, 50)?, read_often(f, 5)? } }
+            assert r is .Err(_)
+            read_often(f, 10)?
+        }
     }
 }
