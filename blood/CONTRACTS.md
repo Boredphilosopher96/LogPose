@@ -103,7 +103,16 @@ The interfaces are the `.blood` files under `lp/`, and each `package.blood` list
 - `Wal.open` writes the last group again and syncs it, so a restarted process never acts on a group that a later power cut removes.
 - Positions count bytes. `Wal.open(from)` fails `Corrupt` if the file holding `from` is missing, so trim only to the lowest position in any durable manifest, and open from that.
 - Committers of different collections call `lp.wal.Log`, which puts everything that arrives during one sync into the next group.
-- `lp.disk_os.Os` needs `lp.disk_os.Sys`, its C calls, which `main` provides. Whole blocks bypass the page cache, so write in 4 KiB blocks. A file is closed only after its last reader is done.
+- `lp.disk_os.Os` needs `lp.disk_os.Sys`, its C calls, which `main` provides. Whole blocks are written past the page cache, so write in 4 KiB blocks. A file is closed only after its last reader is done.
+- Reads of up to 64 KiB go through the page cache, and larger ones bypass it. So the kernel keeps often read rows in the memory that the engine's budget leaves free, and merges don't push them out. This replaced a cache of our own. Gets of 1 KB rows through the server at 64 clients, 4 vCPU shared with the load, before and after:
+
+| Data | Before | After |
+| --- | --- | --- |
+| Fits in memory | 52,000/s | 79,000/s (77,000/s on a memory file system) |
+| 3 times the memory, uniform keys | 50,000/s | 51,000/s |
+| 3 times the memory, Zipf 0.99 | 53,000/s | 65,000/s |
+| Fits, with writes and merges running, 16 clients | 22,000/s | 41,000/s |
+
 - Proof: `lp.disk_os` answers random calls as `lp.disk_sim` does, and the log survives a power cut in `lp.disk_sim` during every change, for thousands of seeds, then the same with failed syncs, full disks and killed processes.
 
 ### unit

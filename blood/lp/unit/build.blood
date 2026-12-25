@@ -168,7 +168,7 @@ fn Builder.finish(move b: Builder, id: lp.types.UnitId, keys: Keys, by_key: Opti
 pub fn build(s: lp.types.Schema, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit fails { lp.types.Error } {
     check_rows(rows.len)?
     let at: Vec<u64> = []
-    for k in s.key { at.push(place_of(s, k)?) }
+    for k in s.key { at.push(lp.types.field_at(s, k) ?? fail .Invalid { why: "a key field is not in the schema" }) }
     let keys = Keys.new()
     let key: Vec<lp.types.Value> = []
     for row in rows {
@@ -202,7 +202,3 @@ pub fn build(s: lp.types.Schema, id: lp.types.UnitId, rows: [Vec<lp.types.Value>
 }
 /// A value for `Builder.group`, which has no use for the numbers of a vector.
 priv fn stand_in(v: lp.types.Value) -> lp.types.Value { if v is .Vector(_) { .Bool(true) } else { v.clone() } }
-priv fn place_of(s: lp.types.Schema, id: lp.types.FieldId) -> u64 fails { lp.types.Error } {
-    for i in 0..s.fields.len() { if s.fields[i].id == id { return i } }
-    fail .Invalid { why: "a key field is not in the schema" }
-}

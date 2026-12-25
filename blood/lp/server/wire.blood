@@ -96,7 +96,7 @@ pub fn write_schema(mut w: std.json.Writer, s: lp.types.Schema) {
     w.begin_object()
     w.key("key")
     w.begin_array()
-    for id in s.key { if field_at(s, id) is .Some(i) { w.str(s.fields[i].name) } }
+    for id in s.key { if lp.types.field_at(s, id) is .Some(i) { w.str(s.fields[i].name) } }
     w.end_array()
     w.key("fields")
     w.begin_array()
@@ -122,11 +122,6 @@ pub fn write_schema(mut w: std.json.Writer, s: lp.types.Schema) {
     w.end_object()
 }
 
-/// The position of a field in schema order.
-priv fn field_at(s: lp.types.Schema, id: lp.types.FieldId) -> Option<u64> {
-    for i in 0..s.fields.len() { if s.fields[i].id == id { return .Some(i) } }
-    .None
-}
 priv fn field_index(fields: [lp.types.Field], name: [u8]) -> Option<u64> {
     for i in 0..fields.len { if std.bytes.eq(fields[i].name, name) { return .Some(i) } }
     .None
@@ -274,7 +269,7 @@ priv fn read_key(n: std.json.DocNode, s: lp.types.Schema) -> Vec<lp.types.Value>
     out
 }
 priv fn read_key_part(n: std.json.DocNode, s: lp.types.Schema, i: u64) -> lp.types.Value fails { lp.types.Error } {
-    let f = field_at(s, s.key[i]) ?? fail invalid("the schema's key names a missing field")
+    let f = lp.types.field_at(s, s.key[i]) ?? fail invalid("the schema's key names a missing field")
     if n.is_null() { fail expected(s.fields[f].name, "a value, because it is part of the key") }
     read_value(n, s.fields[f].kind, s.fields[f].name)?
 }
@@ -313,7 +308,7 @@ priv fn read_filter(n: std.json.DocNode, s: lp.types.Schema, depth: u32) -> lp.t
     if n.get("not") is .Some(one) { only(n, "'not'", ["not"])?; return .Not(std.Box.new(read_filter(one, s, depth + 1)?)) }
     only(n, "a filter", ["field", "path", "op", "value"])?
     let field = field_named(s.fields, need(n, "field")?, "'field'")?
-    let f = field_at(s, field) ?? fail invalid("the filter names a missing field")
+    let f = lp.types.field_at(s, field) ?? fail invalid("the filter names a missing field")
     let kind = s.fields[f].kind
     let path = if n.get("path") is .Some(p) {
         if !(kind is .Json) { fail .Invalid { why: "'path' is only for json fields, and '${s.fields[f].name}' is not one" } }
@@ -444,7 +439,7 @@ priv fn read_fields(n: std.json.DocNode, s: lp.types.Schema) -> Vec<lp.types.Fie
 pub fn write_row(mut w: std.json.Writer, s: lp.types.Schema, fields: [lp.types.FieldId], values: [lp.types.Value]) {
     w.begin_object()
     for i in 0..std.num.min(fields.len, values.len) {
-        if field_at(s, fields[i]) is .Some(f) { w.key(s.fields[f].name); write_value(mut w, values[i]) }
+        if lp.types.field_at(s, fields[i]) is .Some(f) { w.key(s.fields[f].name); write_value(mut w, values[i]) }
     }
     w.end_object()
 }

@@ -10,15 +10,9 @@ priv const LONG_KEY: str = "a key longer than 1,000 bytes"
 
 priv fn invalid(why: str) -> lp.types.Error { .Invalid { why: why.clone() } }
 
-priv fn scalar_of(k: lp.types.Kind) -> Option<lp.types.Scalar> {
-    match k { .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), .Time => .Some(.Time), .Str => .Some(.Str), _ => .None }
-}
-priv fn field_of(s: lp.types.Schema, id: lp.types.FieldId) -> Option<view lp.types.Field> from { s } {
-    for i in 0..s.fields.len() { if s.fields[i].id == id { return .Some(s.fields[i]) } }
-    .None
-}
 priv fn known(s: lp.types.Schema, id: lp.types.FieldId) -> view lp.types.Field from { s } fails { lp.types.Error } {
-    field_of(s, id) ?? fail .Invalid { why: "there is no field number ${id.n}" }
+    let .Some(i) = lp.types.field_at(s, id) else { fail .Invalid { why: "there is no field number ${id.n}" } }
+    s.fields[i]
 }
 
 pub fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
@@ -40,7 +34,7 @@ pub fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
     let keys: Set<u16> = Set.new()
     for id in s.key {
         let f = known(s, id)?
-        if scalar_of(f.kind) is .None { fail .Invalid { why: "'${f.name}' can't be part of the key: a key field is a bool, int, float, time or string" } }
+        if lp.types.scalar_of(f.kind) is .None { fail .Invalid { why: "'${f.name}' can't be part of the key: a key field is a bool, int, float, time or string" } }
         if !keys.insert(id.n) { fail .Invalid { why: "'${f.name}' is in the key twice" } }
     }
 }

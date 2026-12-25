@@ -1,6 +1,9 @@
-/// The real disk. Reads, and writes of whole blocks, bypass the page cache with `O_DIRECT` and go
-/// through io_uring: 32 random 4 KiB reads in flight run about seven times as many per second as one
-/// at a time. Other writes go through the page cache. The kernel keeps the two views in step.
+/// The real disk. Everything goes through io_uring: 32 random 4 KiB reads in flight run about seven times
+/// as many per second as one at a time.
+///
+/// Small reads go through the page cache, which so holds the rows that are asked for often. Large reads
+/// and writes of whole blocks bypass it with `O_DIRECT`, so that a merge does not push those rows out.
+/// The kernel keeps the two views in step.
 namespace lp.disk_os
 
 priv const ALIGN: u64 = 4096
@@ -20,6 +23,10 @@ priv const EMFILE: i32 = 24
 priv const EFBIG: i32 = 27
 priv const AT_EMPTY_PATH: i32 = 0x1000
 priv const STATX_INO: u32 = 0x100
+/// The longest read that goes through the page cache.
+priv const SMALL: u32 = 65536
+/// POSIX_FADV_RANDOM: the kernel reads no more than it is asked for.
+priv const ADVICE: i32 = 1
 priv const SEEK_END: i32 = 2
 /// LOCK_EX | LOCK_NB.
 priv const LOCK_NOW: i32 = 6
@@ -120,6 +127,7 @@ priv fn open(t: Table, path: str, flags: i32) -> lp.disk.File needs { Sys } fail
     let fresh = flags & O_EXCL != 0
     let plain = Sys.open(p, O_RDWR | O_CLOEXEC | flags, 0o644)?
     errdefer { let _ = Sys.close(plain); if fresh { let _ = try Sys.unlink(p) } }
+    let _ = Sys.fadvise(plain, 0, 0, ADVICE)
     // By descriptor, because a rename may have put another file at `path`.
     let same = "/proc/self/fd/$plain"
     let direct = Sys.open(c(same)?, O_RDWR | O_CLOEXEC | O_DIRECT, 0) catch {
@@ -177,7 +185,7 @@ priv fn read_many(t: Table, mut l: Lane, reads: [lp.disk.Read], mut out: std.byt
             let len = (to - from + ALIGN - 1) / ALIGN * ALIGN
             if !fits(l, len) { drain(mut l, mut out)? }
             l.slices.push(Slice { buf: l.buf + l.used + (at - from), len: to - at })
-            push(mut l, f, from, len, to - from)
+            push(mut l, f, if r.len <= SMALL { f.plain } else { f.direct }, from, len, to - from)
             at = to
         }
     }
@@ -189,7 +197,7 @@ priv fn write_blocks(mut l: Lane, f: Open, at: u64, bytes: [u8]) needs { Sys } f
         let n = std.num.min(PIECE, bytes.len - i)
         if !fits(l, n) { { defer reset(mut l); run(mut l, OP_WRITE)? } }
         let _ = Sys.store(l.buf + l.used, bytes[i..i + n], n)
-        push(mut l, f, at + i, n, n)
+        push(mut l, f, f.direct, at + i, n, n)
         i += n
     }
     run(mut l, OP_WRITE)?

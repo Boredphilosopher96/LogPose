@@ -23,7 +23,7 @@ priv fn in_order(v: lp.collection.Version, q: Query, mut t: Explain) -> (Vec<Fou
     let indexed = true
     if q.order is .Some(o) {
         let f = field_of(v.schema, o.field)?
-        if scalar_of(f.kind) is .Some(k) { sort.kind = k }
+        if lp.types.scalar_of(f.kind) is .Some(k) { sort.kind = k }
         indexed = !(f.indexing is .None)
     }
     if q.after is .Some(c) { read_cursor(c, mut sort)? }

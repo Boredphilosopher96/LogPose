@@ -63,7 +63,7 @@ priv fn recover(dir: str, log: str, o: Options, c: Catalog, mut tables: Vec<std.
         tables.push_linear(table(n.id, n.name, move store))
     }
     let failed: Option<lp.types.Error> = .None
-    let w = lp.wal.Wal.open_with(log, from, o.log) { at, frame =>
+    let w = lp.wal.Wal.open(log, from, o.log) { at, frame =>
         if failed is .None {
             // A frame of a dropped collection finds no table.
             for i in 0..tables.len() {
