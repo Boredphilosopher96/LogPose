@@ -281,7 +281,7 @@ fn Store.stage(s: Store, v: std.sync.Shared<Version>, move ops: Vec<Op>) -> Stag
         if from is .Some(_) || to is .Some(_) { moves.push(Move { hash, from, to }) }
     }
     // Rows are in key order, so row i of the unit is rows[i].
-    let unit: Option<lp.unit.Unit> = if rows.is_empty() { .None } else { .Some(lp.unit.build(v.with() { v => plan_of(v.schema) }, id, rows)?) }
+    let unit: Option<lp.unit.Unit> = if rows.is_empty() { .None } else { .Some(lp.unit.build(v.with() { v => v.schema.clone() }, id, rows)?) }
     Staged { unit: move unit, moves: move moves, kills: move kills }
 }
 /// New places enter the key map before the version is published, and those of deleted keys leave after.
@@ -306,11 +306,6 @@ fn Store.publish(s: Store, move v: Version) needs { lp.disk.Disk } {
     unpin(s.now.with() { mut now => std.mem.replace(mut now, move new) })
 }
 fn Store.next_unit(s: Store) -> lp.types.UnitId { lp.types.UnitId { n: s.units.fetch_add(1, .Relaxed) } }
-priv fn plan_of(s: lp.types.Schema) -> lp.unit.Plan {
-    let specs: Vec<lp.quant.Spec> = []
-    for f in s.fields { if lp.unit.spec_of(s, f.id) is .Some(q) { specs.push(q) } }
-    lp.unit.Plan { schema: s.clone(), specs: move specs }
-}
 
 /// A copy to change and publish. `kills[i]` are rows of `parts[i]` that died, and the units in `without`
 /// are left out. So is a unit in memory with no live row: nothing names its rows any more.

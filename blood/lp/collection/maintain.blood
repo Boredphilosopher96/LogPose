@@ -150,10 +150,16 @@ fn Store.merge(s: Store, v: std.sync.Shared<Version>, pick: [u64], file: bool) n
         }
     }
     let path = unit_path(s.dir, id)
-    let merged = lp.unit.merge(v.with() { v => plan_of(v.schema) }, id, inputs, live, routers, if file { .Some(path.clone()) } else { .None }) catch {
+    let schema = v.with() { v => v.schema.clone() }
+    let merged = lp.unit.merge(schema, id, inputs, live, routers, if file { .Some(path.clone()) } else { .None }) catch {
         e => { if file { let _ = try lp.disk.Disk.remove(path) }; fail e }
     }
     let lp.unit.Merged { unit, to } = move merged
+    if unit.file() is .Some(f) {
+        // The merge let go of what it wrote early.
+        lp.disk.Disk.close(f)
+        unit = open_unit(schema, path) catch { e => { let _ = try lp.disk.Disk.remove(path); fail e } }
+    }
 
     // For the key map: each new row's hash and the place it came from.
     let rows = unit.rows().to_u64()

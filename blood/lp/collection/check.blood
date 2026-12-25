@@ -16,7 +16,7 @@ priv fn check_schema(s: lp.types.Schema) fails { lp.types.Error } {
     }
     for i in 0..s.fields.len() {
         for j in 0..i { if s.fields[i].id == s.fields[j].id || s.fields[i].name == s.fields[j].name { fail invalid("two fields share an id or a name") } }
-        if s.fields[i].kind is .Vector { .. } { fail invalid("units do not store vector fields yet") }
+        if s.fields[i].kind is .Vector { dim, .. } { if dim == 0 || dim > lp.types.MAX_DIM { fail invalid("a vector needs 1 to 16,384 dimensions") } }
     }
 }
 /// Checks a batch, encodes its part of the log frame, and takes its writes.
@@ -56,6 +56,7 @@ priv fn check_row(s: lp.types.Schema, row: [lp.types.Value]) fails { lp.types.Er
         let f: view lp.types.Field = s.fields[i]
         if row[i] is .Null { if !f.nullable { fail .Invalid { why: "field ${f.name} can't be null" } } }
         else if !fits(row[i], f.kind) { fail .Invalid { why: "the value of field ${f.name} does not fit its kind" } }
+        if row[i] is .Json(text) { lp.unit.check_json(text)? }
     }
     for id in s.key { check_key(s, id, row[field_at(s, id) ?? 0])? }
 }
@@ -67,7 +68,7 @@ priv fn fits(v: lp.types.Value, k: lp.types.Kind) -> bool {
     match k {
         .Bool => v is .Bool(_), .I64 => v is .I64(_), .Time => v is .Time(_), .Str => v is .Str(_), .Bytes => v is .Bytes(_),
         .F64 => if v is .F64(x) { !x.is_nan() } else { false },
-        .Json => if v is .Json(text) { is_json(text) } else { false },
+        .Json => v is .Json(_),
         .List { of } => {
             let .List(items) = v else { return false }
             let kind: lp.types.Kind = match of { .Bool => .Bool, .I64 => .I64, .F64 => .F64, .Time => .Time, .Str => .Str }
@@ -85,4 +86,3 @@ priv fn fits(v: lp.types.Value, k: lp.types.Kind) -> bool {
 }
 /// Whether the squared length is finite.
 priv fn finite(v: [f32]) -> bool { let sum = 0.0f32; for i in 0..v.len { sum += v[i] * v[i] }; sum.is_finite() }
-priv fn is_json(text: str) -> bool { match try std.json.Doc.parse(text) { .Ok(_) => true, .Err(_) => false } }

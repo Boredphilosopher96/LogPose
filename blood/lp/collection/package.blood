@@ -9,7 +9,6 @@ Package {
         Dep { name: "lp.rowset" }
         Dep { name: "lp.wal" }
         Dep { name: "lp.router" }
-        Dep { name: "lp.quant" }
         Dep { name: "lp.keymap" }
         Dep { name: "lp.unit" }
         Dep { name: "lp.disk" }

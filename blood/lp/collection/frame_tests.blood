@@ -18,7 +18,7 @@ test "values and schemas read back, and cut bytes fail instead of trapping" {
         for _i in 0..row.len() { if !failed { let _ = take_value(mut cut) catch { lp.types.Error.Corrupt { .. } => { failed = true; .Null }, _ => ? } } }
         assert failed
     }
-    let s = two_fields()
+    let s = small_schema()
     s.fields.push(lp.types.Field { id: lp.types.FieldId { n: 11 }, name: "v", kind: .Vector { dim: 768, metric: .Cosine }, nullable: false, indexing: .None })
     s.fields.push(lp.types.Field { id: lp.types.FieldId { n: 12 }, name: "l", kind: .List { of: .Str }, indexing: .Words })
     let sb = std.bytes.Bytes.new()

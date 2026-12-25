@@ -5,15 +5,18 @@ namespace lp.collection
 priv const KEYS: u64 = 40
 priv const KEY: lp.types.FieldId = lp.types.FieldId { n: 1 }
 priv const VALUE: lp.types.FieldId = lp.types.FieldId { n: 2 }
+priv const POINT: lp.types.FieldId = lp.types.FieldId { n: 3 }
 /// Tiny, so that every kind of merge happens within a few writes.
 priv fn tiny(dice: u64) -> Options {
     Options { flush_bytes: 2_000 + dice % 5 * 1_500, fanout: 2 + (dice / 8 % 2).to_u32(), max_unit_rows: 10 + (dice / 32 % 3 * 40).to_u32(), slice_rows: 1 + (dice / 128 % 3 * 6).to_u32() }
 }
-priv fn two_fields() -> lp.types.Schema {
+priv fn small_schema() -> lp.types.Schema {
     lp.types.Schema { key: [KEY], fields: [
         lp.types.Field { id: KEY, name: "k", kind: .I64, nullable: false }, lp.types.Field { id: VALUE, name: "v", kind: .I64 },
+        lp.types.Field { id: POINT, name: "p", kind: .Vector { dim: 2, metric: .L2 } },
     ] }
 }
+priv fn row_of(k: i64, value: i64) -> Vec<lp.types.Value> { [.I64(k), .I64(value), .Vector([k.to_f32(), value.to_f32()])] }
 
 /// What the store must hold. `maybe` is the other possibility after a commit that ended `Unknown`.
 /// `base` is where the log must be opened if there is no store yet.
@@ -31,7 +34,7 @@ priv fn encoded_key(k: u64) -> Vec<u8> fails { lp.types.Error } {
 }
 priv fn whole(v: lp.types.Value) -> i64 { if v is .I64(n) { n } else { GONE } }
 
-/// The rows of a version by key, or none if two rows share a key.
+/// The rows of a version by key, or none if two rows share a key or a row has another's vector.
 priv fn scan(v: Version) -> Option<Vec<i64>> needs { lp.disk.Disk } fails { lp.types.Error } {
     let out = Vec.filled<i64>(KEYS, GONE)
     let fine = true
@@ -40,9 +43,10 @@ priv fn scan(v: Version) -> Option<Vec<i64>> needs { lp.disk.Disk } fails { lp.t
         let live = p.live()
         let r = live.next(0)
         while r < live.rows() { rows.push(r); r = live.next(r + 1) }
-        for got in given(p.unit.with() { u => try u.fetch(rows, [KEY, VALUE]) })? {
+        for got in given(p.unit.with() { u => try u.fetch(rows, [KEY, VALUE, POINT]) })? {
             let k = whole(got[0]).to_u64()
-            if out[k] != GONE { fine = false }
+            let point = got[2] is .Vector(p) && p[0] == k.to_f32() && p[1] == whole(got[1]).to_f32()
+            if out[k] != GONE || !point { fine = false }
             out[k] = whole(got[1])
         }
     }
@@ -83,7 +87,7 @@ priv fn batch(mut r: Run, mut after: Vec<i64>) -> lp.types.Batch {
         let k = r.roll(KEYS)
         r.next += 1
         let gone = r.roll(4) == 0
-        writes.push(if gone { .Delete { key: [.I64(k.to_i64())] } } else { .Put { row: [.I64(k.to_i64()), .I64(r.next)] } })
+        writes.push(if gone { .Delete { key: [.I64(k.to_i64())] } } else { .Put { row: row_of(k.to_i64(), r.next) } })
         after[k] = if gone { GONE } else { r.next }
     }
     lp.types.Batch { writes }
@@ -132,7 +136,7 @@ priv fn with_new(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.D
         for _i in 0..2u64 { let _ = lp.wal.Log.commit([lp.wal.Frame { collection: 2, seq: lp.types.Seq { n: 1 }, body: Vec.filled<u8>(20_000, 1) }])? }
         r.base = lp.wal.Log.next()
         lp.wal.Log.trim(r.base)?
-        let s = Store.create("c", 1, two_fields(), r.o)?
+        let s = Store.create("c", 1, small_schema(), r.o)?
         defer s.close()
         live(mut r, s, steps, strict)
     }
@@ -223,10 +227,10 @@ test "a kill during a file merge, then a power cut while opening, loses nothing"
 priv fn two_files_merge(mut r: Run, cut: u64) -> bool needs { lp.disk.Disk, lp.disk_sim.Power } fails { lp.types.Error } {
     let w = opened_log(r.base, mut [], mut [])?
     provide { lp.wal.Log.Grouped(move w) } {
-        let s = Store.create("c", 1, two_fields(), r.o)?
+        let s = Store.create("c", 1, small_schema(), r.o)?
         defer s.close()
         for k in 0u64..2 {
-            let _ = s.write(lp.types.Batch { writes: [.Put { row: [.I64(k.to_i64()), .I64(5)] }] })?
+            let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of(k.to_i64(), 5) }] })?
             r.want[k] = 5
             s.flush()?
         }
@@ -263,7 +267,7 @@ priv fn writer(s: Store, seed: u64, t: u64, left: std.sync.Atomic<u64>) -> bool 
         let gone = i % 3 == 0
         while true {
             let writes: Vec<lp.types.Write> = []
-            for k in t * 10..t * 10 + 10 { writes.push(if gone { .Delete { key: [.I64(k.to_i64())] } } else { .Put { row: [.I64(k.to_i64()), .I64(i.to_i64())] } }) }
+            for k in t * 10..t * 10 + 10 { writes.push(if gone { .Delete { key: [.I64(k.to_i64())] } } else { .Put { row: row_of(k.to_i64(), i.to_i64()) } }) }
             match try s.write(lp.types.Batch { writes }) {
                 .Ok(_) => break,
                 .Err(e) => if !(e is .Busy) { fail e.clone() },
@@ -307,7 +311,7 @@ test "writers, readers, merges and flushes at once: no read goes back, and a cra
             let r = Run.new(seed)
             let w = opened_log(r.base, mut [], mut [])?
             provide { lp.wal.Log.Grouped(move w) } {
-                let s = Store.create("c", 1, two_fields(), r.o)?
+                let s = Store.create("c", 1, small_schema(), r.o)?
                 defer s.close()
                 crowd(s, seed, bad)
                 r.want = pinned_scan(s)? ?? []
@@ -323,9 +327,9 @@ test "a get that meets a dead place looks again" {
     provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
         let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
         provide { lp.wal.Log.Grouped(move w) } {
-            let s = Store.create("c", 1, two_fields(), Options {})?
+            let s = Store.create("c", 1, small_schema(), Options {})?
             defer s.close()
-            let _ = s.write(lp.types.Batch { writes: [.Put { row: [.I64(1), .I64(5)] }] })?
+            let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of(1, 5) }] })?
             s.flush()?
             // A delete that has published its version and not yet changed the key map.
             let v = s.pin()
@@ -346,10 +350,10 @@ test "merges in memory hold nothing back, and units too large to merge are flush
         provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
             let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
             provide { lp.wal.Log.Grouped(move w) } {
-                let s = Store.create("c", 1, two_fields(), Options { max_unit_rows })?
+                let s = Store.create("c", 1, small_schema(), Options { max_unit_rows })?
                 defer s.close()
                 for i in 0u64..1100 {
-                    let _ = s.write(lp.types.Batch { writes: [.Put { row: [.I64((i % 1050).to_i64()), .I64(i.to_i64())] }] })?
+                    let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of((i % 1050).to_i64(), i.to_i64()) }] })?
                     while s.maintain()? {}
                     assert s.saved.with() { mut k => k.kept.is_empty_linear() }
                 }

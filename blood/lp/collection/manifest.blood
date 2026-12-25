@@ -56,9 +56,8 @@ pub fn Store.open(dir: str, id: u32, o: Options) -> Store needs { lp.disk.Disk }
     }
 }
 priv fn open_units(dir: str, m: Manifest, keys: lp.keymap.KeyMap, mut parts: Vec<Part>) needs { lp.disk.Disk } fails { lp.types.Error } {
-    let plan = plan_of(m.schema)
     for l in m.units {
-        let u = lp.unit.Unit.open(plan, unit_path(dir, l.id)) { kind, _bytes => !(kind is .Blocks) }?
+        let u = open_unit(m.schema, unit_path(dir, l.id))?
         let none = lp.rowset.Dead.none(u.rows())
         let dead = if u.rows() == l.rows { none.with(l.dead) } else { none.share() }
         none.release()
@@ -68,6 +67,10 @@ priv fn open_units(dir: str, m: Manifest, keys: lp.keymap.KeyMap, mut parts: Vec
         if !fine { fail .Corrupt { at: "$dir: unit ${l.id.n} is not the one the manifest names" } }
         given(move read)?
     }
+}
+/// Everything a search or a merge walks stays in memory. Rows and raw vectors are read when needed.
+priv fn open_unit(s: lp.types.Schema, path: str) -> lp.unit.Unit needs { lp.disk.Disk } fails { lp.types.Error } {
+    lp.unit.Unit.open(s, path) { kind, _bytes => !(kind is .Blocks | .Vectors) }?
 }
 priv fn check_options(o: Options) fails { lp.types.Error } {
     if o.fanout < 2 || o.max_unit_rows == 0 || o.fanout > 64 || o.max_unit_rows > 4_194_304 || o.flush_bytes == 0 || o.slice_rows == 0 { fail invalid("options out of range") }
