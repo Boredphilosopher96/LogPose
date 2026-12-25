@@ -72,9 +72,13 @@ func loadTable(rs []Report) string {
 	rows := [][]string{}
 	for _, r := range rs {
 		l := r.Load
+		disk := "not measured"
+		if l.Footprint.DiskBytes > 0 {
+			disk = fmt.Sprintf("%.2f", float64(l.Footprint.DiskBytes)/1e9)
+		}
 		rows = append(rows, []string{
 			label(r) + " " + r.Version, count(l.RowsPerSecond) + dagger(l.ClientCores), fmt.Sprintf("%.0f", l.SettleSeconds),
-			fmt.Sprintf("%.2f", float64(l.Footprint.DiskBytes)/1e9), fmt.Sprintf("%.2f", float64(l.Footprint.RSSBytes)/1e9),
+			disk, fmt.Sprintf("%.2f", float64(l.Footprint.RSSBytes)/1e9),
 		})
 	}
 	return table([]string{"System", "Rows/s loaded", "Then settling, s", "Disk, GB", "Memory, GB"}, rows)

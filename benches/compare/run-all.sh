@@ -22,6 +22,7 @@ if [[ -n "${LOGPOSE_BIN:-}" ]]; then
   for workload in docs words sparse vectors tiny; do
     run "$workload" logpose
   done
+  run vectors logpose -rows 1000000
 fi
 # What the vendors ship: acknowledged before the log is synced.
 for system in cassandra milvus; do
@@ -36,4 +37,11 @@ run vectors milvus -rows 1000000
 run tiny cassandra
 run tiny scylladb
 
-"${TMPDIR:-/tmp}/compare" report results/*.json
+{
+  echo "# Results"
+  echo
+  echo "Each JSON file holds a full run, with its settings and notes."
+  echo "† marks a run where the client was close to its limit, so the server may be faster."
+  echo
+  "${TMPDIR:-/tmp}/compare" report results/*.json
+} | tee results/README.md

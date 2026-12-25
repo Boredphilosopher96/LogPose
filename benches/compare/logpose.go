@@ -56,7 +56,7 @@ func logPoseArgs(_ Durability, memoryMB int, _ string) ([]string, []string, erro
 	}
 	// Docker blocks io_uring by default.
 	return []string{"--security-opt", "seccomp=unconfined", "-v", path + ":/logpose:ro"},
-		[]string{"/logpose", "--dir", "/data", "--memory", fmt.Sprint(memoryMB * 8 / 10)}, nil
+		[]string{"/logpose", "--dir", "/data", "--memory", fmt.Sprint(memoryMB * 4 / 10)}, nil
 }
 
 func (l *logPose) call(ctx context.Context, method, path string, body, reply any) error {
@@ -278,7 +278,7 @@ func (l *logPose) SettleVectors(ctx context.Context) error { return l.settle(ctx
 
 // Efforts are the recall to ask for, in thousandths.
 func (l *logPose) Efforts() []int {
-	return []int{700, 800, 850, 900, 925, 950, 970, 980, 990, 995, 999}
+	return []int{700, 800, 850, 900, 925, 950, 970, 980, 990, 995, 997, 998, 999}
 }
 
 func (l *logPose) Search(ctx context.Context, vector []float32, k, effort int, filter *Filter) ([]int64, error) {

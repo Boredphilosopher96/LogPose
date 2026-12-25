@@ -85,6 +85,9 @@ func measureCase(ctx context.Context, c config, s *server, store VectorStore, se
 				logf("%-12s recall %.2f, %2d clients: %6.0f/s  p50 %.2f  p99 %.2f ms  errors %d  cores %.1f+%.1f %s",
 					vc.Name, target, clients, st.QPS, st.P50, st.P99, st.Errors, st.ServerCores, st.ClientCores, st.FirstError)
 				op.Runs = append(op.Runs, st)
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
 			}
 		}
 		result.Points = append(result.Points, op)
