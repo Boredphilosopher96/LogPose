@@ -233,6 +233,13 @@ fn Loaded.view(l: Loaded, u: Unit, i: u64) -> [u8] from { l, u } {
     let g = l.got[i]
     if g.held { u.held[g.at..g.at + g.len] } else { l.bytes.view_range(g.at, g.at + g.len) }
 }
+/// One range. It is read into `l` only when it is not in memory, so the usual case allocates nothing.
+fn Unit.peek(u: Unit, w: Want, mut l: Loaded) -> [u8] from { u, l } needs { lp.disk.Disk } fails { lp.types.Error } {
+    if w.mem == NOWHERE { u.load([w], mut l)? }
+    l.peeked(u, w)
+}
+/// What the last `peek` of `w` into `l` returned.
+fn Loaded.peeked(l: Loaded, u: Unit, w: Want) -> [u8] from { l, u } { if w.mem == NOWHERE { l.view(u, 0) } else { u.held[w.mem..w.mem + w.len] } }
 /// Reads every wanted range that is not in memory with one call to the disk, and checks it.
 fn Unit.load(u: Unit, wants: [Want], mut l: Loaded) needs { lp.disk.Disk } fails { lp.types.Error } {
     l.bytes.clear()

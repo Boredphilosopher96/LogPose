@@ -191,6 +191,7 @@ test "a file answers like memory, whatever is loaded" (seed: u64) {
         let d = Dice.new(seed)
         let u = made(mut d, 7, 1 + d.roll(2500), 0)?
         let rows = everyone(u)?
+        check_keys(u, rows, mut d)?
         lp.disk.Disk.close(u.persist("d/u")?)
         for load in 0u64..3 {
             let v = lp.unit.Unit.open(plan(), "d/u") { kind, _len => load == 0 || (load == 1 && kind != .Blocks && kind != .KeyOrder) }?
@@ -230,14 +231,6 @@ priv fn check_keys(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], mut d: Dice) ne
         assert at == std.num.min(stop, keys.len())
     }
 }
-test "keys are found by hash, by row and in order" (seed: u64) {
-    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
-        let d = Dice.new(seed)
-        let u = made(mut d, 7, 1 + d.roll(3000), 0)?
-        check_keys(u, everyone(u)?, mut d)?
-    }
-}
-
 test "walk visits rows by term, both ways, from any term" (seed: u64) {
     provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
         let d = Dice.new(seed)
@@ -422,3 +415,52 @@ test "bad input is refused" {
     }
 }
 priv fn refused(r: Result<lp.unit.Unit, lp.types.Error>) -> bool { if r is .Err(e) { e is .Invalid { .. } } else { false } }
+
+test "units of an older schema read and merge under the new one" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let d = Dice.new(seed)
+        let old = made(mut d, 1, 1 + d.roll(1500), 0)?
+        let rows = everyone(old)?
+        // Drops WHOLE and TEXT, adds a string, and moves the key to the front.
+        let extra = lp.types.FieldId { n: 50 }
+        let next = lp.types.Schema {
+            version: 2, key: [KEY_A, KEY_B],
+            fields: [field(KEY_B, .I64, .None), field(KEY_A, .Str, .Auto), field(extra, .Str, .Auto), field(PLAIN_REAL, .F64, .Auto)],
+        }
+        let fields: Vec<lp.types.FieldId> = next.fields.map() { f => f.id }
+        let p = lp.unit.Plan { schema: next.clone(), specs: [] }
+        assert old.select(.IsNull { field: extra, path: "" })?.count() == old.rows()
+        assert old.fetch([0], [extra])?[0][0] is .Null
+        let live = [lp.rowset.RowSet.full(old.rows())]
+        let inputs = shared([move old])
+        let none: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
+        let done = try lp.unit.merge(p, lp.types.UnitId { n: 2 }, inputs, live, none, .None)
+        none.drain_with() { move r => r.release() }
+        inputs.drain_with() { move u => u.release() }
+        let .Ok(m) = done else { assert false; return }
+        assert m.unit.rows().to_u64() == rows.len()
+        let every: Vec<u32> = Vec.from_fn(rows.len()) { i => i.to_u32() }
+        let got = m.unit.fetch(every, fields)?
+        for r in 0..rows.len() { assert all_same(got[r], [rows[r][2].clone(), rows[r][1].clone(), .Null, rows[r][8].clone()]) }
+        // PLAIN_REAL gained an index, which must agree with the values.
+        for _i in 0u64..20 {
+            let f: lp.types.Filter = .Compare { field: PLAIN_REAL, path: "", op: any_cmp(mut d), value: number(mut d) }
+            let s = m.unit.select(f)?
+            for r in 0..got.len() { assert s.has(r.to_u32()) == lp.unit.matches(next, got[r], f)? }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0) priv fn probe(u: lp.unit.Unit, key: [u8]) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
+    let n: u64 = 0
+    for r in 0..u.rows() { if u.key_is(r, key)? { n += 1 } }
+    if u.find_key(lp.keymap.hash(key), key)? is .Some(_) { n += 1 }
+    n
+}
+test "a key check in memory does not allocate" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let d = Dice.new(3)
+        let u = made(mut d, 1, 500, 0)?
+        assert probe(u, key_of(everyone(u)?[77])?)? == 2
+    }
+}

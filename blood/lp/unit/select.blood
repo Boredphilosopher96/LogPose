@@ -7,8 +7,7 @@ namespace lp.unit
 pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
     let all = lp.rowset.RowSet.full(u.rows)
     if f is .True { return all }
-    let s = u.answer(f, all)?
-    s
+    u.answer(f, all)?
 }
 /// A set that agrees with the filter on every row of `within`. Outside it the answer may be anything, so
 /// a scan can skip blocks that earlier terms have already decided.
@@ -95,8 +94,7 @@ priv fn Unit.leaf(u: Unit, f: lp.types.Filter, field: lp.types.FieldId, within: 
         for w in lp.tindex.words(words) { terms.push(lp.tindex.Term { term: std.bytes.of_str(w), weight: 1.0 }) }
         if terms.is_empty() { return out }
         let l = Loaded.new()
-        u.load([p.whole()], mut l)?
-        lp.tindex.select(l.view(u, 0), terms, all, mut out)?
+        lp.tindex.select(u.peek(p.whole(), mut l)?, terms, all, mut out)?
         return out
     } else {
         // This also checks the filter against the field's kind, so it runs for unindexed fields too.
@@ -109,8 +107,8 @@ priv fn Unit.leaf(u: Unit, f: lp.types.Filter, field: lp.types.FieldId, within: 
 }
 priv fn Unit.select_ranges(u: Unit, p: Piece, ranges: [lp.oindex.Range], mut out: lp.rowset.RowSet) needs { lp.disk.Disk } fails { lp.types.Error } {
     let l = Loaded.new()
-    u.load([p.whole()], mut l)?
-    for r in ranges { lp.oindex.select(l.view(u, 0), r, mut out)? }
+    let index = u.peek(p.whole(), mut l)?
+    for r in ranges { lp.oindex.select(index, r, mut out)? }
 }
 /// The index ranges whose union answers a leaf filter. Empty when nothing can match.
 priv fn leaf_ranges(k: lp.types.Kind, f: lp.types.Filter) -> Vec<lp.oindex.Range> fails { lp.types.Error } {
@@ -236,8 +234,7 @@ pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: 
     }
     let l = Loaded.new()
     if u.piece(.Index, field) is .Some(p) {
-        u.load([p.whole()], mut l)?
-        lp.oindex.walk(l.view(u, 0), r, desc, keep, each)?
+        lp.oindex.walk(u.peek(p.whole(), mut l)?, r, desc, keep, each)?
         return
     }
     let terms = Terms.new()
@@ -247,9 +244,9 @@ pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: 
         let end = std.num.min(first + BLOCK_ROWS, u.rows)
         let row = keep.next(first)
         if row >= end { continue }
-        u.load([u.block_want(section, b)], mut l)?
+        let page = page_in(u.peek(u.block_want(section, b), mut l)?, c)
         while row < end {
-            let one: [lp.types.Value; 1] = [lp.codec.get(page_in(l.view(u, 0), c), row - first)?]
+            let one: [lp.types.Value; 1] = [lp.codec.get(page, row - first)?]
             terms.add(one, 0, row)?
             row = keep.next(row + 1)
         }

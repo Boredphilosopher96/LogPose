@@ -160,8 +160,7 @@ pub fn Unit.scored(u: Unit, field: lp.types.FieldId, mut got: std.bytes.Bytes) -
     let .Some(p) = u.piece(.Scored, field) else { return got.view_of() }
     if p.mem != NOWHERE { return u.held[p.mem..p.mem + p.len] }
     let l = Loaded.new()
-    u.load([p.whole()], mut l)?
-    got.push_bytes(l.view(u, 0))
+    got.push_bytes(u.peek(p.whole(), mut l)?)
     got.view_of()
 }
 /// The listed fields of `rows`, in order. A field that the unit lacks reads as null. Reads every block
@@ -192,13 +191,21 @@ pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<l
 }
 
 /// The keys of rows `from..to`, in memory or read from the file.
-struct KeyWindow { priv from: u32, priv to: u32, priv first: u64, priv ends: Loaded, priv keys: Loaded }
-fn KeyWindow.new() -> KeyWindow { KeyWindow { from: 0, to: 0, first: 0, ends: Loaded.new(), keys: Loaded.new() } }
+struct KeyWindow {
+    priv from: u32, priv to: u32,
+    /// Where the first of these keys starts among all keys.
+    priv first: u64,
+    priv end_want: Want, priv ends: Loaded, priv key_want: Want, priv keys: Loaded,
+}
+fn KeyWindow.new() -> KeyWindow {
+    let none = Want { at: 0, len: 0, mem: 0 }
+    KeyWindow { from: 0, to: 0, first: 0, end_want: none, ends: Loaded.new(), key_want: none, keys: Loaded.new() }
+}
 fn KeyWindow.key(w: KeyWindow, u: Unit, row: u32) -> [u8] from { w, u } {
     let i = (row - w.from).to_u64()
-    let keys = w.keys.view(u, 0)
+    let keys = w.keys.peeked(u, w.key_want)
     if u.key_width != 0 { let n = u.key_width.to_u64(); return keys[i * n..i * n + n] }
-    let ends = w.ends.view(u, 0)
+    let ends = w.ends.peeked(u, w.end_want)
     keys[std.bytes.load_u32_le(ends, i * 4).to_u64() - w.first..std.bytes.load_u32_le(ends, i * 4 + 4).to_u64() - w.first]
 }
 /// Makes `w` cover `row`. In memory it then covers every row; from a file, `span` rows from `row` on.
@@ -209,17 +216,17 @@ fn Unit.show_keys(u: Unit, row: u32, span: u32, mut w: KeyWindow) needs { lp.dis
     let (a, b) = (from.to_u64(), to.to_u64())
     if u.key_width != 0 {
         let n = u.key_width.to_u64()
-        u.load([p.want(a * n, (b - a) * n)], mut w.keys)?
         w.first = a * n
+        w.key_want = p.want(a * n, (b - a) * n)
     } else {
         let start = (u.rows.to_u64() + 1) * 4
-        u.load([p.want(a * 4, (b - a + 1) * 4)], mut w.ends)?
-        let ends = w.ends.view(u, 0)
-        let first = std.bytes.load_u32_le(ends, 0).to_u64()
+        w.end_want = p.want(a * 4, (b - a + 1) * 4)
+        let ends = u.peek(w.end_want, mut w.ends)?
         let last = std.bytes.load_u32_le(ends, (b - a) * 4).to_u64()
-        u.load([p.want(start + first, last - first)], mut w.keys)?
-        w.first = first
+        w.first = std.bytes.load_u32_le(ends, 0).to_u64()
+        w.key_want = p.want(start + w.first, last - w.first)
     }
+    let _ = u.peek(w.key_want, mut w.keys)?
     w.from = from
     w.to = to
 }
@@ -246,8 +253,7 @@ pub fn Unit.find_key(u: Unit, hash: u64, key: [u8]) -> Option<u32> needs { lp.di
         tries += 1
         let from = std.num.max(lo, if middle > HASHES / 2 { middle - HASHES / 2 } else { 0 })
         let to = std.num.min(hi, from + HASHES)
-        u.load([p.want(from * 8, (to - from) * 8)], mut l)?
-        let some = l.view(u, 0)
+        let some = u.peek(p.want(from * 8, (to - from) * 8), mut l)?
         if std.bytes.load_u64_le(some, 0) >= hash && from > lo { hi = from; middle = from; continue }
         if std.bytes.load_u64_le(some, (to - from - 1) * 8) < hash { lo = to; continue }
         let (a, b): (u64, u64) = (0, to - from)
@@ -256,9 +262,8 @@ pub fn Unit.find_key(u: Unit, hash: u64, key: [u8]) -> Option<u32> needs { lp.di
         break
     }
     while lo < n {
-        u.load([p.want(lo * 8, 8), p.want(n * 8 + lo * 4, 4)], mut l)?
-        if std.bytes.load_u64_le(l.view(u, 0), 0) != hash { return .None }
-        let row = std.bytes.load_u32_le(l.view(u, 1), 0)
+        if std.bytes.load_u64_le(u.peek(p.want(lo * 8, 8), mut l)?, 0) != hash { return .None }
+        let row = std.bytes.load_u32_le(u.peek(p.want(n * 8 + lo * 4, 4), mut l)?, 0)
         if u.key_is(row, key)? { return .Some(row) }
         lo += 1
     }
