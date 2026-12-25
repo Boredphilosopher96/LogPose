@@ -1,0 +1,176 @@
+/// The index against a scan of the pairs it was built from.
+namespace lp.oindex.tests
+
+/// Sorted, distinct pairs: the specification of the index.
+priv struct Pairs { rows: u32, term: Vec<Vec<u8>>, row: Vec<u32> }
+
+priv fn build_from(p: Pairs, repeat: bool) -> std.bytes.Bytes {
+    let terms = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let rows: Vec<u32> = []
+    for i in 0..p.row.len() {
+        for again in 0..if repeat && i % 3 == 0 { 2u64 } else { 1u64 } {
+            terms.push_bytes(p.term[i])
+            ends.push(terms.len())
+            rows.push(p.row[i])
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    lp.oindex.build(terms, ends, rows, p.rows, mut out)
+    out
+}
+
+priv fn cmp_pair(a: (Vec<u8>, u32), b: (Vec<u8>, u32)) -> std.Ordering {
+    match std.bytes.cmp(a.0, b.0) { .Equal => a.1.cmp(b.1), o => o }
+}
+
+/// A term of `kind`: 0 is eight bytes, 1 has a long shared start and any length, 2 is short and may be empty.
+priv fn pick_term(mut t: std.Tape, kind: u64, of: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n = t.pick(of)
+    match kind {
+        0 => out.push_u64_be(n * 0x1_0001),
+        1 => {
+            for i in 0..140u64 { if i < 130 || n % 2 == 0 { out.push_byte(112u8) } }
+            out.push_u64(n)
+        },
+        _ => {
+            let rest = n
+            while rest > 0 { out.push_byte((rest % 3).to_u8() * 127); rest = rest / 3 }
+        },
+    }
+    out.into_vec()
+}
+
+priv fn pick_pairs(mut t: std.Tape, rows: u32, kind: u64, of: u64) -> Pairs {
+    let all: Vec<(Vec<u8>, u32)> = []
+    let lists = t.pick(3) == 0
+    for r in 0..rows {
+        for i in 0..if lists { t.pick(4) } else if t.pick(10) == 9 { 0u64 } else { 1u64 } { all.push((pick_term(mut t, kind, of), r)) }
+    }
+    all.sort_by() { (a: (Vec<u8>, u32), b: (Vec<u8>, u32)) -> std.Ordering => cmp_pair(a, b) }
+    let p = Pairs { rows, term: [], row: [] }
+    for i in 0..all.len() {
+        if i > 0 && cmp_pair(all[i - 1], all[i]) == .Equal { continue }
+        p.term.push(all[i].0.clone())
+        p.row.push(all[i].1)
+    }
+    p
+}
+
+priv fn pick_bound(mut t: std.Tape) -> lp.oindex.Bound {
+    match t.pick(3) { 0 => .Open, 1 => .At(true), _ => .At(false) }
+}
+priv fn pick_range(mut t: std.Tape, p: Pairs, kind: u64, of: u64) -> lp.oindex.Range {
+    let lo = pick_term(mut t, kind, of + 1)
+    // Bounds that are cut short or run on lie between terms.
+    if t.pick(4) == 0 { let _ = lo.pop() ?? 0u8 }
+    if t.pick(4) == 0 { lo.push(0u8) }
+    let hi = if t.pick(4) == 0 { lo.clone() } else { pick_term(mut t, kind, of + 1) }
+    lp.oindex.Range { lo, lo_at: pick_bound(mut t), hi, hi_at: pick_bound(mut t) }
+}
+priv fn holds(r: lp.oindex.Range, term: [u8]) -> bool {
+    let above = match r.lo_at { .Open => true, .At(incl) => { let o = std.bytes.cmp(term, r.lo); o == .Greater || (incl && o == .Equal) } }
+    let below = match r.hi_at { .Open => true, .At(incl) => { let o = std.bytes.cmp(term, r.hi); o == .Less || (incl && o == .Equal) } }
+    above && below
+}
+
+priv fn agrees(mut t: std.Tape, p: Pairs, index: [u8], r: lp.oindex.Range) -> bool fails { lp.types.Error } {
+    let want = lp.rowset.RowSet.empty(p.rows)
+    for i in 0..p.row.len() { if holds(r, p.term[i]) { want.set(p.row[i]) } }
+    let (least, most) = lp.oindex.estimate(index, r)
+    if want.count() < least || want.count() > most { return false }
+
+    let got = lp.rowset.RowSet.empty(p.rows)
+    // Rows already in `out` stay.
+    if p.rows > 0 { got.set(p.rows - 1); want.set(p.rows - 1) }
+    lp.oindex.select(index, r, mut got)?
+    if !std.slice.eq(got.words(), want.words()) { return false }
+
+    let keep = lp.rowset.RowSet.empty(p.rows)
+    for row in 0..p.rows { if t.pick(3) > 0 { keep.set(row) } }
+    let expect: Vec<u64> = []
+    for i in 0..p.row.len() { if holds(r, p.term[i]) && keep.has(p.row[i]) { expect.push(i) } }
+    for desc in [false, true] {
+        if desc { expect.reverse() }
+        let stop = if t.bool() { std.u64.MAX } else { 1 + t.pick(expect.len() + 1) }
+        let seen: u64 = 0
+        let good = true
+        lp.oindex.walk(index, r, desc, keep) { (term: [u8], row: u32) -> bool =>
+            good = good && seen < expect.len() && p.row[expect[seen]] == row && std.bytes.eq(p.term[expect[seen]], term)
+            seen += 1
+            good && seen < stop
+        }?
+        if !good || seen != std.num.min(stop, expect.len()) { return false }
+    }
+    true
+}
+
+test "select, estimate and walk equal a scan of the pairs" {
+    verify.property(seed: 5, trials: 3000) { mut t =>
+        let kind = t.pick(3)
+        let of = [1u64, 5, 16, 17, 60, 400][t.pick(6)]
+        let rows = match t.pick(3) { 0 => t.pick(4), 1 => t.pick(120), _ => 250 + t.pick(20) }
+        let p = pick_pairs(mut t, rows.to_u32(), kind, of)
+        let index = build_from(p, t.bool())
+        let good = true
+        for i in 0..4 {
+            let r = pick_range(mut t, p, kind, of)
+            good = good && (agrees(mut t, p, index, r) ?? false)
+        }
+        good
+    }
+}
+
+test "wide ranges over the bitmaps equal a scan" {
+    verify.property(seed: 6, trials: 60) { mut t =>
+        let kind = t.pick(3)
+        let of = [3u64, 40, 3000, 100000][t.pick(4)]
+        let p = pick_pairs(mut t, (6000 + t.pick(200)).to_u32(), kind, of)
+        let index = build_from(p, false)
+        let good = true
+        for i in 0..6 {
+            let r = pick_range(mut t, p, kind, of)
+            good = good && (agrees(mut t, p, index, r) ?? false)
+        }
+        good
+    }
+}
+
+test "a damaged section fails or answers, but never traps" {
+    verify.property(seed: 7, trials: 20000) { mut t =>
+        let kind = t.pick(3)
+        let of = [5u64, 60, 400][t.pick(3)]
+        let p = pick_pairs(mut t, (1 + t.pick(80)).to_u32(), kind, of)
+        let index = build_from(p, false)
+        for i in 0..1 + t.pick(3) {
+            let at = if t.bool() { t.pick(std.num.min(index.len(), 64)) } else { t.pick(index.len()) }
+            index.set(at, match t.pick(3) { 0 => 0u8, 1 => 0xffu8, _ => t.pick(256).to_u8() })
+        }
+        if t.pick(4) == 0 { index.truncate(t.pick(index.len() + 1)) }
+        let r = pick_range(mut t, p, kind, of)
+        let out = lp.rowset.RowSet.empty(p.rows)
+        let keep = lp.rowset.RowSet.full(p.rows)
+        let _ = lp.oindex.estimate(index, r)
+        let _ = try lp.oindex.select(index, r, mut out)
+        let _ = try lp.oindex.walk(index, r, t.bool(), keep) { (term: [u8], row: u32) -> bool => true }
+        true
+    }
+}
+
+@budget(max_heap_allocs: 0) priv fn hot_select(index: [u8], r: lp.oindex.Range, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
+    let _ = lp.oindex.estimate(index, r)
+    lp.oindex.select(index, r, mut out)?
+}
+
+test "select does not allocate" {
+    for kind in 0u64..3 {
+        let t = std.tape.fresh(kind)
+        let p = pick_pairs(mut t, 6000, kind, 3000)
+        let index = build_from(p, false)
+        let out = lp.rowset.RowSet.empty(p.rows)
+        let r = lp.oindex.Range { lo: p.term[10].clone(), lo_at: .At(true), hi: p.term[5000].clone(), hi_at: .At(true) }
+        hot_select(index, r, mut out)?
+        assert out.count() > 1000
+    }
+}
