@@ -10,18 +10,20 @@ priv const MAX_CHILDREN: u64 = 64
 priv const SAMPLE: u64 = 128
 priv const LEAST_SAMPLE: u64 = 16
 
-/// Splits every leaf that holds too many rows. Does nothing while another task is at it.
-fn Store.split(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } {
-    let _ = s.split_work.try_with() { mut _w =>
-        let v = s.pin()
-        let found = v.with() { v => try find_splits(v, s.o.leaf_rows.to_u64()) }
-        // Nothing else replaces routers, so these are still the newest.
-        let grown: Vec<Option<lp.router.Router>> = []
-        if found is .Ok(all) { v.with() { v => for i in 0..all.len() { grown.push(if all[i].is_empty() { .None } else { .Some(v.routers[i].with() { r => r.grow(all[i]) }) }) } } }
-        unpin(move v)
-        let _ = given(move found)?
-        if grown.any({ r => r is .Some(_) }) { s.install_routers(move grown) }
-    }
+/// The most bytes of centroids in one manifest, which is written whole. Past it, clusters grow instead.
+priv const MAX_CENTROIDS: u64 = 1 << 30
+
+/// Splits every leaf that holds too many rows.
+fn Store.split(s: Store) needs { lp.disk.Disk } fails { lp.types.Error } { s.split_work.with() { mut failed => s.split_alone(mut failed)? } }
+fn Store.split_alone(s: Store, mut failed: Vec<Vec<u64>>) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    defer unpin(move v)
+    let splits = given(v.with() { v => try find_splits(v, s.o.leaf_rows.to_u64(), mut failed) })?
+    if !splits.any({ x => !x.is_empty() }) { return }
+    let grown: Vec<Option<lp.router.Router>> = []
+    v.with() { v => for i in 0..splits.len() { grown.push(if splits[i].is_empty() { .None } else { .Some(v.routers[i].with() { r => r.grow(splits[i]) }) }) } }
+    // Nothing else replaces routers, so those were still the newest.
+    s.install_routers(move grown)
 }
 fn Store.install_routers(s: Store, move grown: Vec<Option<lp.router.Router>>) needs { lp.disk.Disk } {
     s.turn()
@@ -35,26 +37,35 @@ fn Store.install_routers(s: Store, move grown: Vec<Option<lp.router.Router>>) ne
     s.pass()
 }
 
-/// The splits due in each vector field.
-priv fn find_splits(v: Version, size: u64) -> Vec<Vec<lp.router.Split>> needs { lp.disk.Disk } fails { lp.types.Error } {
+/// The splits due in each vector field. A leaf that can't be split, because its vectors are all the same or
+/// can't be read, is tried again when it has doubled. It is no reason for the merge to fail.
+priv fn find_splits(v: Version, size: u64, mut failed: Vec<Vec<u64>>) -> Vec<Vec<lp.router.Split>> needs { lp.disk.Disk } fails { lp.types.Error } {
     let out: Vec<Vec<lp.router.Split>> = []
     for f in v.schema.fields {
         let .Vector { dim, metric } = f.kind else { continue }
-        let nodes = v.routers[out.len()].with() { r => r.nodes().to_vec() }
+        let at = out.len()
+        let nodes = v.routers[at].with() { r => r.nodes().to_vec() }
+        if failed.len() == at { failed.push([]) }
+        while failed[at].len() < nodes.len() { failed[at].push(0) }
         let rows = Vec.filled<u64>(nodes.len(), 0)
         for p in v.parts {
             let (alive, all) = (p.alive(), p.dead.rows().to_u64())
-            given(p.unit.with() { u => try u.each_node(f.id) { node, n => let i = node.n.to_u64(); rows[i] = rows[i] + n.to_u64() * alive / all } })?
+            given(p.unit.with() { u => try u.each_node(f.id) { node, n => let i = node.n.to_u64(); if i < rows.len() { rows[i] = rows[i] + n.to_u64() * alive / all } } })?
         }
         let expected = settled(nodes, rows, size)
+        let room = (MAX_CENTROIDS / v.routers.len() / (dim.to_u64() * 4)).saturating_sub(nodes.len())
         let splits: Vec<lp.router.Split> = []
         for i in 0..nodes.len() {
-            if !nodes[i].leaf || expected[i] * 2 <= size * 3 { continue }
+            if !nodes[i].leaf || expected[i] * 2 <= size * 3 || expected[i] < failed[at][i] * 2 { continue }
+            // Too few of its rows are here yet to show how they spread.
+            let want = std.num.min(std.num.min(MAX_CHILDREN, (expected[i] + size - 1) / size), rows[i] / LEAST_SAMPLE)
+            if want < 2 || want > room { continue }
             let id = lp.types.NodeId { n: i.to_u32() }
-            let want = std.num.min(MAX_CHILDREN, (expected[i] + size - 1) / size)
-            let sample = sample_of(v, f.id, id, rows[i], SAMPLE * want)?
-            let children = std.num.min(want, sample.len() / dim.to_u64() / LEAST_SAMPLE)
-            if children >= 2 { splits.push(lp.router.cluster(dim, metric, id, sample, children.to_u32(), i)) }
+            let sample = sample_of(v, f.id, id, SAMPLE * want) catch { lp.types.Error.Io { .. } | lp.types.Error.Corrupt { .. } => [], e => fail e }
+            let split = lp.router.cluster(dim, metric, id, sample, want.to_u32(), i)
+            if split.children() < 2 { failed[at][i] = expected[i]; continue }
+            room -= split.children()
+            splits.push(move split)
         }
         out.push(move splits)
     }
@@ -74,19 +85,23 @@ priv fn settled(nodes: [lp.router.Node], rows: [u64], size: u64) -> Vec<u64> {
     out
 }
 
-/// The vectors of about `take` of the `rows` live rows under `node`, evenly spread.
-priv fn sample_of(v: Version, field: lp.types.FieldId, node: lp.types.NodeId, rows: u64, take: u64) -> Vec<f32> needs { lp.disk.Disk } fails { lp.types.Error } {
-    let step = std.num.max(rows / take, 1)
+/// The vectors of `take` to twice as many live rows under `node`, evenly spread, or of all if there are fewer.
+priv fn sample_of(v: Version, field: lp.types.FieldId, node: lp.types.NodeId, take: u64) -> Vec<f32> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let there: Vec<Vec<u32>> = []
+    let total = 0u64
+    for p in v.parts {
+        let rows = given(p.unit.with() { u => try u.rows_under(field, node) })?
+        rows.retain() { r => !p.dead.has(r) }
+        total += rows.len()
+        there.push(move rows)
+    }
+    let step = std.num.max(total / take, 1)
     let out: Vec<f32> = []
     let at = 0u64
-    for p in v.parts {
+    for i in 0..v.parts.len() {
         let some: Vec<u32> = []
-        for row in given(p.unit.with() { u => try u.rows_under(field, node) })? {
-            if p.dead.has(row) { continue }
-            if at % step == 0 { some.push(row) }
-            at += 1
-        }
-        for values in given(p.unit.with() { u => try u.fetch(some, [field]) })? {
+        for row in there[i] { if at % step == 0 { some.push(row) }; at += 1 }
+        for values in given(v.parts[i].unit.with() { u => try u.fetch(some, [field]) })? {
             if values[0] is .Vector(x) { for y in x { out.push(y) } }
         }
     }

@@ -21,8 +21,9 @@ pub struct Store {
     priv flush_work: std.sync.Mutex<()>, priv file_work: std.sync.Mutex<()>,
     /// Held by a merge of units in memory. It names the units that a flush is writing.
     priv merging: std.sync.Mutex<Vec<lp.types.UnitId>>,
-    /// Only its holder replaces routers.
-    priv split_work: std.sync.Mutex<()>,
+    /// Only its holder replaces routers. By vector field and node: how many rows a leaf was expected to hold
+    /// when it could not be split.
+    priv split_work: std.sync.Mutex<Vec<Vec<u64>>>,
     priv saved: std.sync.Mutex<Saved>,
 }
 /// Tickets in order of arrival. While `led`, someone leads and later tickets wait to be answered.

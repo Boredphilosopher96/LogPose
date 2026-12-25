@@ -437,3 +437,48 @@ priv fn well_split(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Err
     for n in rows { most = std.num.max(most, n); all += n }
     all == 8000 && nodes < 600 && most <= 48 && given(v.with() { v => try clustered(v) })?
 }
+test "null and repeated vectors don't add clusters, and aren't sampled again at every merge" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
+        provide { lp.wal.Log.Grouped(move w) } {
+            let s = Store.create("c", 1, small_schema(), Options { flush_bytes: 10_000_000, leaf_rows: 64 })?
+            defer s.close()
+            for n in 0u64..100 {
+                let writes: Vec<lp.types.Write> = []
+                for i in n * 100..n * 100 + 100 {
+                    let a: lp.types.Value = if i % 20 == 0 { .Vector([anywhere(i), anywhere(i + 100_000), anywhere(i + 200_000)]) } else { .Null }
+                    writes.push(.Put { row: [.I64(i.to_i64()), .I64(1), .Vector([anywhere(i % 4), 1.0]), a] })
+                }
+                let _ = s.write(lp.types.Batch { writes })?
+                while s.maintain()? {}
+            }
+            let v = s.pin()
+            defer unpin(move v)
+            let leaves = v.with() { v => [r.with() { r => [n for n in r.nodes() if n.leaf].len() } for r in v.routers] }
+            assert leaves[0] == 4
+            // 500 vectors.
+            assert leaves[1] >= 6 && leaves[1] <= 24
+            let failed = s.split_work.with() { mut f => f.clone() }
+            let due = given(v.with() { v => try find_splits(v, 64, mut failed) })?
+            assert due[0].is_empty() && due[1].is_empty()
+            for i in 1u64..5 { assert failed[0][i] > 0 }
+        }
+    }
+}
+test "a file that can't be read doesn't stop flushes of other rows" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
+        let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
+        provide { lp.wal.Log.Grouped(move w) } {
+            let s = Store.create("c", 1, small_schema(), Options { leaf_rows: 32 })?
+            defer s.close()
+            for n in 0i64..2 {
+                let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of(n * 40 + i, i) } for i in 0i64..40] })?
+                s.flush()?
+                for f in lp.disk.Disk.list("c")? {
+                    let at = 5u64
+                    if f.ends_with(".unit") { while (try lp.disk_sim.Power.flip("c/$f", at)) is .Ok(_) { at += 4096 } }
+                }
+            }
+        }
+    }
+}

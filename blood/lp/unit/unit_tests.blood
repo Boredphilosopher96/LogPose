@@ -495,7 +495,9 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
             places += span.1 - span.0
             let under = lp.rowset.RowSet.empty(u.rows())
             for r in u.rows_under(field, n.0)? { under.set(r) }
-            assert under.count() == span.1 - span.0
+            let named: u32 = 0
+            u.each_node(field) { id, count => if id == n.0 { named = count } }?
+            assert under.count() == named
             query.aim(n.2)
             let top = lp.quant.TopK.new(u.rows() + 1)
             let _ = u.scan(field, n.0, query, keep, 3, mut top)?
@@ -525,14 +527,15 @@ priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>]
             for j in 0..hits.len() { assert want[j].row == hits[j].row && want[j].dist == hits[j].dist }
         }
         assert places == u.rows()
-        u.each_node(field) { id, count => { let span = u.node_rows(field, id); assert count == span.1 - span.0; places -= count } }?
-        assert places == 0
         let whole: Vec<u32> = []
         for r in 0..u.rows() {
             let there = rows[r.to_u64()][at] is .Vector(_)
             assert seen.has(r) == (keep.has(r) && there)
             if there { whole.push(u.rows() - 1 - r) }
         }
+        let held: u64 = 0
+        u.each_node(field) { _id, count => held += count.to_u64() }?
+        assert held == whole.len()
         let dists: Vec<f32> = []
         u.exact(field, q, whole, mut dists)?
         for j in 0..whole.len() { if rows[whole[j].to_u64()][at] is .Vector(x) { assert dists[j] == lp.quant.exact(spec.metric, q, x) } }

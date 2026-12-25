@@ -88,7 +88,7 @@ priv fn assemble(dir: str, move m: Manifest, o: Options, lock: lp.disk.File, mov
         line: std.sync.Mutex.new(Line { waiting: Vec.new_linear(), led: false }),
         lead: std.sync.Mutex.new(Lead { replayed: [], replayed_bytes: 0, replayed_to: checkpoint, seq }),
         units: std.sync.Atomic.new(g.to_u64() << 32),
-        flush_work: std.sync.Mutex.new(()), file_work: std.sync.Mutex.new(()), merging: std.sync.Mutex.new([]), split_work: std.sync.Mutex.new(()),
+        flush_work: std.sync.Mutex.new(()), file_work: std.sync.Mutex.new(()), merging: std.sync.Mutex.new([]), split_work: std.sync.Mutex.new([]),
         saved: std.sync.Mutex.new(Saved { generation: g, checkpoint, kept: Vec.new_linear() }),
     }
 }
@@ -146,7 +146,7 @@ fn Store.shut(move s: Store, delete: bool) needs { lp.disk.Disk } {
     std.sync.Mutex.into_inner(move flush_work)
     let _ = std.sync.Mutex.into_inner(move merging)
     std.sync.Mutex.into_inner(move file_work)
-    std.sync.Mutex.into_inner(move split_work)
+    let _ = std.sync.Mutex.into_inner(move split_work)
     keys.close()
     lp.disk.Disk.close(lock)
 }
