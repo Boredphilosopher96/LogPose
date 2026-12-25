@@ -43,10 +43,11 @@ pub fn build(p: Plan, id: lp.types.UnitId, rows: [Vec<lp.types.Value>]) -> Unit 
 pub const DROPPED: u32 = 0xffff_ffff
 pub struct Merged { pub unit: Unit, pub to: Vec<Vec<u32>> }
 
-/// Merges live rows of `inputs` into one unit. Vector rows still filed under `ROOT` or a split node
+/// Merges live rows of `inputs` into one unit. `live[i]` belongs to `inputs[i]`, and `routers` holds one
+/// per vector field in schema order. Vector rows still filed under `ROOT` or a split node
 /// are routed and encoded; every other code is copied. Reads and writes through `Disk` when
 /// `path` is given, and the file is synced before return.
-pub fn merge(p: Plan, id: lp.types.UnitId, inputs: [view Unit], live: [lp.rowset.RowSet], routers: [lp.router.Router], path: Option<str>)
+pub fn merge(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], routers: [std.sync.Shared<lp.router.Router>], path: Option<str>)
     -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
 {
     let _ = p.specs.len(); let _ = inputs.len; let _ = live.len; let _ = routers.len; let _ = path is .None
@@ -67,11 +68,6 @@ pub fn Unit.open(p: Plan, path: str, resident: (Section, u64) -> bool) -> Unit n
 /// elsewhere, cheapest first, and skips a term that can no longer change the result.
 pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
     let _ = f is .True; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; lp.rowset.RowSet.full(u.rows)
-}
-/// Whether one row, given as the schema's fields in order, matches `f`. The slow twin of `Unit.select`,
-/// and the check for unindexed conditions on a few candidates.
-pub fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error } {
-    let _ = s.version; let _ = row.len; let _ = f is .True; fail .Invalid { why: "todo" }
 }
 /// Bounds on `select(f).count()` from statistics alone.
 pub fn Unit.estimate(u: Unit, f: lp.types.Filter) -> (u32, u32) { let _ = f is .True; (0, u.rows) }

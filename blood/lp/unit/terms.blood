@@ -1,0 +1,401 @@
+/// Values as index terms, and filters as ranges over them. `matches` is the specification: it compares
+/// values directly and never looks at a term.
+namespace lp.unit
+
+/// The pairs of one field's index, in any order until `sort`.
+priv struct Terms { priv bytes: std.bytes.Bytes, priv ends: Vec<u64>, priv rows: Vec<u32> }
+
+priv fn Terms.new() -> Terms { Terms { bytes: std.bytes.Bytes.new(), ends: [], rows: [] } }
+priv fn Terms.term(t: Terms, i: u64) -> [u8] from { t } { t.bytes.view_range(if i == 0 { 0 } else { t.ends[i - 1] }, t.ends[i]) }
+priv fn Terms.close(mut t: Terms, row: u32) { t.ends.push(t.bytes.len()); t.rows.push(row) }
+
+/// Files `row` under the terms of `values[i]`. Taking the slice avoids a copy of the value.
+priv fn Terms.add(mut t: Terms, values: [lp.types.Value], i: u64, row: u32) fails { lp.types.Error } {
+    match values[i] {
+        .Null => {},
+        .List(items) => {
+            for j in 0..items.len() {
+                if items[j] is .Null { continue }
+                lp.types.encode_key(items[j..j + 1], mut t.bytes)?
+                t.close(row)
+            }
+        },
+        .Json(text) => {
+            try { json_terms(std.json.Cursor.new(text), mut std.bytes.Bytes.new(), mut t, row)? }
+            catch { std.json.Bad { .. } => fail .Invalid { why: "a JSON field holds text that is not JSON" }, _ => ? }
+        },
+        _ => { lp.types.encode_key(values[i..i + 1], mut t.bytes)?; t.close(row) },
+    }
+}
+/// Puts the pairs in the order `lp.oindex.build` needs: by term, then row.
+priv fn Terms.sorted(t: Terms) -> Terms {
+    let order: Vec<u32> = Vec.from_fn(t.rows.len()) { i => i.to_u32() }
+    // Rows were added in order, so a stable sort by term also orders the rows of a term.
+    let sorted = true
+    for i in 1..t.rows.len() { if std.bytes.cmp(t.term(i - 1), t.term(i)) is .Greater { sorted = false; break } }
+    if !sorted { order.sort_by() { a, b => std.bytes.cmp(t.term(a.to_u64()), t.term(b.to_u64())) } }
+    let out = Terms { bytes: std.bytes.Bytes.with_capacity(t.bytes.len()), ends: Vec.with_capacity(t.ends.len()), rows: Vec.with_capacity(t.rows.len()) }
+    for i in order { out.bytes.push_bytes(t.term(i.to_u64())); out.close(t.rows[i.to_u64()]) }
+    out
+}
+
+// A JSON term is the path with its zero bytes escaped, a zero byte, a tag, and the value.
+// The tags are below 0xff, so an escaped zero (00 ff) is never taken for the end of a path.
+priv const TAG_HERE: u8 = 1
+priv const TAG_BOOL: u8 = 2
+priv const TAG_NUMBER: u8 = 3
+priv const TAG_STR: u8 = 4
+priv const TAG_END: u8 = 5
+
+priv fn push_path(path: [u8], mut out: std.bytes.Bytes) {
+    for b in path { out.push_byte(b); if b == 0 { out.push_byte(0xff) } }
+}
+/// Sorts I64 and F64 together by exact value: the nearest double, then what rounding lost.
+priv fn push_number(v: lp.types.Value, mut out: std.bytes.Bytes) fails { lp.types.Error } {
+    let (near, lost) = match v { .I64(i) => (i.to_f64(), rounding(i)), .F64(f) => (f, 0i64), _ => (0.0f64, 0i64) }
+    let one: [lp.types.Value; 1] = [.F64(near)]
+    lp.types.encode_key(one, mut out)?
+    out.push_u16_be((lost + 0x8000).to_u16())
+}
+/// `i` minus the double nearest to it. At most 512 either way.
+priv fn rounding(i: i64) -> i64 {
+    let f = i.to_f64()
+    if f >= TWO63 { i - std.i64.MAX - 1 } else { i - f.to_i64() }
+}
+priv const TWO63: f64 = 9223372036854775808.0
+
+priv fn json_number(c: std.json.Cursor) -> lp.types.Value fails { std.json.Bad } {
+    try { .I64(c.as_i64()?) } catch { std.json.Bad { .. } => .F64(c.as_f64()?) }
+}
+priv fn json_terms(c: std.json.Cursor, mut path: std.bytes.Bytes, mut t: Terms, row: u32) fails { std.json.Bad, lp.types.Error } {
+    let tag = match c.kind()? {
+        .Null => { c.as_null()?; return },
+        .Bool => TAG_BOOL, .Number => TAG_NUMBER, .Str => TAG_STR, .Array | .Object => TAG_HERE,
+    }
+    push_path(path, mut t.bytes)
+    t.bytes.push_byte(0)
+    t.bytes.push_byte(tag)
+    match c.kind()? {
+        .Null => {},
+        .Bool => { t.bytes.push_byte(if c.as_bool()? { 1u8 } else { 0u8 }); t.close(row) },
+        .Number => { push_number(json_number(c)?, mut t.bytes)?; t.close(row) },
+        .Str => { t.bytes.push_str(c.as_str()?); t.close(row) },
+        .Array => {
+            t.close(row)
+            let at = c
+            while at.next_elem()? is .Some(e) { json_terms(e, mut path, mut t, row)? }
+        },
+        .Object => {
+            t.close(row)
+            let at = c
+            let len = path.len()
+            while at.next_field()? is .Some(f) {
+                push_key(f, mut path)?
+                json_terms(f.value, mut path, mut t, row)?
+                path.truncate(len)
+            }
+        },
+    }
+}
+/// Adds one object key to a dotted path.
+priv fn push_key(f: std.json.Field, mut path: std.bytes.Bytes) fails { std.json.Bad } {
+    if path.len() > 0 { path.push_byte('.') }
+    if std.bytes.find_byte(f.key_raw, 0, f.key_raw.len, '\\') == f.key_raw.len { path.push_bytes(f.key_raw); return }
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_byte('"'); quoted.push_bytes(f.key_raw); quoted.push_byte('"')
+    path.push_bytes(std.json.get_str_bytes(quoted, mut 0)?)
+}
+
+/// The smallest byte string above everything that starts with `b`. False when there is none.
+priv fn raise(mut b: Vec<u8>) -> bool {
+    while b.len() > 0 {
+        let last = b.len() - 1
+        if b[last] != 0xff { b[last] = b[last] + 1; return true }
+        b.truncate(last)
+    }
+    false
+}
+priv fn everything() -> lp.oindex.Range { lp.oindex.Range { lo: [], lo_at: .Open, hi: [], hi_at: .Open } }
+/// Every term that starts with `b`.
+priv fn under(move b: Vec<u8>) -> lp.oindex.Range {
+    let hi = b.clone()
+    let bounded = raise(mut hi)
+    lp.oindex.Range { lo: move b, lo_at: .At { incl: true }, hi: move hi, hi_at: if bounded { .At { incl: false } } else { .Open } }
+}
+/// The part of `all` where a term `<op>` `term` holds.
+priv fn cut(move all: lp.oindex.Range, op: lp.types.Cmp, move term: Vec<u8>) -> lp.oindex.Range {
+    match op {
+        .Eq | .Ne => { all.lo = term.clone(); all.lo_at = .At { incl: true }; all.hi = move term; all.hi_at = .At { incl: true } },
+        .Lt => { all.hi = move term; all.hi_at = .At { incl: false } },
+        .Le => { all.hi = move term; all.hi_at = .At { incl: true } },
+        .Gt => { all.lo = move term; all.lo_at = .At { incl: false } },
+        .Ge => { all.lo = move term; all.lo_at = .At { incl: true } },
+    }
+    all
+}
+priv fn json_prefix(path: str, tag: Option<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_path(path, mut b)
+    b.push_byte(0)
+    if tag is .Some(t) { b.push_byte(t) }
+    b.into_vec()
+}
+/// Terms that say a JSON path holds something other than null.
+priv fn json_present(path: str) -> lp.oindex.Range {
+    let lo = json_prefix(path, .Some(TAG_HERE))
+    let hi = json_prefix(path, .Some(TAG_END))
+    lp.oindex.Range { lo, lo_at: .At { incl: true }, hi, hi_at: .At { incl: false } }
+}
+/// The terms of a JSON path that can be ordered: everything but the marks of arrays and objects.
+priv fn json_ordered(path: str) -> lp.oindex.Range {
+    let r = json_present(path)
+    r.lo = json_prefix(path, .Some(TAG_BOOL))
+    r
+}
+
+/// A comparison restated for a field of kind `of`, or `.None` when no value can satisfy it.
+/// An I64 field compared with a double, or the reverse, keeps the exact numeric meaning.
+priv fn restate(of: lp.types.Scalar, op: lp.types.Cmp, v: lp.types.Value) -> Option<(lp.types.Cmp, lp.types.Value)> fails { lp.types.Error } {
+    match v {
+        .Null => .None,
+        .Bool(b) if of is .Bool => .Some((op, .Bool(b))),
+        .I64(i) if of is .I64 => .Some((op, .I64(i))),
+        .Time(i) if of is .Time => .Some((op, .Time(i))),
+        .Str(s) if of is .Str => .Some((op, .Str(s.clone()))),
+        .F64(f) if of is .F64 => if f.is_nan() { .None } else { .Some((op, .F64(f))) },
+        .F64(f) if of is .I64 => {
+            if f.is_nan() { return .None }
+            let below = op is .Lt | .Le
+            if f >= TWO63 { return if below { .Some((.Le, .I64(std.i64.MAX))) } else { .None } }
+            if f < -TWO63 { return if op is .Gt | .Ge { .Some((.Ge, .I64(std.i64.MIN))) } else { .None } }
+            let down = f.floor()
+            if down == f { return .Some((op, .I64(f.to_i64()))) }
+            if op is .Eq | .Ne { return .None }
+            .Some((if below { .Le } else { .Gt }, .I64(down.to_i64())))
+        },
+        .I64(i) if of is .F64 => {
+            let f = i.to_f64()
+            let lost = rounding(i)
+            if lost == 0 { return .Some((op, .F64(f))) }
+            let now: lp.types.Cmp = match op {
+                .Eq | .Ne => return .None,
+                .Lt | .Le => if lost > 0 { .Le } else { .Lt },
+                .Gt | .Ge => if lost > 0 { .Gt } else { .Ge },
+            }
+            .Some((now, .F64(f)))
+        },
+        _ => fail .Invalid { why: "the filter compares a field with a value of another type" },
+    }
+}
+priv fn scalar_of(k: lp.types.Kind) -> Option<lp.types.Scalar> {
+    match k { .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), .Time => .Some(.Time), .Str => .Some(.Str), _ => .None }
+}
+priv fn no_path(path: str) fails { lp.types.Error } {
+    if !path.is_empty() { fail .Invalid { why: "only a JSON field has paths" } }
+}
+priv fn unfit() -> lp.types.Error { .Invalid { why: "this filter does not apply to a field of this kind" } }
+
+/// The terms where `field <op> v` holds for a field of kind `k`. `.None` when no term can. `Ne` gives the
+/// range of `Eq`: the caller takes the complement.
+priv fn compare_range(k: lp.types.Kind, path: str, op: lp.types.Cmp, v: lp.types.Value) -> Option<lp.oindex.Range> fails { lp.types.Error } {
+    if k is .Json {
+        let tag = match v {
+            .Bool(_) => TAG_BOOL,
+            .I64(_) => TAG_NUMBER,
+            .F64(f) => if f.is_nan() { return .None } else { TAG_NUMBER },
+            .Str(_) => TAG_STR,
+            _ => return .None,
+        }
+        let start = json_prefix(path, .Some(tag))
+        let term = std.bytes.Bytes.from_vec(start.clone())
+        match v {
+            .Bool(b) => term.push_byte(if b { 1u8 } else { 0u8 }),
+            .Str(s) => term.push_str(s),
+            _ => push_number(v, mut term)?,
+        }
+        return .Some(cut(under(move start), op, term.into_vec()))
+    }
+    no_path(path)?
+    let .Some(of) = scalar_of(k) else { fail unfit() }
+    let .Some(now) = restate(of, op, v)? else { return .None }
+    .Some(cut(everything(), now.0, key_of(now.1)?))
+}
+priv fn key_of(v: lp.types.Value) -> Vec<u8> fails { lp.types.Error } {
+    let one: [lp.types.Value; 1] = [v.clone()]
+    let b = std.bytes.Bytes.new()
+    lp.types.encode_key(one, mut b)?
+    b.into_vec()
+}
+priv fn contains_range(k: lp.types.Kind, v: lp.types.Value) -> Option<lp.oindex.Range> fails { lp.types.Error } {
+    let .List(of) = k else { fail unfit() }
+    let .Some(now) = restate(of, .Eq, v)? else { return .None }
+    .Some(cut(everything(), .Eq, key_of(now.1)?))
+}
+priv fn prefix_range(k: lp.types.Kind, path: str, prefix: str) -> lp.oindex.Range fails { lp.types.Error } {
+    if k is .Json {
+        let b = json_prefix(path, .Some(TAG_STR))
+        b.push_str(prefix)
+        return under(move b)
+    }
+    no_path(path)?
+    if !(k is .Str) { fail unfit() }
+    // A string's encoding ends in two bytes that close it.
+    let b = key_of(.Str(prefix.clone()))?
+    b.truncate(b.len() - 2)
+    under(move b)
+}
+
+/// Compares two scalars. `.None` when their types do not compare, or either is NaN or null.
+priv fn order(a: lp.types.Value, b: lp.types.Value) -> Option<Ordering> {
+    match a {
+        .Bool(x) => if b is .Bool(y) { .Some((if x { 1u8 } else { 0u8 }).cmp(if y { 1u8 } else { 0u8 })) } else { .None },
+        .Time(x) => if b is .Time(y) { .Some(x.cmp(y)) } else { .None },
+        .Str(x) => if b is .Str(y) { .Some(std.bytes.cmp(x, y)) } else { .None },
+        .I64(x) => match b { .I64(y) => .Some(x.cmp(y)), .F64(y) => order_mixed(x, y), _ => .None },
+        .F64(x) => match b {
+            .F64(y) => if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None },
+            .I64(y) => match order_mixed(y, x) { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), o => o },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+priv fn order_mixed(i: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() { return .None }
+    if f >= TWO63 { return .Some(.Less) }
+    if f < -TWO63 { return .Some(.Greater) }
+    let down = f.floor()
+    let whole = down.to_i64()
+    if i != whole { .Some(i.cmp(whole)) } else if f > down { .Some(.Less) } else { .Some(.Equal) }
+}
+priv fn holds(a: lp.types.Value, op: lp.types.Cmp, b: lp.types.Value) -> bool {
+    let .Some(o) = order(a, b) else { return false }
+    match op { .Eq => o is .Equal, .Ne => !(o is .Equal), .Lt => o is .Less, .Le => !(o is .Greater), .Gt => o is .Greater, .Ge => !(o is .Less) }
+}
+/// Fails unless a field of kind `of` can be compared with `v`.
+priv fn check_type(of: lp.types.Scalar, v: lp.types.Value) fails { lp.types.Error } { let _ = restate(of, .Eq, v)? }
+
+/// What a leaf filter asks of each value it meets.
+priv enum Ask { Holds { op: lp.types.Cmp, arg: lp.types.Value }, Starts { prefix: str }, Exists }
+priv fn Ask.of(a: Ask, v: lp.types.Value) -> bool {
+    match a {
+        .Holds { op, arg } => holds(v, op, arg),
+        .Starts(prefix) => if v is .Str(s) { s.starts_with(prefix) } else { false },
+        .Exists => true,
+    }
+}
+/// Whether any value that a document files under `path` satisfies `a`.
+priv fn json_any(c: std.json.Cursor, mut at: std.bytes.Bytes, path: str, a: Ask) -> bool fails { std.json.Bad } {
+    let here = std.bytes.cmp(at, path) is .Equal
+    match c.kind()? {
+        .Null => false,
+        .Bool => here && a.of(.Bool(c.as_bool()?)),
+        .Number => here && a.of(json_number(c)?),
+        .Str => here && a.of(.Str(c.as_str()?)),
+        .Array => {
+            if here && a is .Exists { return true }
+            let it = c
+            while it.next_elem()? is .Some(e) { if json_any(e, mut at, path, a)? { return true } }
+            false
+        },
+        .Object => {
+            if here && a is .Exists { return true }
+            let it = c
+            let len = at.len()
+            while it.next_field()? is .Some(f) {
+                push_key(f, mut at)?
+                let found = json_any(f.value, mut at, path, a)?
+                at.truncate(len)
+                if found { return true }
+            }
+            false
+        },
+    }
+}
+priv fn json_asks(text: str, path: str, a: Ask) -> bool fails { lp.types.Error } {
+    try { json_any(std.json.Cursor.new(text), mut std.bytes.Bytes.new(), path, a)? }
+    catch { std.json.Bad { .. } => fail .Invalid { why: "a JSON field holds text that is not JSON" } }
+}
+priv fn json_is_null(text: str) -> bool fails { lp.types.Error } { !json_asks(text, "", .Exists)? }
+
+/// Whether `v`, a value of a field of kind `k`, satisfies the leaf filter `f`.
+priv fn leaf_matches(k: lp.types.Kind, words: bool, v: lp.types.Value, f: lp.types.Filter) -> bool fails { lp.types.Error } {
+    match f {
+        .Compare { path, op, value, .. } => {
+            if op is .Ne { return !compare_one(k, v, path, .Eq, value)? }
+            compare_one(k, v, path, op, value)?
+        },
+        .In { path, values, .. } => {
+            for x in values { if compare_one(k, v, path, .Eq, x)? { return true } }
+            false
+        },
+        .Contains { value, .. } => {
+            let .List(of) = k else { fail unfit() }
+            check_type(of, value)?
+            let .List(items) = v else { return false }
+            for x in items { if holds(x, .Eq, value) { return true } }
+            false
+        },
+        .Prefix { path, prefix, .. } => {
+            if k is .Json { return if v is .Json(text) { json_asks(text, path, .Starts(prefix.clone()))? } else { false } }
+            no_path(path)?
+            if !(k is .Str) { fail unfit() }
+            Ask.of(.Starts(prefix.clone()), v)
+        },
+        .IsNull { path, .. } => {
+            if v is .Null { return true }
+            if v is .Json(text) { return !json_asks(text, path, .Exists)? }
+            no_path(path)?
+            false
+        },
+        .Match { words: wanted, all, .. } => {
+            if !words { fail .Invalid { why: "Match needs a field that indexes its words" } }
+            let .Str(text) = v else { return false }
+            let have = lp.tindex.words(text)
+            let want = lp.tindex.words(wanted)
+            if want.is_empty() { return false }
+            for w in want { if have.contains(w) != all { return !all } }
+            all
+        },
+        _ => fail unfit(),
+    }
+}
+priv fn compare_one(k: lp.types.Kind, v: lp.types.Value, path: str, op: lp.types.Cmp, arg: lp.types.Value) -> bool fails { lp.types.Error } {
+    if k is .Json { return if v is .Json(text) { json_asks(text, path, .Holds { op, arg: arg.clone() })? } else { false } }
+    no_path(path)?
+    let .Some(of) = scalar_of(k) else { fail unfit() }
+    check_type(of, arg)?
+    holds(v, op, arg)
+}
+/// The field a leaf filter reads. `.None` for the filters that combine others.
+priv fn field_of(f: lp.types.Filter) -> Option<lp.types.FieldId> {
+    match f {
+        .Compare { field, .. } => .Some(field), .In { field, .. } => .Some(field), .Contains { field, .. } => .Some(field),
+        .Prefix { field, .. } => .Some(field), .IsNull { field, .. } => .Some(field), .Match { field, .. } => .Some(field),
+        .True | .And(_) | .Or(_) | .Not(_) => .None,
+    }
+}
+/// What a leaf filter gives for a field that is null, whatever its kind.
+priv fn null_matches(f: lp.types.Filter) -> bool {
+    match f { .Compare { op, .. } => op is .Ne, .IsNull { .. } => true, _ => false }
+}
+
+/// Whether one row, given as the schema's fields in order, matches `f`. The slow twin of `Unit.select`,
+/// and the check for unindexed conditions on a few candidates.
+pub fn matches(s: lp.types.Schema, row: [lp.types.Value], f: lp.types.Filter) -> bool fails { lp.types.Error } {
+    if row.len != s.fields.len() { fail .Invalid { why: "a row needs one value for each field of the schema" } }
+    match f {
+        .True => true,
+        .And(of) => { for x in of { if !matches(s, row, x)? { return false } }; true },
+        .Or(of) => { for x in of { if matches(s, row, x)? { return true } }; false },
+        .Not(of) => !matches(s, row, of.view())?,
+        _ => {
+            let .Some(id) = field_of(f) else { return false }
+            for i in 0..row.len {
+                let field = s.fields[i]
+                if field.id == id { return leaf_matches(field.kind, field.indexing is .Words, row[i], f)? }
+            }
+            null_matches(f)
+        },
+    }
+}
