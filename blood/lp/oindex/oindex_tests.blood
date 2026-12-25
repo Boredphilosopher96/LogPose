@@ -15,9 +15,21 @@ priv fn build_from(p: Pairs, repeat: bool) -> std.bytes.Bytes {
             rows.push(p.row[i])
         }
     }
+    // A unit appends the section after others, so nothing in it may count from the start of the buffer.
     let out = std.bytes.Bytes.new()
+    out.push_str("before")
     lp.oindex.build(terms, ends, rows, p.rows, mut out)
+    out.consume(6)
     out
+}
+
+priv fn one_term_per_row(p: Pairs) -> bool {
+    let seen = lp.rowset.RowSet.empty(p.rows)
+    for row in p.row {
+        if seen.has(row) { return false }
+        seen.set(row)
+    }
+    true
 }
 
 priv fn cmp_pair(a: (Vec<u8>, u32), b: (Vec<u8>, u32)) -> std.Ordering {
@@ -79,7 +91,8 @@ priv fn agrees(mut t: std.Tape, p: Pairs, index: [u8], r: lp.oindex.Range) -> bo
     let want = lp.rowset.RowSet.empty(p.rows)
     for i in 0..p.row.len() { if holds(r, p.term[i]) { want.set(p.row[i]) } }
     let (least, most) = lp.oindex.estimate(index, r)
-    if want.count() < least || want.count() > most { return false }
+    if want.count() < least || want.count() > most || most > p.rows { return false }
+    if least != most && one_term_per_row(p) { return false }
 
     let got = lp.rowset.RowSet.empty(p.rows)
     // Rows already in `out` stay.
@@ -142,19 +155,51 @@ test "a damaged section fails or answers, but never traps" {
         let kind = t.pick(3)
         let of = [5u64, 60, 400][t.pick(3)]
         let p = pick_pairs(mut t, (1 + t.pick(80)).to_u32(), kind, of)
-        let index = build_from(p, false)
-        for i in 0..1 + t.pick(3) {
-            let at = if t.bool() { t.pick(std.num.min(index.len(), 64)) } else { t.pick(index.len()) }
-            index.set(at, match t.pick(3) { 0 => 0u8, 1 => 0xffu8, _ => t.pick(256).to_u8() })
+        damage(mut t, p, kind, of)
+    }
+}
+
+test "a damaged section with bitmaps never traps" {
+    verify.property(seed: 9, trials: 150) { mut t =>
+        let p = pick_pairs(mut t, 4600, 0, 3000)
+        // Spread the rows out, for row numbers of three bytes.
+        p.rows = 80_000
+        for i in 0..p.row.len() { p.row[i] = p.row[i] * 17 }
+        damage(mut t, p, 0, 3000)
+    }
+}
+
+priv fn damage(mut t: std.Tape, p: Pairs, kind: u64, of: u64) -> bool {
+    let index = build_from(p, false)
+    for i in 0..1 + t.pick(3) {
+        let at = if t.bool() { t.pick(std.num.min(index.len(), 64)) } else { t.pick(index.len()) }
+        index.set(at, match t.pick(3) { 0 => 0u8, 1 => 0xffu8, _ => t.pick(256).to_u8() })
+    }
+    if t.pick(4) == 0 { index.truncate(t.pick(index.len() + 1)) }
+    let r = pick_range(mut t, p, kind, of)
+    let out = lp.rowset.RowSet.empty(p.rows)
+    let keep = lp.rowset.RowSet.full(p.rows)
+    let (least, most) = lp.oindex.estimate(index, r)
+    let _ = try lp.oindex.select(index, r, mut out)
+    let _ = try lp.oindex.walk(index, r, t.bool(), keep) { (_: [u8], _: u32) -> bool => true }
+    least <= most
+}
+
+test "row numbers of every width read back" {
+    for rows in [255u32, 256, 257, 65_535, 65_536, 65_537, 16_777_216, 16_777_217] {
+        for terms in [2u64, 40] {
+            let p = Pairs { rows, term: [], row: [] }
+            for i in 0..terms {
+                p.term.push([i.to_u8()])
+                p.row.push(if i % 2 == 0 { rows - 1 - i.to_u32() } else { i.to_u32() })
+            }
+            let index = build_from(p, false)
+            let out = lp.rowset.RowSet.empty(rows)
+            let all = lp.oindex.Range { lo: [], lo_at: .Open, hi: [], hi_at: .Open }
+            lp.oindex.select(index, all, mut out)?
+            assert out.count().to_u64() == terms
+            for r in p.row { assert out.has(r) }
         }
-        if t.pick(4) == 0 { index.truncate(t.pick(index.len() + 1)) }
-        let r = pick_range(mut t, p, kind, of)
-        let out = lp.rowset.RowSet.empty(p.rows)
-        let keep = lp.rowset.RowSet.full(p.rows)
-        let _ = lp.oindex.estimate(index, r)
-        let _ = try lp.oindex.select(index, r, mut out)
-        let _ = try lp.oindex.walk(index, r, t.bool(), keep) { (term: [u8], row: u32) -> bool => true }
-        true
     }
 }
 
