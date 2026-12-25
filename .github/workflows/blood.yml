@@ -1,9 +1,8 @@
----
 name: Blood
 
 on:
   push:
-    branches: ["main", "blood-engine-design"]
+    branches: ["main"]
     paths: ["blood/**", ".github/workflows/blood.yml"]
   pull_request:
     paths: ["blood/**", ".github/workflows/blood.yml"]
@@ -13,16 +12,14 @@ permissions:
 
 jobs:
   blood:
-    # Linux x64 with Clang 16 or newer, which Blood needs to build native tests.
+    # Blood needs Clang 16 or newer to build native tests. This image has 18.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
-        shell: bash
         working-directory: blood
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # workspace.blood holds the pin, so a toolchain bump needs no change here.
       - name: Install Blood toolchain
@@ -34,20 +31,10 @@ jobs:
           sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch locked dependencies
-        run: blood pkg fetch
+      - run: blood pkg fetch
 
-      # Blood 0.0.22 has no formatter ("formatting is not implemented yet"). Add a format
-      # step here when the pinned version gets one.
+      # Lint also refuses everything `blood check` does. Its advice does not fail the job.
+      - run: blood lint
 
-      - name: Check
-        run: blood check
-
-      # Fails on lint errors. Advice is printed and does not fail the job.
-      - name: Lint
+      - run: blood test
         if: ${{ !cancelled() }}
-        run: blood lint
-
-      - name: Test
-        if: ${{ !cancelled() }}
-        run: blood test
