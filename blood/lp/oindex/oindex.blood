@@ -1,24 +1,479 @@
 /// One index shape for every non-vector field. Terms are order-preserving bytes, sorted. A field with
-/// few distinct terms keeps one posting set per term. A field with many keeps rows in term order, cut
-/// into equal-size buckets that each carry a posting set, so a wide range is an OR of whole buckets
-/// plus two partial ones. JSON terms are `path 0x00 kind value`; list fields file a row under each item.
+/// few distinct terms keeps one posting set per term. A field with many keeps its rows in term order,
+/// and a bitmap for each eighth or so of them, so a wide range is an OR of whole bitmaps plus two
+/// partial runs of single rows. JSON terms are `path 0x00 kind value`; list fields file a row under
+/// each item.
+///
+/// The section, little-endian. `D` terms, `M` pairs, `R` rows in the unit, `W` bytes per row number:
+///
+/// | Part | Bytes |
+/// | --- | --- |
+/// | header | `HEADER` |
+/// | terms, all of one length `L` | `D * L` |
+/// | terms, of many lengths | a `u64` end offset per block of 16 terms, then the blocks |
+/// | starts: the first pair of each term, then `M` | `4 * (D + 1)`, or none when `D == M` |
+/// | few terms: one set per term | a bitmap of `R` bits, or `W` per row if that is smaller |
+/// | many terms: rows in term order | `W * M` |
+/// | many terms: one bitmap per `span` pairs | `R` bits each |
+/// | padding, so that a row number can be read as a `u32` | 4 |
+///
+/// In a block, a term is the length it shares with the term before it, the length of the rest, and the
+/// rest. Lengths are LEB128. The first term of a block shares nothing.
 namespace lp.oindex
 
 /// Appends an index section. Pair `i` is the term `terms[ends[i - 1]..ends[i]]` (from 0 for the first)
-/// and `rows[i]`. The caller sorts the pairs by term, then row. No pairs, an empty term, and a row under
-/// many terms are all allowed; a repeated pair is stored once. The flat buffer saves a merge one
-/// allocation per term.
-pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std.bytes.Bytes) requires ends.len == rows.len { let _ = terms.len; let _ = rows.len; out.push_u32_le(unit_rows) }
+/// and `rows[i]`. The caller sorts the pairs by term, then row; a trap reports one that did not. No pairs,
+/// an empty term, and a row under many terms are all allowed; a repeated pair is stored once. The flat
+/// buffer saves a merge one allocation per term.
+pub fn build(terms: [u8], ends: [u64], rows: [u32], unit_rows: u32, mut out: std.bytes.Bytes) requires ends.len == rows.len {
+    // Distinct pairs, and for each distinct term its bytes and first pair.
+    let kept: Vec<u32> = Vec.with_capacity(rows.len)
+    let starts: Vec<u32> = []
+    let spans: Vec<Piece> = []
+    let per_row: Vec<u32> = Vec.filled<u32>(unit_rows.to_u64(), 0u32)
+    let max_per_row: u32 = 0
+    let from: u64 = 0
+    let one_len = true
+    for i in 0..rows.len {
+        let row = rows[i]
+        let to = ends[i]
+        assert row < unit_rows && from <= to && to <= terms.len
+        if spans.is_empty() {
+            starts.push(0)
+            spans.push(Piece { from, to })
+        } else {
+            let last = spans[spans.len() - 1]
+            match std.bytes.cmp(terms[last.from..last.to], terms[from..to]) {
+                .Less => {
+                    one_len = one_len && to - from == last.to - last.from
+                    starts.push(kept.len().to_u32())
+                    spans.push(Piece { from, to })
+                },
+                .Equal => {
+                    let before = kept[kept.len() - 1]
+                    assert before <= row
+                    if before == row {
+                        from = to
+                        continue
+                    }
+                },
+                .Greater => assert false,
+            }
+        }
+        kept.push(row)
+        per_row[row.to_u64()] = per_row[row.to_u64()] + 1
+        max_per_row = std.num.max(max_per_row, per_row[row.to_u64()])
+        from = to
+    }
+    assert kept.len() < 0xffff_ffff
+    let pairs = kept.len()
+    starts.push(pairs.to_u32())
+    let count = spans.len()
+    let few = count <= FEW_TERMS
+    // Few terms or few pairs need no bitmaps over the ordered rows.
+    let span = if few || pairs < MIN_SPANNED { 0u64 } else { (std.num.min(pairs, unit_rows.to_u64()) + SPANS - 1) / SPANS }
+
+    let base = out.len()
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(unit_rows)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(pairs.to_u32())
+    out.push_u32_le(max_per_row)
+    out.push_u32_le(span.to_u32())
+    out.push_u64_le(if one_len && count > 0 { spans[0].to - spans[0].from } else { MIXED })
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+
+    let terms_at = out.len()
+    if one_len && count > 0 {
+        for i in 0..count { out.push_bytes(terms[spans[i].from..spans[i].to]) }
+    } else { put_blocks(terms, spans, mut out) }
+    out.put_u64_le(base + 32, out.len() - terms_at)
+    if count != pairs { for i in 0..starts.len() { out.push_u32_le(starts[i]) } }
+
+    let w = width_for(unit_rows)
+    if few {
+        let bits = lp.rowset.RowSet.empty(unit_rows)
+        for t in 0..count {
+            let a = starts[t].to_u64()
+            let b = starts[t + 1].to_u64()
+            if is_bitmap(b - a, w, unit_rows) { put_bitmap(kept[a..b], mut bits, mut out) }
+            else { put_rows(kept[a..b], w, mut out) }
+        }
+    } else {
+        put_rows(kept, w, mut out)
+        if span > 0 {
+            let bits = lp.rowset.RowSet.empty(unit_rows)
+            let a: u64 = 0
+            while a < pairs {
+                let b = std.num.min(a + span, pairs)
+                put_bitmap(kept[a..b], mut bits, mut out)
+                a = b
+            }
+        }
+    }
+    out.push_u32_le(0)
+    out.put_u64_le(base + 40, out.len() - base)
+}
 
 @derive(Copy) pub enum Bound { Open, At { incl: bool } }
 /// Half-line or interval over term bytes. An `Open` side ignores its bytes.
 pub struct Range { pub lo: Vec<u8>, pub lo_at: Bound, pub hi: Vec<u8>, pub hi_at: Bound }
 
-/// ORs the rows whose term is in `r` into `out`.
-pub fn select(index: [u8], r: Range, mut out: lp.rowset.RowSet) fails { lp.types.Error } { let _ = index.len; let _ = r.lo.len(); let _ = lp.rowset.RowSet.rows(out); fail .Invalid { why: "todo" } }
-/// Lower and upper bound on how many rows `select` would add, from the bucket directory alone.
-pub fn estimate(index: [u8], r: Range) -> (u32, u32) { let _ = index.len; let _ = r.lo.len(); (0, 0) }
-/// Calls `each` in term order with rows that are in `keep`, until `each` returns false. Serves order-by.
+/// ORs the rows whose term is in `r` into `out`. Does not allocate.
+pub fn select(index: [u8], r: Range, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
+    let x = open(index)?
+    if x.rows != out.rows() { fail .Invalid { why: "the row set is for a unit of another size" } }
+    let (first, last) = term_range(x, r)?
+    if first >= last { return }
+    if x.few {
+        let at = x.sets_at
+        for t in 0..last {
+            let n = pairs_of(x, t)?.len
+            let set = set_bytes(x, at, n)?
+            if t >= first {
+                if is_bitmap(n, x.w, x.rows) { out.or_bytes(set) } else { or_rows(x, at, n, mut out)? }
+            }
+            at += set.len
+        }
+        return
+    }
+    let from = start(x, first)?
+    let to = start(x, last)?
+    if from > to { fail corrupt("starts") }
+    if x.span > 0 {
+        let a = (from + x.span - 1) / x.span
+        let b = if to == x.pairs { (to + x.span - 1) / x.span } else { to / x.span }
+        if a < b {
+            or_rows(x, x.sets_at + from * x.w, a * x.span - from, mut out)?
+            let size = bitmap_bytes(x.rows)
+            for s in a..b {
+                let at = x.spans_at + s * size
+                out.or_bytes(x.bytes[at..at + size])
+            }
+            let tail = std.num.min(b * x.span, to)
+            or_rows(x, x.sets_at + tail * x.w, to - tail, mut out)?
+            return
+        }
+    }
+    or_rows(x, x.sets_at + from * x.w, to - from, mut out)?
+}
+
+/// Lower and upper bound on how many rows `select` would add. Reads the terms and starts, no rows. The
+/// two are equal unless rows are filed under several terms. Damage that it notices gives the widest bounds.
+pub fn estimate(index: [u8], r: Range) -> (u32, u32) {
+    let .Ok(x) = try open(index) else { return (0, std.u32.MAX) }
+    let .Ok(e) = try estimate_in(x, r) else { return (0, x.rows) }
+    e
+}
+
+/// Calls `each` in term order, then row order, with rows that are in `keep`, until `each` returns false.
+/// `desc` gives the exact reverse. Serves order-by.
 pub fn walk(index: [u8], r: Range, desc: bool, keep: lp.rowset.RowSet, each: ([u8], u32) -> bool) fails { lp.types.Error } {
-    let _ = r.lo.len(); let _ = desc; let _ = lp.rowset.RowSet.rows(keep); let _ = each(index, 0); fail .Invalid { why: "todo" }
+    let x = open(index)?
+    if x.rows != keep.rows() { fail .Invalid { why: "the row set is for a unit of another size" } }
+    let (first, last) = term_range(x, r)?
+    if first >= last { return }
+    let block = Block { terms: std.bytes.Bytes.new(), ends: [], at: NO_BLOCK }
+    let at = x.sets_at
+    if x.few { for t in 0..if desc { last } else { first } { at += set_bytes(x, at, pairs_of(x, t)?.len)?.len } }
+    for i in 0..last - first {
+        let t = if desc { last - 1 - i } else { first + i }
+        let Run { from, len: n } = pairs_of(x, t)?
+        let term = term_at(x, t, mut block)?
+        if x.few {
+            let size = if is_bitmap(n, x.w, x.rows) { bitmap_bytes(x.rows) } else { n * x.w }
+            if desc { at -= size }
+            let set = set_bytes(x, at, n)?
+            if is_bitmap(n, x.w, x.rows) {
+                let words = keep.words()
+                for j in 0..words.len {
+                    let k = if desc { words.len - 1 - j } else { j }
+                    let bits = std.bytes.load_u64_le(set, k * 8) & words[k]
+                    while bits != 0 {
+                        let bit = if desc { 63 - bits.leading_zeros() } else { bits.trailing_zeros() }
+                        bits = bits ^ (1u64 << bit)
+                        if !each(term, (k * 64 + bit).to_u32()) { return }
+                    }
+                }
+                if !desc { at += size }
+                continue
+            }
+            if !desc { at += size }
+        }
+        let rows_at = if x.few { if desc { at } else { at - n * x.w } } else { x.sets_at + from * x.w }
+        for j in 0..n {
+            let row = row_at(x, rows_at, if desc { n - 1 - j } else { j })
+            if row >= x.rows { fail corrupt("row") }
+            if keep.has(row) && !each(term, row) { return }
+        }
+    }
+}
+
+/// Where one term lies in the caller's buffer.
+@derive(Copy) priv struct Piece { from: u64, to: u64 }
+
+/// Up to this many terms, a set per term costs less than ordered rows and reads as fast.
+priv const FEW_TERMS: u64 = 16
+/// Below this many pairs, setting single rows is as fast as reading bitmaps.
+priv const MIN_SPANNED: u64 = 4096
+/// Bitmaps for each unit's worth of pairs. Each costs one bit per row, and the pairs that a range has
+/// to add one by one are at most two in `SPANS`.
+priv const SPANS: u64 = 8
+priv const BLOCK_TERMS: u64 = 16
+priv const HEADER: u64 = 48
+priv const MAGIC: u32 = 0x3149_504c
+priv const MIXED: u64 = 0xffff_ffff_ffff_ffff
+priv const NO_BLOCK: u64 = 0xffff_ffff_ffff_ffff
+
+/// A section whose sizes have been checked, so that every part lies inside `bytes`.
+@derive(Copy) priv struct Open {
+    bytes: [u8], rows: u32, count: u64, pairs: u64, max_per_row: u32, span: u64,
+    /// The length of every term, or `MIXED`.
+    term_len: u64,
+    few: bool, w: u64, starts_at: u64, sets_at: u64, spans_at: u64,
+}
+
+priv fn corrupt(what: str) -> lp.types.Error { .Corrupt { at: "ordered index: $what" } }
+
+/// Reads the header. Counts are 32-bit and lengths are compared before they are added or multiplied, so
+/// no damaged header can overflow.
+priv fn open(b: [u8]) -> Open from { b } fails { lp.types.Error } {
+    if b.len < HEADER + 4 || std.bytes.load_u32_le(b, 0) != MAGIC { fail corrupt("header") }
+    let rows = std.bytes.load_u32_le(b, 4)
+    let count = std.bytes.load_u32_le(b, 8).to_u64()
+    let pairs = std.bytes.load_u32_le(b, 12).to_u64()
+    let max_per_row = std.bytes.load_u32_le(b, 16)
+    let span = std.bytes.load_u32_le(b, 20).to_u64()
+    let term_len = std.bytes.load_u64_le(b, 24)
+    let term_bytes = std.bytes.load_u64_le(b, 32)
+    if std.bytes.load_u64_le(b, 40) != b.len || term_bytes > b.len { fail corrupt("length") }
+    if count > pairs || (count == 0) != (pairs == 0) || (pairs > 0 && max_per_row == 0) { fail corrupt("counts") }
+    if term_len == MIXED { if term_bytes < (count + BLOCK_TERMS - 1) / BLOCK_TERMS * 8 { fail corrupt("terms") } }
+    else if term_len > b.len / std.num.max(count, 1) || term_bytes != count * term_len { fail corrupt("terms") }
+    let few = count <= FEW_TERMS
+    let w = width_for(rows)
+    let starts_at = HEADER + term_bytes
+    let sets_at = starts_at + if count == pairs { 0u64 } else { (count + 1) * 4 }
+    let spans_at = if few { sets_at } else { sets_at + pairs * w }
+    let spans = if span == 0 { 0u64 } else { (pairs + span - 1) / span }
+    let size = bitmap_bytes(rows)
+    if spans_at + 4 > b.len || (size > 0 && spans > b.len / size) { fail corrupt("length") }
+    // A few-term section ends with sets whose sizes come from `starts`; `set_bytes` checks each.
+    if !few && spans_at + spans * size + 4 != b.len { fail corrupt("length") }
+    Open { bytes: b, rows, count, pairs, max_per_row, span, term_len, few, w, starts_at, sets_at, spans_at }
+}
+
+@inline priv fn width_for(rows: u32) -> u64 { if rows <= 0x100 { 1 } else if rows <= 0x1_0000 { 2 } else if rows <= 0x100_0000 { 3 } else { 4 } }
+@inline priv fn bitmap_bytes(rows: u32) -> u64 { (rows.to_u64() + 63) / 64 * 8 }
+@inline priv fn is_bitmap(n: u64, w: u64, rows: u32) -> bool { n * w >= bitmap_bytes(rows) }
+
+/// The first pair of term `t`; for `t == count`, the number of pairs.
+@inline priv fn start(x: Open, t: u64) -> u64 fails { lp.types.Error } {
+    if x.count == x.pairs { return t }
+    let s = std.bytes.load_u32_le(x.bytes, x.starts_at + t * 4).to_u64()
+    if s > x.pairs { fail corrupt("starts") }
+    s
+}
+
+@derive(Copy) priv struct Run { from: u64, len: u64 }
+/// The pairs of one term. Every term has at least one.
+@inline priv fn pairs_of(x: Open, t: u64) -> Run fails { lp.types.Error } {
+    let from = start(x, t)?
+    let to = start(x, t + 1)?
+    if from >= to { fail corrupt("starts") }
+    Run { from, len: to - from }
+}
+
+/// The set of `n` rows at `at`, in a section with few terms.
+priv fn set_bytes(x: Open, at: u64, n: u64) -> [u8] from { x } fails { lp.types.Error } {
+    let size = if is_bitmap(n, x.w, x.rows) { bitmap_bytes(x.rows) } else { n * x.w }
+    if n > x.pairs || size > x.bytes.len - 4 - at { fail corrupt("set") }
+    x.bytes[at..at + size]
+}
+
+/// Row number `i` of the list at `at`. The caller compares it with the unit's rows.
+@inline priv fn row_at(x: Open, at: u64, i: u64) -> u32 {
+    std.bytes.load_u32_le(x.bytes, at + i * x.w) & (0xffff_ffffu32 >> (32 - 8 * x.w).to_u32())
+}
+
+priv fn or_rows(x: Open, at: u64, n: u64, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
+    for i in 0..n {
+        let row = row_at(x, at, i)
+        if row >= x.rows { fail corrupt("row") }
+        out.set(row)
+    }
+}
+
+priv fn estimate_in(x: Open, r: Range) -> (u32, u32) fails { lp.types.Error } {
+    let (first, last) = term_range(x, r)?
+    if first >= last { return (0, 0) }
+    let from = start(x, first)?
+    let to = start(x, last)?
+    if from > to { fail corrupt("starts") }
+    let n = (to - from).to_u32()
+    // The pairs of one term are on different rows.
+    let per_row = if last - first == 1 { 1u64 } else { x.max_per_row.to_u64() }
+    let least = (n.to_u64() + per_row - 1) / per_row
+    if least > x.rows.to_u64() { fail corrupt("counts") }
+    (least.to_u32(), std.num.min(n, x.rows))
+}
+
+/// The terms in `r`, as `first..last`. Empty when `first >= last`.
+priv fn term_range(x: Open, r: Range) -> (u64, u64) fails { lp.types.Error } {
+    let first = match r.lo_at { .Open => 0, .At(incl) => seek(x, r.lo, !incl)? }
+    let last = match r.hi_at { .Open => x.count, .At(incl) => seek(x, r.hi, incl)? }
+    (first, last)
+}
+
+/// How many terms are below `key`, or with `past` how many are not above it.
+priv fn seek(x: Open, key: [u8], past: bool) -> u64 fails { lp.types.Error } {
+    if x.term_len != MIXED {
+        let lo: u64 = 0
+        let hi = x.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let at = HEADER + mid * x.term_len
+            if goes_on(std.bytes.cmp(x.bytes[at..at + x.term_len], key), past) { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+    // The last block whose first term counts.
+    let lo: u64 = 0
+    let hi = (x.count + BLOCK_TERMS - 1) / BLOCK_TERMS
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let b = block_bytes(x, mid)?
+        let at: u64 = 0
+        let shared = take_len(b, mut at)?
+        let n = take_len(b, mut at)?
+        if shared != 0 || n > b.len - at { fail corrupt("terms") }
+        if goes_on(std.bytes.cmp(b[at..at + n], key), past) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    seek_in(x, lo - 1, key, past)?
+}
+
+@inline priv fn goes_on(term_to_key: std.Ordering, past: bool) -> bool { term_to_key == .Less || (past && term_to_key == .Equal) }
+
+/// `seek` inside block `b`, whose first term is known to count. No term is put together: `same` is how
+/// much of `key` the last term matched, which with the next term's shared length decides most terms.
+priv fn seek_in(x: Open, b: u64, key: [u8], past: bool) -> u64 fails { lp.types.Error } {
+    let bytes = block_bytes(x, b)?
+    let end = std.num.min(x.count, (b + 1) * BLOCK_TERMS)
+    let at: u64 = 0
+    let same: u64 = 0
+    for t in b * BLOCK_TERMS..end {
+        let shared = take_len(bytes, mut at)?
+        let n = take_len(bytes, mut at)?
+        if n > bytes.len - at { fail corrupt("terms") }
+        let rest = bytes[at..at + n]
+        at += n
+        // Terms rise. One that leaves the last term before `same` has passed `key`.
+        if shared < same { return t }
+        // One that leaves it after `same` differs from `key` where the last term did.
+        if shared > same { continue }
+        let tail = key[same..]
+        let more = std.bytes.common_prefix_len(rest, tail)
+        if !goes_on(std.bytes.cmp(rest[more..], tail[more..]), past) { return t }
+        same += more
+    }
+    end
+}
+
+priv fn block_bytes(x: Open, b: u64) -> [u8] from { x } fails { lp.types.Error } {
+    let blocks = (x.count + BLOCK_TERMS - 1) / BLOCK_TERMS
+    let base = HEADER + blocks * 8
+    let from = if b == 0 { 0u64 } else { std.bytes.load_u64_le(x.bytes, HEADER + (b - 1) * 8) }
+    let to = std.bytes.load_u64_le(x.bytes, HEADER + b * 8)
+    if from > to || to > x.starts_at - base { fail corrupt("terms") }
+    x.bytes[base + from..base + to]
+}
+
+/// LEB128 of at most 9 bytes.
+@inline priv fn take_len(b: [u8], mut at: u64) -> u64 fails { lp.types.Error } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while at < b.len && shift < 63 {
+        let c = b[at].to_u64()
+        at += 1
+        n = n | ((c & 127) << shift)
+        if c < 128 { return n }
+        shift += 7
+    }
+    fail corrupt("terms")
+}
+priv fn put_len(mut out: std.bytes.Bytes, n: u64) {
+    let rest = n
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// One block of terms, put together.
+priv struct Block { terms: std.bytes.Bytes, ends: Vec<u64>, at: u64 }
+
+priv fn term_at(x: Open, t: u64, mut block: Block) -> [u8] from { x, block } fails { lp.types.Error } {
+    if x.term_len != MIXED {
+        let at = HEADER + t * x.term_len
+        return x.bytes[at..at + x.term_len]
+    }
+    if block.at != t / BLOCK_TERMS {
+        block.at = t / BLOCK_TERMS
+        block.terms.clear()
+        block.ends.clear()
+        let bytes = block_bytes(x, block.at)?
+        let at: u64 = 0
+        let last: u64 = 0
+        for i in 0..std.num.min(BLOCK_TERMS, x.count - block.at * BLOCK_TERMS) {
+            let shared = take_len(bytes, mut at)?
+            let n = take_len(bytes, mut at)?
+            let end = block.terms.len()
+            if shared > end - last || n > bytes.len - at { fail corrupt("terms") }
+            block.terms.resize(end + shared, 0u8)
+            block.terms.copy_within(end, last, shared)
+            block.terms.push_bytes(bytes[at..at + n])
+            at += n
+            last = end
+            block.ends.push(block.terms.len())
+        }
+    }
+    let i = t % BLOCK_TERMS
+    block.terms.view_range(if i == 0 { 0u64 } else { block.ends[i - 1] }, block.ends[i])
+}
+
+priv fn put_blocks(terms: [u8], spans: [Piece], mut out: std.bytes.Bytes) {
+    let blocks = (spans.len + BLOCK_TERMS - 1) / BLOCK_TERMS
+    let ends_at = out.len()
+    for b in 0..blocks { out.push_u64_le(0u64) }
+    let base = out.len()
+    for i in 0..spans.len {
+        let term = terms[spans[i].from..spans[i].to]
+        let shared = if i % BLOCK_TERMS == 0 { 0u64 } else { std.bytes.common_prefix_len(terms[spans[i - 1].from..spans[i - 1].to], term) }
+        put_len(mut out, shared)
+        put_len(mut out, term.len - shared)
+        out.push_bytes(term[shared..])
+        out.put_u64_le(ends_at + i / BLOCK_TERMS * 8, out.len() - base)
+    }
+}
+
+priv fn put_rows(rows: [u32], w: u64, mut out: std.bytes.Bytes) {
+    for i in 0..rows.len {
+        match w {
+            1 => out.push_byte(rows[i].to_u8()),
+            2 => out.push_u16_le(rows[i].to_u16()),
+            3 => out.push_u24_le(rows[i]),
+            _ => out.push_u32_le(rows[i]),
+        }
+    }
+}
+
+/// `bits` is scratch.
+priv fn put_bitmap(rows: [u32], mut bits: lp.rowset.RowSet, mut out: std.bytes.Bytes) {
+    bits.clear()
+    for i in 0..rows.len { bits.set(rows[i]) }
+    let words = bits.words()
+    for i in 0..words.len { out.push_u64_le(words[i]) }
 }
