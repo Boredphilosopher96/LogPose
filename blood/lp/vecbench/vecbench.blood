@@ -3,6 +3,8 @@
 ///     BLOOD_CPU=native blood build lp.vecbench.main -o vecbench
 ///     ./vecbench rows.f32 queries.f32 DIM [ROWS_PER_CLUSTER] [EXT_BITS]
 ///
+/// Speed is the median of three rounds on one core. It leaves out evaluating the filter.
+///
 /// Both files are plain little-endian floats. The metric is cosine. Exact answers come from a full
 /// scan here, so a dataset needs no answer file, and filters can be any rule on row numbers.
 namespace lp.vecbench
@@ -196,10 +198,10 @@ priv fn run(ix: Index, x: [f32], qs: [f32], name: str, rule: Rule, queries: u64,
     for size in pools {
         let pool = lp.quant.TopK.new(size)
         for beta in betas {
-            let fastest = std.u64.MAX
+            let times: Vec<u64> = []
             let right: u64 = 0
             let cost = Cost { leaves: 0, codes: 0, refined: 0 }
-            for round in 0..3u64 {
+            for _round in 0..3u64 {
                 cost = Cost { leaves: 0, codes: 0, refined: 0 }
                 right = 0
                 let spent: u64 = 0
@@ -209,13 +211,13 @@ priv fn run(ix: Index, x: [f32], qs: [f32], name: str, rule: Rule, queries: u64,
                     spent += std.perf.now_ns() - t
                     for h in top.hits() { if want[i].contains(h.row) { right += 1 } }
                 }
-                fastest = std.num.min(fastest, spent)
-                let _ = round
+                times.push(spent)
             }
+            times.sort()
             let total: u64 = 0
             for w in want { total += w.len() }
             let recall = right.to_f64() / total.to_f64()
-            let qps = 1e9 * queries.to_f64() / fastest.to_f64()
+            let qps = 1e9 * queries.to_f64() / times[1].to_f64()
             std.sys.Stdio.write_out("$name pool $size beta $beta: recall ${(recall * 10000.0).round() / 10000.0}, ${qps.to_u64()} queries/s, ${cost.leaves / queries} clusters, ${cost.codes / queries} codes, ${cost.refined / queries} refined\n")?
         }
     }

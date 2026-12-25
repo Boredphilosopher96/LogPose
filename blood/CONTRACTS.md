@@ -32,7 +32,7 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 | `lp.rowset` | Row bitsets, copy-on-write dead rows | none |
 | `lp.kern` | SIMD kernels and scalar twins | none |
 | `lp.quant` | Vector codes, block scan, top-k | kern, types |
-| `lp.router` | Centroid tree: assign, walk, split | kern, types |
+| `lp.router` | Centroid tree: assign, walk, cluster, grow | kern, types |
 | `lp.codec` | Column pages | types, rowset |
 | `lp.oindex` | Ordered index for all non-vector fields | types, rowset |
 | `lp.tindex` | Scored index for words and sparse vectors | types, rowset, quant (`TopK` only) |
@@ -52,6 +52,7 @@ The interfaces are the `.blood` files under `lp/`. They type-check with Blood 0.
 
 - Byte order of `encode_key` equals value order, for tuples of the same kinds. `decode_key` inverts it and accepts nothing else. `-0.0` equals `0.0`; NaN is refused at validation.
 - Only the `Scalar` kinds can be a key or an index term. The byte layout is in the comment on `encode_key`. `prefix_end` turns a string prefix into a range.
+- A vector field has at most `MAX_DIM` dimensions. Validation refuses a vector whose squared length is not finite, so distances never overflow.
 - Proof: property test over random tuples, including empty strings, embedded zero bytes and integer limits.
 
 ### rowset

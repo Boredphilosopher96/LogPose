@@ -26,7 +26,7 @@ pub struct Router {
 }
 
 /// Only `ROOT`, whose centroid is the origin.
-pub fn Router.new(dim: u32, metric: lp.types.Metric) -> Router requires dim > 0 {
+pub fn Router.new(dim: u32, metric: lp.types.Metric) -> Router requires dim > 0 && dim <= lp.types.MAX_DIM {
     indexed(dim, metric, [Node { id: lp.types.ROOT, parent: lp.types.ROOT, leaf: true, radius: 0.0 }], Vec.filled(dim.to_u64(), 0.0))
 }
 
@@ -84,9 +84,10 @@ priv fn point(r: Router, v: [f32], mut p: Probe) {
     }
     p.step = widest / 127.0
     p.square = lp.kern.l2(p.v, r.middle)
-    let up = if widest > 0.0 { 127.0 / widest } else { 0.0 }
+    // Divided first: `127 / widest` is infinite for the tiniest vectors.
+    let by = if widest > 0.0 { widest } else { 1.0 }
     p.code.clear()
-    for i in 0..v.len { p.code.push((nearest((p.v[i] - r.middle[i]) * up) + 128).to_u8()) }
+    for i in 0..v.len { p.code.push((nearest((p.v[i] - r.middle[i]) / by * 127.0) + 128).to_u8()) }
 }
 
 /// `(v - middle) . (centroid - middle)` for leaf `i`, rounded.
@@ -97,7 +98,8 @@ priv fn rough(r: Router, p: Probe, i: u64) -> f32 {
     p.step * r.leaves[i].step * (sum - 128 * r.leaves[i].sum).to_f32()
 }
 
-/// The nearest leaf of each vector, by L2 distance (between unit vectors for cosine).
+/// The nearest leaf of each vector, by L2 distance (between unit vectors for cosine). Leaves are screened
+/// by 8-bit distances, so a vector ruled by one huge coordinate may get a near one instead.
 pub fn Router.assign(r: Router, vectors: [f32], mut out: Vec<lp.types.NodeId>) requires vectors.len % r.dim.to_u64() == 0 {
     let n = r.dim.to_u64()
     let p = probe(r)
@@ -220,7 +222,7 @@ pub struct Split { pub id: lp.types.NodeId, priv centroids: Vec<f32>, priv radii
 /// Finds up to `fanout` children of `id` by k-means over `sample`, rows of that node. 128 rows per child
 /// are enough. Fewer children come back when the sample holds fewer distinct vectors.
 pub fn cluster(dim: u32, metric: lp.types.Metric, id: lp.types.NodeId, sample: [f32], fanout: u32, seed: u64) -> Split
-    requires fanout >= 2 && dim > 0 && sample.len % dim.to_u64() == 0
+    requires fanout >= 2 && dim > 0 && dim <= lp.types.MAX_DIM && sample.len % dim.to_u64() == 0
 {
     let n = dim.to_u64()
     let rows = sample.len / n
@@ -238,22 +240,16 @@ pub fn cluster(dim: u32, metric: lp.types.Metric, id: lp.types.NodeId, sample: [
     for _round in 0..ROUNDS {
         // `dists` and `owner` describe `centers`. Move each centre to the mean of its rows.
         let counts = Vec.filled<u32>(k, 0)
-        for x in mut centers { x = 0.0 }
+        let sums = Vec.filled<f32>(k * n, 0.0)
         for i in 0..rows {
             let c = owner[i].to_u64()
             counts[c] = counts[c] + 1
-            for j in 0..n { centers[c * n + j] = centers[c * n + j] + xs[i * n + j] }
+            for j in 0..n { sums[c * n + j] = sums[c * n + j] + xs[i * n + j] }
         }
         for c in 0..k {
-            if counts[c] > 0 {
-                for j in c * n..(c + 1) * n { centers[j] = centers[j] / counts[c].to_f32() }
-                continue
-            }
-            // An empty child takes the row that fits its own centre worst.
-            let far: u64 = 0
-            for i in 1..rows { if dists[i] > dists[far] { far = i } }
-            dists[far] = 0.0
-            for j in 0..n { centers[c * n + j] = xs[far * n + j] }
+            // A child that lost all its rows keeps its centre.
+            if counts[c] == 0 { continue }
+            for j in c * n..(c + 1) * n { centers[j] = sums[j] / counts[c].to_f32() }
         }
         let moved: u64 = 0
         for i in 0..rows {
@@ -369,7 +365,7 @@ pub fn Router.decode(bytes: [u8]) -> Router fails { lp.types.Error } {
     let count = std.bytes.load_u32_le(bytes, 12).to_u64()
     // Both factors are below 2^32, so only the product with 4 could overflow.
     let floats = count * dim.to_u64()
-    if dim == 0 || count == 0 || floats > bytes.len || bytes.len != 16 + 8 * count + 4 * floats { fail corrupt("length") }
+    if dim == 0 || dim > lp.types.MAX_DIM || count == 0 || floats > bytes.len || bytes.len != 16 + 8 * count + 4 * floats { fail corrupt("length") }
     let nodes = Vec.with_capacity<Node>(count)
     for i in 0..count {
         let parent = std.bytes.load_u32_le(bytes, 16 + 8 * i)
@@ -381,8 +377,11 @@ pub fn Router.decode(bytes: [u8]) -> Router fails { lp.types.Error } {
     let centroids = Vec.with_capacity<f32>(floats)
     for i in 0..floats {
         let x = std.f32.from_bits(std.bytes.load_u32_le(bytes, 16 + 8 * count + 4 * i))
-        if !x.is_finite() { fail corrupt("centroid") }
         centroids.push(x)
+    }
+    for i in 0..count {
+        let c = centroids.view_of()[i * dim.to_u64()..(i + 1) * dim.to_u64()]
+        if !lp.kern.dot(c, c).is_finite() { fail corrupt("centroid") }
     }
     indexed(dim, metric, move nodes, move centroids)
 }
