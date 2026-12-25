@@ -31,7 +31,6 @@ priv fn schema() -> lp.types.Schema {
         ],
     }
 }
-priv fn plan() -> lp.unit.Plan { lp.unit.Plan { schema: schema(), specs: [] } }
 
 /// A small xorshift, so one seed names one run.
 struct Dice { priv s: u64 }
@@ -163,7 +162,7 @@ priv fn everyone(u: lp.unit.Unit) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Di
 }
 priv fn made(mut d: Dice, id: u64, rows: u64, first: i64) -> lp.unit.Unit fails { lp.types.Error } {
     let input: Vec<Vec<lp.types.Value>> = Vec.from_fn(rows) { i => a_row(mut d, first + ((i * 7919) % (rows * 2 + 1)).to_i64()) }
-    lp.unit.build(plan(), lp.types.UnitId { n: id }, input)?
+    lp.unit.build(schema(), lp.types.UnitId { n: id }, input)?
 }
 priv fn holds_model(u: lp.unit.Unit, rows: [Vec<lp.types.Value>], f: lp.types.Filter) needs { lp.disk.Disk } fails { lp.types.Error } {
     let got = u.select(f)?
@@ -195,7 +194,7 @@ test "a file answers like memory, whatever is loaded" (seed: u64) {
         for load in 0u64..3 {
             // Everything, then what fits a budget, then nothing.
             let left = u.bytes() / [1u64, 2, 100][load]
-            let v = lp.unit.Unit.open(plan(), "d/u") { _kind, len => if len <= left { left -= len; true } else { false } }?
+            let v = lp.unit.Unit.open(schema(), "d/u") { _kind, len => if len <= left { left -= len; true } else { false } }?
             assert v.id() == u.id() && v.rows() == u.rows() && v.bytes() == u.bytes()
             assert v.file() is .Some(_) && v.memory() <= u.memory() + u.bytes() / 256
             let back = everyone(v)?
@@ -297,7 +296,7 @@ test "merge keeps exactly the live rows, in memory and through a file" (seed: u6
             live.push(set)
             if d.roll(2) == 0 {
                 lp.disk.Disk.close(u.persist("d/in$i")?)
-                units.push(lp.unit.Unit.open(plan(), "d/in$i") { kind, _len => kind == .Index }?)
+                units.push(lp.unit.Unit.open(schema(), "d/in$i") { kind, _len => kind == .Index }?)
             } else { units.push(move u) }
         }
         model.sort_by() { a, b => std.bytes.cmp(a.0, b.0) }
@@ -316,7 +315,7 @@ priv fn merged(id: lp.types.UnitId, inputs: [std.sync.Shared<lp.unit.Unit>], liv
     needs { lp.disk.Disk } fails { lp.types.Error }
 {
     let none: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
-    let m = try lp.unit.merge(plan(), id, inputs, live, none, path)
+    let m = try lp.unit.merge(schema(), id, inputs, live, none, path)
     none.drain_with() { move r => r.release() }
     match m { .Ok(done) => done, .Err(e) => fail e }
 }
@@ -342,7 +341,7 @@ priv fn check_merge(mut d: Dice, inputs: [std.sync.Shared<lp.unit.Unit>], live: 
     let through = merged(id, inputs, live, .Some("d/through"))?
     assert through.to == m.to && through.unit.bytes() == m.unit.bytes()
     lp.disk.Disk.close(m.unit.persist("d/after")?)
-    lp.disk.Disk.close(lp.unit.build(plan(), id, got)?.persist("d/fresh")?)
+    lp.disk.Disk.close(lp.unit.build(schema(), id, got)?.persist("d/fresh")?)
     let bytes = contents("d/after")?
     assert bytes == contents("d/through")? && bytes == contents("d/fresh")?
     let again = everyone(through.unit)?
@@ -373,7 +372,7 @@ test "a damaged byte is always reported" (seed: u64) {
             lp.disk.Disk.write_at(f, 0, bad)?
             lp.disk.Disk.close(f)
             // Loading every section reads every byte of the body.
-            assert (try lp.unit.Unit.open(plan(), "d/bad$i") { _k, _l => true }) is .Err(.Corrupt { .. })
+            assert (try lp.unit.Unit.open(schema(), "d/bad$i") { _k, _l => true }) is .Err(.Corrupt { .. })
         }
     }
 }
@@ -383,8 +382,8 @@ test "bad input is refused" {
         let d = Dice.new(1)
         let id = lp.types.UnitId { n: 1 }
         let row = a_row(mut d, 5)
-        assert (try lp.unit.build(plan(), id, [row.clone(), row.clone()])) is .Err(.Invalid { .. })
-        let u = lp.unit.build(plan(), id, [row])?
+        assert (try lp.unit.build(schema(), id, [row.clone(), row.clone()])) is .Err(.Invalid { .. })
+        let u = lp.unit.build(schema(), id, [row])?
         let wrong: Vec<lp.types.Filter> = [
             .Compare { field: WHOLE, path: "", op: .Eq, value: .Str("a") },
             .Compare { field: PLAIN_TEXT, path: "", op: .Eq, value: .I64(1) },
@@ -414,16 +413,181 @@ test "bad input is refused" {
     }
 }
 
+priv const FIRST: lp.types.FieldId = lp.types.FieldId { n: 20 }
+priv const SECOND: lp.types.FieldId = lp.types.FieldId { n: 21 }
+/// The key, a vector, a number, and another vector.
+priv fn vector_schema() -> lp.types.Schema {
+    lp.types.Schema {
+        key: [KEY_B],
+        fields: [
+            field(KEY_B, .I64, .None), field(FIRST, .Vector { dim: 5, metric: .L2 }, .Auto), field(WHOLE, .I64, .Auto),
+            field(SECOND, .Vector { dim: 9, metric: .Cosine }, .Auto),
+        ],
+    }
+}
+priv fn a_vector(mut d: Dice, dim: u64) -> Vec<f32> {
+    let near = d.roll(5).to_f32() * 3.0 + 1.0
+    Vec.from_fn(dim) { i => (if i % 2 == 0 { near } else { 2.0 }) + d.roll(1000).to_f32() / 700.0 }
+}
+priv fn vector_rows(mut d: Dice, n: u64, first: i64, nulls: bool) -> Vec<Vec<lp.types.Value>> {
+    Vec.from_fn(n) { i =>
+        let a: lp.types.Value = if nulls && d.roll(5) == 0 { .Null } else { .Vector(a_vector(mut d, 5)) }
+        let b: lp.types.Value = if nulls && d.roll(5) == 0 { .Null } else { .Vector(a_vector(mut d, 9)) }
+        [.I64(first + ((i * 7919) % (2 * n + 1)).to_i64()), a, .I64(d.roll(4).to_i64()), b]
+    }
+}
+/// `r` with every leaf split that has two distinct vectors in a sample.
+priv fn grown(r: lp.router.Router, rows: [Vec<lp.types.Value>], c: u64, dim: u32, metric: lp.types.Metric, seed: u64) -> lp.router.Router {
+    let sample: Vec<f32> = []
+    for row in rows { if row[c] is .Vector(v) { for x in v { sample.push(x) } } }
+    let leaf = lp.types.ROOT
+    for n in r.nodes() { if n.leaf { leaf = n.id } }
+    r.grow([lp.router.cluster(dim, metric, leaf, sample, 4, seed)])
+}
+/// Checks `u` against the live rows that went into it, wherever each one is filed.
+priv fn check_vectors(mut d: Dice, u: lp.unit.Unit, model: [Vec<lp.types.Value>], routers: [std.sync.Shared<lp.router.Router>]) needs { lp.disk.Disk } fails { lp.types.Error } {
+    let s = vector_schema()
+    let every: Vec<u32> = Vec.from_fn(u.rows().to_u64()) { i => i.to_u32() }
+    let rows = u.fetch(every, s.fields.map() { f => f.id })?
+    assert rows.len() == model.len
+    let k: u64 = 0
+    u.keys_from([]) { _key, row => assert all_same(rows[row.to_u64()], model[k]); k += 1; true }?
+    assert k == model.len
+    u.each_hash() { hash, row =>
+        let b = std.bytes.Bytes.new()
+        let .Ok(_) = try lp.types.encode_key([rows[row.to_u64()][0].clone()], mut b) else { assert false; return }
+        assert hash == lp.keymap.hash(b)
+    }?
+    let keep = lp.rowset.RowSet.empty(u.rows())
+    for r in 0..u.rows() { if d.roll(4) > 0 { keep.set(r) } }
+    for i in 0u64..2 {
+        let (at, field) = [(1u64, FIRST), (3u64, SECOND)][i]
+        let .Some(spec) = lp.unit.spec_of(s, field) else { assert false; return }
+        let q = a_vector(mut d, spec.dim.to_u64())
+        let query = lp.quant.Query.new(spec, q)
+        let seen = lp.rowset.RowSet.empty(u.rows())
+        let places: u32 = 0
+        let nodes: Vec<(lp.types.NodeId, bool, Vec<f32>)> = []
+        routers[i].with() { r => for n in r.nodes() { nodes.push((n.id, n.leaf, r.centroid(n.id).to_vec())) } }
+        for n in nodes {
+            let span = u.node_rows(field, n.0)
+            assert span.0 == (if span.1 == 0 { 0 } else { places })
+            places += span.1 - span.0
+            query.aim(n.2)
+            let top = lp.quant.TopK.new(u.rows() + 1)
+            let _ = u.scan(field, n.0, query, keep, 3, mut top)?
+            let hits = top.sorted()
+            if hits.is_empty() { continue }
+            assert n.1
+            // The same codes made from the vectors give the same distances.
+            let v: Vec<f32> = []
+            for h in hits {
+                assert keep.has(h.row) && !seen.has(h.row) && h.unit == 3
+                seen.set(h.row)
+                if i == 0 { assert h.row >= span.0 && h.row < span.1 }
+                let .Vector(x) = rows[h.row.to_u64()][at] else { assert false; return }
+                for y in x { v.push(y) }
+            }
+            let (near, ext) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            lp.quant.encode(spec, n.2, v, mut near, mut ext)
+            let again = lp.quant.TopK.new(u.rows() + 1)
+            for b in 0..(hits.len() + 31) / 32 {
+                let left = std.num.min(hits.len() - 32 * b, 32)
+                let ids: Vec<u32> = Vec.from_fn(left) { j => hits[32 * b + j].row }
+                let mask = if left == 32 { 0xffff_ffffu32 } else { (1u32 << left.to_u32()) - 1 }
+                let _ = lp.quant.scan_block(query, near.view_of()[b * spec.near_block()..], ext.view_of()[32 * b * spec.ext_bytes()..], mask, 3, ids, mut again)
+            }
+            let want = again.sorted()
+            for j in 0..hits.len() { assert want[j].row == hits[j].row && want[j].dist == hits[j].dist }
+        }
+        assert places == u.rows()
+        let whole: Vec<u32> = []
+        for r in 0..u.rows() {
+            let there = rows[r.to_u64()][at] is .Vector(_)
+            assert seen.has(r) == (keep.has(r) && there)
+            if there { whole.push(u.rows() - 1 - r) }
+        }
+        let some: Vec<u32> = [r for r in whole if rows[r.to_u64()][at] is .Vector(_)]
+        let dists: Vec<f32> = []
+        u.exact(field, q, some, mut dists)?
+        for j in 0..some.len() { if rows[some[j].to_u64()][at] is .Vector(x) { assert dists[j] == lp.quant.exact(spec.metric, q, x) } }
+        let gone = u.select(.IsNull { field, path: "" })?
+        for r in 0..u.rows() { assert gone.has(r) == (rows[r.to_u64()][at] is .Null) }
+    }
+}
+/// Builds a unit, then merges it twice, with routers that split a node each time.
+test "vectors are found under their node through builds and merges" (seed: u64) {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } {
+        let _ = lp.disk.Disk.lock("d")?
+        let d = Dice.new(seed)
+        let s = vector_schema()
+        let nulls = d.roll(3) > 0
+        let (first, second) = (lp.router.Router.new(5, .L2), lp.router.Router.new(9, .Cosine))
+        let model = vector_rows(mut d, 1 + d.roll(400), 0, nulls)
+        let u = lp.unit.build(s, lp.types.UnitId { n: 1 }, model)?
+        model.sort_by() { a, b => key_number(a).cmp(key_number(b)) }
+        for round in 0u64..4 {
+            let units: Vec<lp.unit.Unit> = []
+            let live: Vec<lp.rowset.RowSet> = []
+            if round > 0 {
+                // Drops some rows, and adds a unit of new ones.
+                let some = lp.rowset.RowSet.empty(u.rows())
+                let kept: Vec<Vec<lp.types.Value>> = []
+                let k: u64 = 0
+                u.keys_from([]) { _key, row => if d.roll(5) > 0 { some.set(row); kept.push(model[k].clone()) }; k += 1; true }?
+                let more = vector_rows(mut d, d.roll(200), 10_000 * round.to_i64(), nulls)
+                units.push(move u)
+                units.push(lp.unit.build(s, lp.types.UnitId { n: 9 }, more)?)
+                live = [some, lp.rowset.RowSet.full(more.len().to_u32())]
+                for m in more { kept.push(m.clone()) }
+                kept.sort_by() { a, b => key_number(a).cmp(key_number(b)) }
+                model = move kept
+            } else { units.push(move u) }
+            let routers: Vec<std.sync.Shared<lp.router.Router>> = Vec.new_linear()
+            routers.push_linear(std.sync.Shared.new(first.clone()))
+            routers.push_linear(std.sync.Shared.new(second.clone()))
+            let done = try next_round(mut d, round, move units, live, model, routers)
+            routers.drain_with() { move r => r.release() }
+            match move done { .Ok(x) => u = x, .Err(e) => fail e }
+            first = grown(first, model, 1, 5, .L2, seed + round)
+            second = grown(second, model, 3, 9, .Cosine, seed + round)
+        }
+    }
+}
+/// Merges `units`, unless there is only one, and checks the result.
+priv fn next_round(mut d: Dice, round: u64, move units: Vec<lp.unit.Unit>, live: [lp.rowset.RowSet], model: [Vec<lp.types.Value>], routers: [std.sync.Shared<lp.router.Router>])
+    -> lp.unit.Unit needs { lp.disk.Disk } fails { lp.types.Error }
+{
+    let s = vector_schema()
+    let path: Option<str> = if round == 2 { .None } else { .Some("d/m$round") }
+    if round == 0 { let .Some(u) = units.try_pop() else { fail .NotFound }; check_vectors(mut d, u, model, routers)?; return u }
+    let inputs = shared(move units)
+    let m = try lp.unit.merge(s, lp.types.UnitId { n: round + 1 }, inputs, live, routers, path)
+    inputs.drain_with() { move x => x.release() }
+    let u = given(move m)?
+    if path is .Some(at) { u = lp.unit.Unit.open(s, at) { kind, _len => round == 1 && kind == .Codes }? }
+    check_vectors(mut d, u, model, routers)?
+    u
+}
+priv fn given(move m: Result<lp.unit.Merged, lp.types.Error>) -> lp.unit.Unit fails { lp.types.Error } { match move m { .Ok(x) => x.unit, .Err(e) => fail e } }
+priv fn key_number(row: [lp.types.Value]) -> i64 { if row[0] is .I64(n) { n } else { 0 } }
+
 @budget(max_heap_allocs: 0) priv fn probe(u: lp.unit.Unit, key: [u8]) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
     let n: u64 = 0
     for r in 0..u.rows() { if u.key_is(r, key)? { n += 1 } }
     n
 }
-test "a key check in memory does not allocate" {
+@budget(max_heap_allocs: 0) priv fn probe_scan(u: lp.unit.Unit, q: lp.quant.Query, keep: lp.rowset.RowSet, mut top: lp.quant.TopK) -> u32 needs { lp.disk.Disk } fails { lp.types.Error } {
+    u.scan(FIRST, lp.types.ROOT, q, keep, 0, mut top)?
+}
+test "a key check and a scan in memory do not allocate" {
     provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }) } {
         let d = Dice.new(3)
         let u = made(mut d, 1, 500, 0)?
         assert probe(u, key_of(everyone(u)?[77])?)? == 1
+        let v = lp.unit.build(vector_schema(), lp.types.UnitId { n: 1 }, vector_rows(mut d, 100, 0, true))?
+        let .Some(spec) = lp.unit.spec_of(vector_schema(), FIRST) else { assert false; return }
+        assert probe_scan(v, lp.quant.Query.new(spec, a_vector(mut d, 5)), lp.rowset.RowSet.full(100), mut lp.quant.TopK.new(10))? >= 10
     }
 }
 /// Makes the checksums right again after a change to the body.
@@ -450,7 +614,7 @@ test "a wrong byte under right checksums never traps" (seed: u64) {
         reseal(mut b)
         let f = lp.disk.Disk.create("d/b")?
         lp.disk.Disk.write_at(f, 0, b)?
-        let o = try lp.unit.Unit.open(plan(), "d/b") { _k, _l => seed % 3 == 0 }
+        let o = try lp.unit.Unit.open(schema(), "d/b") { _k, _l => seed % 3 == 0 }
         if o is .Ok(v) {
             for _i in 0u64..20 { let _ = try v.select(a_filter(mut d, 1)) }
             let k = key_of([.Null, .Str("a"), .I64(1)])?

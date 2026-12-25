@@ -1,4 +1,4 @@
-/// Merging: live rows of several units become one unit, in key order.
+/// Merging: live rows of several units become one unit, in (node, key) order.
 namespace lp.unit
 
 /// The new place of every surviving input row, for the key map: `to[i][row]`, or `DROPPED`.
@@ -15,14 +15,13 @@ priv const GATHER_BLOCKS: u64 = 16
 /// With a `path` the unit is written as it is built and the file is synced before return. The result
 /// then keeps every section but large row blocks in memory; `Unit.open` can choose otherwise. If
 /// this fails, the caller removes the file.
-pub fn merge(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], routers: [std.sync.Shared<lp.router.Router>], path: Option<str>)
+pub fn merge(s: lp.types.Schema, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], routers: [std.sync.Shared<lp.router.Router>], path: Option<str>)
     -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
 {
-    let _ = routers.len
-    check_schema(p.schema)?
+    if routers.len != vector_fields(s).len() { fail .Invalid { why: "a merge needs one router for each vector field" } }
     if live.len != inputs.len { fail .Invalid { why: "a merge needs one live set for each input" } }
     let file: Option<lp.disk.File> = if path is .Some(at) { .Some(lp.disk.Disk.create(at)?) } else { .None }
-    match try merge_into(p, id, inputs, live, file) {
+    match try merge_into(s, id, inputs, live, routers, file) {
         .Ok(m) => m,
         .Err(e) => {
             if file is .Some(f) { lp.disk.Disk.close(f) }
@@ -34,7 +33,10 @@ pub fn merge(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live
 // A shared unit is lent only to a closure, which can't fail or outlive the call. So every step that reads
 // an input is a function of one `Unit`, and `merge_into` calls it through `with`, once per batch of rows.
 
-fn merge_into(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], file: Option<lp.disk.File>)
+/// The places of the vector fields in the schema.
+priv fn vector_fields(s: lp.types.Schema) -> Vec<u64> { [c for c in 0..s.fields.len() if s.fields[c].kind is .Vector { .. }] }
+
+fn merge_into(s: lp.types.Schema, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], routers: [std.sync.Shared<lp.router.Router>], file: Option<lp.disk.File>)
     -> Merged needs { lp.disk.Disk } fails { lp.types.Error }
 {
     let to: Vec<Vec<u32>> = []
@@ -44,13 +46,30 @@ fn merge_into(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], liv
         total += live[i].count().to_u64()
     }
     check_rows(total)?
-    let o = key_order(inputs, live, total, mut to)?
+    let o = key_order(inputs, live, total)?
+    let filings: Vec<Filing> = []
+    for c in vector_fields(s) {
+        let .Some(spec) = spec_at(s.fields[c].id, s.fields[c].kind) else { continue }
+        filings.push(file_rows(c, spec, inputs, routers[filings.len()], o)?)
+    }
+    // Rows go by the first vector field's node, and by key within it.
+    let by_key: Option<Vec<u32>> = .None
+    if !filings.is_empty() { if by_node(filings[0].node) is .Some(order) {
+        for f in mut filings { f.reorder(order) }
+        let keys = Keys.new()
+        for k in order { keys.push(o.keys.key(k.to_u64())) }
+        o = Order { unit: picked(o.unit, order), row: picked(o.row, order), keys: move keys }
+        let rows = Vec.filled<u32>(total, 0)
+        for r in 0..total { rows[order[r].to_u64()] = r.to_u32() }
+        by_key = .Some(move rows)
+    } }
+    for n in 0..total { to[o.unit[n].to_u64()][o.row[n].to_u64()] = n.to_u32() }
 
-    let b = Builder.new(p.schema, total.to_u32(), file)
+    let b = Builder.new(s, total.to_u32(), file)
     let start: u64 = 0
     while start < total {
         let stop = std.num.min(start + GATHER_BLOCKS * BLOCK_ROWS.to_u64(), total)
-        let blocks = empty_blocks(stop - start, p.schema.fields.len())
+        let blocks = empty_blocks(stop - start, s.fields.len())
         for i in 0..inputs.len { given(inputs[i].with() { u => try u.gather(o, i.to_u32(), start, stop, mut blocks) })? }
         for values in blocks {
             b.block(values)?
@@ -59,7 +78,9 @@ fn merge_into(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], liv
         start = stop
     }
 
-    let unit = Builder.finish(move b, id, o.keys)?
+    b.sink.end()
+    for i in 0..filings.len() { b.merged_vectors(inputs, routers[i], o, filings[i])? }
+    let unit = Builder.finish(move b, id, o.keys, by_key)?
     if file is .Some(f) {
         // Everything before `held` is in the file already.
         let base = unit.size - unit.held.len()
@@ -73,7 +94,7 @@ fn merge_into(p: Plan, id: lp.types.UnitId, inputs: [std.sync.Shared<Unit>], liv
     }
     Merged { unit: move unit, to: move to }
 }
-priv fn given<T>(move r: Result<T, lp.types.Error>) -> T fails { lp.types.Error } { match move r { .Ok(x) => x, .Err(e) => fail e } }
+fn given<T>(move r: Result<T, lp.types.Error>) -> T fails { lp.types.Error } { match move r { .Ok(x) => x, .Err(e) => fail e } }
 
 /// Which input row each output row comes from, and its key.
 struct Order { priv unit: Vec<u32>, priv row: Vec<u32>, priv keys: Keys }
@@ -82,12 +103,12 @@ struct Cursor { priv keys: Keys, priv rows: Vec<u32>, priv at: u64, priv next: u
 priv fn compare_heads(a: Cursor, b: Cursor) -> Ordering { std.bytes.cmp(a.keys.key(a.at), b.keys.key(b.at)) }
 priv const BATCH: u64 = 4096
 
-/// Walks the live rows of all inputs in key order at once, and records in `to` where each one goes.
-priv fn key_order(inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], total: u64, mut to: Vec<Vec<u32>>) -> Order needs { lp.disk.Disk } fails { lp.types.Error } {
+/// Walks the live rows of all inputs in key order at once.
+priv fn key_order(inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], total: u64) -> Order needs { lp.disk.Disk } fails { lp.types.Error } {
     let o = Order { unit: Vec.with_capacity(total), row: Vec.with_capacity(total), keys: Keys.new() }
     let cursors: Vec<Cursor> = Vec.from_fn(inputs.len) { _i => Cursor { keys: Keys.new(), rows: [], at: 0, next: 0 } }
     for i in 0..inputs.len { given(inputs[i].with() { u => try u.next_keys(live[i], mut cursors[i]) })? }
-    for n in 0..total {
+    for _n in 0..total {
         let best = inputs.len
         for i in 0..inputs.len {
             if cursors[i].at == cursors[i].rows.len() { continue }
@@ -103,7 +124,6 @@ priv fn key_order(inputs: [std.sync.Shared<Unit>], live: [lp.rowset.RowSet], tot
         o.keys.push(cursors[best].keys.key(at))
         o.unit.push(best.to_u32())
         o.row.push(row)
-        to[best][row.to_u64()] = n.to_u32()
         cursors[best].at = at + 1
         if at + 1 == cursors[best].rows.len() { given(inputs[best].with() { u => try u.next_keys(live[best], mut cursors[best]) })? }
     }
@@ -115,6 +135,20 @@ priv fn Unit.next_keys(u: Unit, live: lp.rowset.RowSet, mut c: Cursor) needs { l
     c.rows.clear()
     c.at = 0
     let w = KeyWindow.new()
+    if u.piece(.ByKey, NO_FIELD) is .Some(p) {
+        // Neighbours in key order are far apart, so this takes all keys at once.
+        let l = Loaded.new()
+        if c.next == u.rows { return }
+        let _ = u.peek(p.whole(), mut l)?
+        u.show_keys(0, u.rows, mut w)?
+        for k in 0..u.rows.to_u64() {
+            let row = std.bytes.load_u32_le(l.peeked(u, p.whole()), k * 4)
+            if row >= u.rows { fail .Corrupt { at: "unit ${u.id.n} rows by key" } }
+            if live.has(row) { c.keys.push(w.key(u, row)?); c.rows.push(row) }
+        }
+        c.next = u.rows
+        return
+    }
     let row = live.next(c.next)
     while row < u.rows && c.rows.len() < BATCH {
         u.show_keys(row, BATCH.to_u32() * 2, mut w)?
@@ -152,6 +186,10 @@ priv fn Unit.gather(u: Unit, o: Order, me: u32, start: u64, stop: u64, mut out: 
         if o.unit[n] != me { continue }
         let row = o.row[n]
         let block = loaded.view(u, slots[(row / BLOCK_ROWS).to_u64()].to_u64())
-        for c in 0..u.columns.len() { out[(n - start) / size][c][(n - start) % size] = lp.codec.get(page_in(block, c)?, row % BLOCK_ROWS)? }
+        for c in 0..u.columns.len() {
+            let value: lp.types.Value = if !(u.columns[c].kind is .Vector { .. }) { lp.codec.get(page_in(block, c)?, row % BLOCK_ROWS)? }
+                else if u.is_null_at(c, row) { .Null } else { .Bool(true) }
+            out[(n - start) / size][c][(n - start) % size] = move value
+        }
     }
 }

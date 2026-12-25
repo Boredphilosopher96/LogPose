@@ -17,13 +17,16 @@ priv const FLUSH_BYTES: u64 = 262_144
 /// One section: its place in the file, and in `Unit.held` if it is in memory.
 @derive(Copy) struct Piece { priv kind: Section, priv field: lp.types.FieldId, priv at: u64, priv len: u64, priv mem: u64 }
 
-priv fn section_code(s: Section) -> u8 { match s { .Blocks => 0, .KeyOrder => 1, .Index => 2, .Scored => 3 } }
+priv fn section_code(s: Section) -> u8 { match s { .Blocks => 0, .KeyOrder => 1, .Index => 2, .Scored => 3, .ByKey => 4, .Vectors => 5, .Codes => 6, .Places => 7 } }
 priv fn section_named(code: u8) -> Section fails { lp.types.Error } {
-    match code { 0 => .Blocks, 1 => .KeyOrder, 2 => .Index, 3 => .Scored, _ => fail .Corrupt { at: "unit section kind $code" } }
+    match code {
+        0 => .Blocks, 1 => .KeyOrder, 2 => .Index, 3 => .Scored, 4 => .ByKey, 5 => .Vectors, 6 => .Codes, 7 => .Places,
+        _ => fail .Corrupt { at: "unit section kind $code" },
+    }
 }
 
 /// One field as the unit stores it.
-struct Column { priv id: lp.types.FieldId, priv kind: lp.types.Kind, priv nulls: u32, priv null_rows: Option<lp.rowset.RowSet> }
+struct Column { priv id: lp.types.FieldId, priv kind: lp.types.Kind, priv nulls: u32, priv null_rows: Option<lp.rowset.RowSet>, priv nodes: Vec<Filed> }
 
 priv fn scalar_code(s: lp.types.Scalar) -> u8 { match s { .Bool => 0, .I64 => 1, .F64 => 2, .Time => 3, .Str => 4 } }
 priv fn metric_code(m: lp.types.Metric) -> u8 { match m { .L2 => 0, .Cosine => 1, .Dot => 2 } }
@@ -93,6 +96,10 @@ fn Sink.finish(move s: Sink, id: lp.types.UnitId, rows: u32, key_width: u32, mov
         push_field(c.id, c.kind, mut s.buf)
         s.buf.push_u32_le(c.nulls)
         if c.null_rows is .Some(set) { for w in set.words() { s.buf.push_u64_le(w) } }
+        if c.kind is .Vector { .. } {
+            s.buf.push_u32_le(c.nodes.len().to_u32())
+            for n in c.nodes { s.buf.push_u32_le(n.node); s.buf.push_u32_le(n.start) }
+        }
     }
     for b in blocks { s.buf.push_u64_le(b) }
     let table = s.at()
@@ -152,12 +159,21 @@ fn take_meta(d: [u8], rows: u32, s: lp.types.Schema) -> Meta fails { lp.types.Er
         push_field(f.id, f.kind, mut want)
         let .Some(have) = r.src.take(want.len()) else { fail short() }
         if !std.bytes.eq(have, want) { fail .Corrupt { at: "a unit's fields are not those of its schema" } }
-        let c = Column { id: f.id, kind: f.kind, nulls: r.word32()?, null_rows: .None }
+        let c = Column { id: f.id, kind: f.kind, nulls: r.word32()?, null_rows: .None, nodes: [] }
         if c.nulls > 0 && c.nulls < rows {
             let set = lp.rowset.RowSet.empty(rows)
             let .Some(words) = r.src.take(set.words().len * 8) else { fail short() }
             set.or_bytes(words)
             c.null_rows = .Some(move set)
+        }
+        if spec_at(f.id, f.kind) is .Some(spec) {
+            for i in 0..r.word32()?.to_u64() {
+                let n = Filed { node: r.word32()?, start: r.word32()?, at: 0 }
+                if if i == 0 { n.start != 0 } else { n.node <= c.nodes[i - 1].node || n.start <= c.nodes[i - 1].start } || n.start >= rows { fail .Corrupt { at: "unit nodes" } }
+                c.nodes.push(n)
+            }
+            if rows > 0 && c.nodes.is_empty() { fail .Corrupt { at: "unit nodes" } }
+            let _ = lay_out(spec, mut c.nodes, rows)
         }
         m.columns.push(move c)
     }
