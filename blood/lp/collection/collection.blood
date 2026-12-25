@@ -3,39 +3,86 @@
 namespace lp.collection
 
 /// A unit as one version sees it. The unit is shared between versions; its dead rows are not.
-pub linear struct Part { pub unit: std.sync.Shared<lp.unit.Unit>, pub dead: lp.rowset.Dead }
+pub struct Part {
+    pub unit: std.sync.Shared<lp.unit.Unit>, pub dead: lp.rowset.Dead,
+    /// For a unit in memory, where the log holds the oldest frame behind it.
+    pub since: lp.wal.Lsn = lp.wal.Lsn { n: 0 },
+}
 /// All a query needs. Immutable. Holding it keeps its units' files alive; the last holder deletes
-/// files that no manifest names.
-pub linear struct Version {
+/// files that no manifest names, so give a pin back with `unpin`.
+pub struct Version {
     pub seq: lp.types.Seq, pub schema: lp.types.Schema,
+    /// One per vector field, in schema order.
     pub routers: Vec<std.sync.Shared<lp.router.Router>>, pub parts: Vec<Part>, pub moved: Vec<std.sync.Shared<Moved>>,
+    /// The directory of the units' files, and the log position just after `seq`.
+    pub dir: str = "", pub logged: lp.wal.Lsn = lp.wal.Lsn { n: 0 },
 }
 /// Where a merge put the rows of an input unit. A version carries it from the merge's install until
 /// the key map no longer names `from`, so a place read from the map always resolves.
 pub struct Moved { pub from: lp.types.UnitId, pub to: lp.types.UnitId, pub rows: Vec<u32> }
 
-/// Counts for `explain`, admission and tests.
-@derive(Copy, Show) pub struct Stats { pub rows: u64, pub dead: u64, pub units: u32, pub memory: u64, pub unflushed: u64, pub merge_debt: u64 }
+/// Where a place is in this version: an index into `parts`, and a row.
+@derive(Copy, Eq, Show) pub struct Spot { pub part: u32, pub row: u32 }
+/// Finds a place that the key map gave, following merges. `.None` means the version is older or newer
+/// than the place: read the key map again.
+pub fn Version.spot(v: Version, l: lp.types.Loc) -> Option<Spot> {
+    let at = l
+    while true {
+        for i in 0..v.parts.len() { if v.parts[i].id() == at.unit { return .Some(Spot { part: i.to_u32(), row: at.row }) } }
+        let next: Option<lp.types.Loc> = .None
+        for m in v.moved {
+            if next is .None { next = m.with() { m => if m.from == at.unit && m.rows[at.row.to_u64()] != lp.unit.DROPPED { .Some(lp.types.Loc { unit: m.to, row: m.rows[at.row.to_u64()] }) } else { .None } } }
+        }
+        let .Some(l) = next else { break }
+        at = l
+    }
+    .None
+}
+pub fn Part.id(p: Part) -> lp.types.UnitId { p.unit.with() { u => u.id() } }
+fn Part.in_file(p: Part) -> bool { p.unit.with() { u => u.file() is .Some(_) } }
+/// The rows that are not dead.
+pub fn Part.live(p: Part) -> lp.rowset.RowSet {
+    let s = lp.rowset.RowSet.full(p.dead.rows())
+    s.minus_dead(p.dead)
+    s
+}
+
+/// Gives a pin back.
+pub fn unpin(move v: std.sync.Shared<Version>) needs { lp.disk.Disk } { drop_version(move v, true) }
+/// A unit leaves the current version only after a merge replaced it, and the merge keeps its own pin
+/// until a manifest without the unit is durable. So whoever drops a file's last handle may delete it.
+/// Only closing a collection drops units that the manifest still names.
+priv fn drop_version(move v: std.sync.Shared<Version>, delete: bool) needs { lp.disk.Disk } {
+    v.release_with() { move v => free_version(move v, delete) }
+}
+priv fn free_version(move v: Version, delete: bool) needs { lp.disk.Disk } {
+    let Version { routers, parts, moved, dir, .. } = move v
+    routers.drain_with() { move r => r.release() }
+    moved.drain_with() { move m => m.release() }
+    parts.drain_with() { move p => drop_part(dir, move p, delete) }
+}
+priv fn drop_part(dir: str, move p: Part, delete: bool) needs { lp.disk.Disk } {
+    let Part { unit, dead, .. } = move p
+    dead.release()
+    unit.release_with() { move u => drop_unit(dir, u, delete) }
+}
+/// Closes a unit's file. A failed delete leaves an orphan, which the next `open` removes.
+priv fn drop_unit(dir: str, u: lp.unit.Unit, delete: bool) needs { lp.disk.Disk } {
+    if u.file() is .Some(f) {
+        lp.disk.Disk.close(f)
+        if delete { let _ = try lp.disk.Disk.remove(unit_path(dir, u.id())) }
+    }
+}
+priv fn unit_name(id: lp.types.UnitId) -> str { "${id.n}.unit" }
+priv fn unit_path(dir: str, id: lp.types.UnitId) -> str { "$dir/${unit_name(id)}" }
+
+/// `memory` and `unflushed` are bytes. `unflushed` is what only the log has made durable.
+@derive(Copy, Show) pub struct Stats { pub rows: u64, pub units: u32, pub memory: u64, pub unflushed: u64 }
 
 @derive(Copy, Show) pub struct Options {
     pub flush_bytes: u64 = 268_435_456, pub fanout: u32 = 4, pub max_unit_rows: u32 = 4_194_304,
-    pub node_rows: u32 = 256, pub node_max_rows: u32 = 768,
-}
-
-/// The collection as others use it. A service, so the query and engine packages build and test against
-/// a small in-memory layer before the real one exists.
-pub shareable service Collection {
-    /// The latest published version.
-    fn pin() -> std.sync.Shared<Version>;
-    /// Returns after the batch is durable and visible to the next `pin`.
-    fn write(move b: lp.types.Batch) -> lp.types.Seq fails { lp.types.Error };
-    /// The row for an encoded key. Never older than anything a scan could see when the call began.
-    /// It reads the key map, then pins, then resolves through `moved`, and retries only when the
-    /// pinned version lacks the place. `protocol_tests` checks that order over every interleaving.
-    fn locate(key: [u8]) -> Option<lp.types.Loc> fails { lp.types.Error };
-    /// Persists every row committed so far and returns once the manifest names them.
-    fn flush() fails { lp.types.Error };
-    /// Runs the most valuable merge or split, if any is due. Returns false when nothing is.
-    fn maintain() -> bool fails { lp.types.Error };
-    fn stats() -> Stats;
+    /// The most rows a merge moves in the key map while writers wait.
+    pub slice_rows: u32 = 4096,
+    /// Rows per vector cluster to aim for. One with more than 1.5 times as many is split.
+    pub leaf_rows: u32 = 512,
 }

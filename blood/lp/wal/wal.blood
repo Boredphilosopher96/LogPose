@@ -156,10 +156,7 @@ priv fn read_range(file: lp.disk.File, at: u64, end: u64, mut out: std.bytes.Byt
 /// tail. Damage before a later group, a gap between files, and a log that starts after `from` or ends
 /// before it fail `Corrupt`, because a crash leaves none of them. After a failure the frames already passed to
 /// `each` mean nothing.
-pub fn Wal.open(dir: str, from: Lsn, each: (Lsn, Frame) -> ()) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
-    Wal.open_with(dir, from, Options {}, each)?
-}
-pub fn Wal.open_with(dir: str, from: Lsn, opts: Options, each: (Lsn, Frame) -> ()) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
+pub fn Wal.open(dir: str, from: Lsn, opts: Options, each: (Lsn, Frame) -> ()) -> Wal needs { lp.disk.Disk } fails { lp.types.Error } {
     let starts: Vec<u64> = []
     for name in lp.disk.Disk.list(dir)? { if start_of(name) is .Some(n) { starts.push(n) } }
     let buf = std.bytes.Bytes.new()

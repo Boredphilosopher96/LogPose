@@ -8,7 +8,7 @@
 namespace lp.query
 
 /// One way to rank rows. `Words` and `Sparse` are exact. `Near` aims for the asked recall on average,
-/// and compares every match when that is 1 or more than calibration reached.
+/// compares every match when that is 1, and searches as widely as calibration tried when it never got there.
 pub enum Rank {
     Near { field: lp.types.FieldId, vector: Vec<f32>, recall: f32 },
     Words { field: lp.types.FieldId, words: str },
@@ -33,7 +33,7 @@ pub const MAX_LIMIT: u32 = 10_000
 @derive(Copy, Eq, Show) pub enum Access { Probe, Postings, ScoreMatches, IndexOrder, KeyOrder, SortMatches }
 /// What ran, with the estimate beside the actual. With several ranks, `access` is the first one's and
 /// the counts are sums. `matches` leaves out rows that an unindexed condition was never checked on,
-/// because their clusters were not visited.
+/// because their clusters were not visited, and rows past the page in a range of keys.
 @derive(Show) pub struct Explain {
     pub access: Access, pub matches_low: u64, pub matches_high: u64, pub matches: u64, pub clusters: u64, pub codes: u64, pub refined: u64,
     pub exact: u64, pub bytes_read: u64, pub reads: u64, pub micros: u64,
@@ -43,13 +43,13 @@ pub const MAX_LIMIT: u32 = 10_000
 @derive(Copy, Show) pub struct Beta { pub field: lp.types.FieldId, pub recall: f32, pub beta: f32 }
 
 /// Checks the whole request first, and fails `Invalid` if it can't mean anything. `betas` is what
-/// `calibrate` returned for the vector fields. A field without any uses the reference run's.
-pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk } fails { lp.types.Error } {
-    if !q.explain { return provide { LiveRows(v) } { answer(v.schema, v.seq, betas, q)?.0 } }
+/// `calibrate` returned for the vector fields. The reference run's are a floor, and serve a field without any.
+pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    if !q.explain { return answer(v, betas, q)?.0 }
     let start = std.perf.now_ns()
     let io = std.sync.Shared.new(Io { reads: std.sync.Atomic.new(0u64), bytes: std.sync.Atomic.new(0u64) })
     defer std.sync.Shared.release(move io)
-    let (page, tally) = provide { CountedDisk(io.share()) } { provide { LiveRows(v) } { answer(v.schema, v.seq, betas, q)? } }
+    let (page, tally) = provide { CountedDisk(io.share()) } { answer(v, betas, q)? }
     tally.reads = std.sync.Shared.with(io) { c => c.reads.load(.Relaxed) }
     tally.bytes_read = std.sync.Shared.with(io) { c => c.bytes.load(.Relaxed) }
     tally.micros = (std.perf.now_ns() - start) / 1000
@@ -58,62 +58,47 @@ pub fn run(v: lp.collection.Version, betas: [Beta], q: Query) -> Page needs { lp
 }
 /// Exact. Popcount of the filter's live rows.
 pub fn count(v: lp.collection.Version, f: lp.types.Filter) -> u64 needs { lp.disk.Disk } fails { lp.types.Error } {
-    provide { LiveRows(v) } { count_rows(v.schema, f)? }
-}
-/// Measures the `beta` that reaches each recall, by running sampled rows as queries. Each sample
-/// also reads every vector for the exact answer, so this is background work.
-/// The engine reruns it after the collection grows fourfold.
-pub fn calibrate(v: lp.collection.Version, field: lp.types.FieldId, samples: u32, seed: u64) -> Vec<Beta> needs { lp.disk.Disk } fails { lp.types.Error } {
-    provide { LiveRows(v) } { measure(v.schema, field, samples, seed)? }
-}
-
-priv fn count_rows(s: lp.types.Schema, f: lp.types.Filter) -> u64 needs { Rows } fails { lp.types.Error } {
-    check_filter(s, f, 0)?
+    check_filter(v.schema, f, 0)?
     let n = 0u64
-    for slot in 0..Rows.slots() { n += Rows.select(slot, f)?.count().to_u64() }
+    for slot in 0..v.parts.len().to_u32() { n += select_in(v, slot, f)?.count().to_u64() }
     n
 }
-
-/// Runs a query against `Rows`. The tally's `reads`, `bytes_read` and `micros` are the caller's to fill.
-priv fn answer(s: lp.types.Schema, seq: lp.types.Seq, betas: [Beta], q: Query) -> (Page, Explain) needs { Rows } fails { lp.types.Error } {
-    check(s, q)?
+/// Runs a query. The tally's `reads`, `bytes_read` and `micros` are the caller's to fill.
+priv fn answer(v: lp.collection.Version, betas: [Beta], q: Query) -> (Page, Explain) needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    check(v.schema, q)?
     let t = Explain { access: .KeyOrder, matches_low: 0, matches_high: 0, matches: 0, clusters: 0, codes: 0, refined: 0, exact: 0, bytes_read: 0, reads: 0, micros: 0 }
     if q.explain {
-        for slot in 0..Rows.slots() {
-            let (low, high) = Rows.estimate(slot, q.filter)
-            let live = Rows.live(slot)
-            let dead = Rows.rows(slot) - live
+        for slot in 0..v.parts.len().to_u32() {
+            let (low, high) = estimate_in(v, slot, q.filter)
+            let dead = v.parts[slot.to_u64()].dead.count()
+            let live = v.parts[slot.to_u64()].dead.rows() - dead
             t.matches_low += if low > dead { (low - dead).to_u64() } else { 0 }
             t.matches_high += std.num.min(high, live).to_u64()
         }
     }
     if q.rank.is_empty() {
-        let (found, next) = in_order(s, q, mut t)?
-        return (Page { seq, rows: fetch(found, q.fields)?, next, explain: .None }, t)
+        let (rows, next) = in_order(v, q, mut t)?
+        return (Page { seq: v.seq, rows: move rows, next, explain: .None }, t)
     }
-    let found = ranked(s, betas, q, mut t)?
-    (Page { seq, rows: fetch(found, q.fields)?, next: .None, explain: .None }, t)
+    let found = ranked(v, betas, q, mut t)?
+    (Page { seq: v.seq, rows: fetch(v, found, q.fields)?, next: .None, explain: .None }, t)
 }
 
 /// A row in the result: its unit's slot in the version, and its score.
 @derive(Copy) priv struct Found { priv slot: u32, priv row: u32, priv score: f32 }
 
-/// Reads the asked fields of the winners, one call per unit, and keeps their order.
-priv fn fetch(found: [Found], fields: [lp.types.FieldId]) -> Vec<Row> needs { Rows } fails { lp.types.Error } {
+/// The most a page's values may take, so that one request can't use up the memory.
+priv const MAX_PAGE_BYTES: u64 = 64 << 20
+
+/// Reads the asked fields of the winners, a step at a time.
+priv fn fetch(v: lp.collection.Version, found: [Found], fields: [lp.types.FieldId]) -> Vec<Row> needs { lp.disk.Disk } fails { lp.types.Error } {
+    if fields.len == 0 { return [Row { score: f.score, values: [] } for f in found] }
+    let at = [(f.slot, f.row) for f in found]
     let out: Vec<Row> = Vec.with_capacity(found.len)
-    for f in found { out.push(Row { score: f.score, values: [] }) }
-    if fields.len == 0 { return out }
-    let at: Vec<u64> = []
-    let rows: Vec<u32> = []
-    for slot in 0..Rows.slots() {
-        at.clear()
-        rows.clear()
-        for i in 0..found.len { if found[i].slot == slot { at.push(i); rows.push(found[i].row) } }
-        if rows.is_empty() { continue }
-        let got = Rows.fetch(slot, rows, fields)?
-        got.reverse()
-        for i in 0..at.len() { out[at[i]].values = got.pop() catch { NotFound => fail short_read() } }
+    let room = MAX_PAGE_BYTES
+    while out.len() < found.len {
+        let got = fetch_some(v, at.view_of()[out.len()..], fields, mut room)?
+        for values in move got { out.push(Row { score: found[out.len()].score, values: move values }) }
     }
     out
 }
-priv fn short_read() -> lp.types.Error { .Corrupt { at: "a unit returned fewer rows than asked" } }

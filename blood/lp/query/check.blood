@@ -5,8 +5,8 @@ namespace lp.query
 priv fn bad(why: str) -> lp.types.Error { .Invalid { why: why.clone() } }
 
 priv fn field_of(s: lp.types.Schema, id: lp.types.FieldId) -> view lp.types.Field from { s } fails { lp.types.Error } {
-    for f in s.fields { if f.id == id { return f } }
-    fail bad("there is no field ${id.n}")
+    let .Some(i) = lp.types.field_at(s, id) else { fail bad("there is no field ${id.n}") }
+    s.fields[i]
 }
 
 priv fn check(s: lp.types.Schema, q: Query) fails { lp.types.Error } {
@@ -16,7 +16,7 @@ priv fn check(s: lp.types.Schema, q: Query) fails { lp.types.Error } {
     if !q.rank.is_empty() && (q.order is .Some(_) || q.after is .Some(_)) { fail bad("a ranked query is ordered by its score and has no scroll") }
     if q.order is .Some(o) {
         let f = field_of(s, o.field)?
-        if scalar_of(f.kind) is .None { fail bad("results can't be ordered by the field ${f.name}") }
+        if lp.types.scalar_of(f.kind) is .None { fail bad("results can't be ordered by the field ${f.name}") }
     }
     for r in q.rank { check_rank(s, r)? }
 }
@@ -49,12 +49,6 @@ priv fn check_rank(s: lp.types.Schema, r: Rank) fails { lp.types.Error } {
     }
 }
 
-priv fn scalar_of(k: lp.types.Kind) -> Option<lp.types.Scalar> {
-    match k {
-        .Bool => .Some(.Bool), .I64 => .Some(.I64), .F64 => .Some(.F64), .Time => .Some(.Time), .Str => .Some(.Str),
-        .Bytes | .Json | .List { .. } | .Vector { .. } | .Sparse => .None,
-    }
-}
 /// Whether a filter value fits a field. `Null` fits every field and matches nothing.
 priv fn fits(k: lp.types.Kind, v: lp.types.Value) -> bool {
     match k {
@@ -114,10 +108,10 @@ priv fn check_filter(s: lp.types.Schema, f: lp.types.Filter, depth: u32) fails {
 }
 
 /// A filter cut in two: `sure` is answered by indexes, and `rest` needs the rows themselves. Both must hold.
-priv struct Split { priv sure: lp.types.Filter, priv rest: Vec<lp.types.Filter>, priv fields: Vec<lp.types.FieldId> }
+priv struct Split { priv sure: lp.types.Filter, priv rest: Vec<lp.types.Filter> }
 priv fn split(s: lp.types.Schema, f: lp.types.Filter) -> Split {
     let sure: Vec<lp.types.Filter> = []
-    let out = Split { sure: .True, rest: [], fields: [] }
+    let out = Split { sure: .True, rest: [] }
     split_into(s, f, mut sure, mut out)
     out.sure = .And { of: move sure }
     out
@@ -128,7 +122,6 @@ priv fn split_into(s: lp.types.Schema, f: lp.types.Filter, mut sure: Vec<lp.type
     fields_in(f, mut used)
     if used.view_of().all({ id => indexed(s, id) }) { sure.push(f.clone()); return }
     out.rest.push(f.clone())
-    for id in used { if !out.fields.contains(id) { out.fields.push(id) } }
 }
 priv fn indexed(s: lp.types.Schema, id: lp.types.FieldId) -> bool {
     for f in s.fields { if f.id == id { return !(f.indexing is .None || f.kind is .Bytes) || f.kind is .Vector { .. } } }

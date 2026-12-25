@@ -1,0 +1,483 @@
+/// JSON to and from the engine's types. Every reader takes a parsed document, so one parse serves a whole
+/// request. A vector may be sent as an array of numbers or as base64 of little-endian `f32`s, which
+/// skips number parsing. HTTP.md is the reference for the format.
+namespace lp.server.wire
+
+/// Filters nest at most this deep, so hostile input can't exhaust the stack.
+priv const MAX_FILTER_DEPTH: u32 = 32
+
+priv fn invalid(why: str) -> lp.types.Error { .Invalid { why: why.clone() } }
+priv fn expected(name: str, what: str) -> lp.types.Error { .Invalid { why: "$name must be $what" } }
+
+/// Parses a request body, which must be a JSON object.
+pub fn parse(body: [u8]) -> std.json.Doc fails { lp.types.Error } {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { at, .. } => fail .Invalid { why: "the body is not valid JSON at byte $at" } }
+    if !doc.root().is_object() { fail invalid("the body must be a JSON object") }
+    doc
+}
+
+/// Refuses members that are not in `known`, or come twice, so that nothing a client sent is silently ignored.
+priv fn only(n: std.json.DocNode, what: str, known: [str]) fails { lp.types.Error } {
+    let seen = 0u64
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let i = for j in 0..known.len { if f.key_eq(known[j]) { break j } } else { fail .Invalid { why: "$what has no option '${f.key_str()}'" } }
+        if seen >> i & 1 == 1 { fail .Invalid { why: "$what has '${f.key_str()}' twice" } }
+        seen = seen | (1u64 << i)
+    }
+}
+priv fn need(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { lp.types.Error } {
+    n.get(key) ?? fail .Invalid { why: "'$key' is required" }
+}
+priv fn text(n: std.json.DocNode, name: str) -> str fails { lp.types.Error } { n.as_str() ?? fail expected(name, "a string") }
+
+// Schema
+
+pub fn read_schema(n: std.json.DocNode) -> lp.types.Schema fails { lp.types.Error } {
+    only(n, "a schema", ["key", "fields"])?
+    let list = need(n, "fields")?
+    if !list.is_array() { fail expected("'fields'", "an array") }
+    // Ids have 16 bits. The engine's own limit is lower.
+    if list.len() > std.u16.MAX.to_u64() { fail invalid("a schema has too many fields") }
+    let fields: Vec<lp.types.Field> = Vec.with_capacity(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(f) {
+        let id = lp.types.FieldId { n: fields.len().to_u16() }
+        fields.push(read_field(f, id)?)
+    }
+    let key: Vec<lp.types.FieldId> = []
+    let k = need(n, "key")?
+    if k.is_array() {
+        let ks = k.elems()
+        while ks.next(k) is .Some(one) { key.push(field_named(fields, one, "'key'")?) }
+    } else { key.push(field_named(fields, k, "'key'")?) }
+    lp.types.Schema { key, fields }
+}
+
+priv fn read_field(n: std.json.DocNode, id: lp.types.FieldId) -> lp.types.Field fails { lp.types.Error } {
+    if !n.is_object() { fail expected("a field", "an object") }
+    only(n, "a field", ["name", "type", "of", "dim", "metric", "nullable", "index"])?
+    let name = text(need(n, "name")?, "'name'")?
+    let kind: lp.types.Kind = match text(need(n, "type")?, "'type'")? {
+        "list" => .List { of: scalar_named(text(need(n, "of")?, "'of'")?)? },
+        "vector" => {
+            let dim = need(n, "dim")?.as_u64() ?? fail expected("'dim'", "a positive integer")
+            if dim > std.u32.MAX.to_u64() { fail expected("'dim'", "a 32-bit number") }
+            let metric: lp.types.Metric = if n.get("metric") is .Some(m) {
+                match text(m, "'metric'")? {
+                    "l2" => .L2, "cosine" => .Cosine, "dot" => .Dot,
+                    _ => fail expected("'metric'", "l2, cosine or dot"),
+                }
+            } else { .Cosine }
+            .Vector { dim: dim.to_u32(), metric }
+        },
+        "bytes" => .Bytes, "json" => .Json, "sparse" => .Sparse,
+        other => scalar_named(other)?.kind(),
+    }
+    let nullable = if n.get("nullable") is .Some(b) { b.as_bool() ?? fail expected("'nullable'", "true or false") } else { true }
+    let indexing: lp.types.Indexing = if n.get("index") is .Some(x) {
+        match text(x, "'index'")? {
+            "auto" => .Auto, "words" => .Words, "none" => .None,
+            _ => fail expected("'index'", "auto, words or none"),
+        }
+    } else { .Auto }
+    lp.types.Field { id, name, kind, nullable, indexing }
+}
+priv fn scalar_named(s: str) -> lp.types.Scalar fails { lp.types.Error } {
+    match s {
+        "bool" => .Bool, "int" => .I64, "float" => .F64, "time" => .Time, "string" => .Str,
+        _ => fail .Invalid { why: "'$s' is not a type. The types are bool, int, float, time, string, bytes, json, list, vector and sparse" },
+    }
+}
+priv fn lp.types.Scalar.kind(s: lp.types.Scalar) -> lp.types.Kind { match s { .Bool => .Bool, .I64 => .I64, .F64 => .F64, .Time => .Time, .Str => .Str } }
+priv fn scalar_name(s: lp.types.Scalar) -> str { match s { .Bool => "bool", .I64 => "int", .F64 => "float", .Time => "time", .Str => "string" } }
+
+pub fn write_schema(mut w: std.json.Writer, s: lp.types.Schema) {
+    w.begin_object()
+    w.key("key")
+    w.begin_array()
+    for id in s.key { if lp.types.field_at(s, id) is .Some(i) { w.str(s.fields[i].name) } }
+    w.end_array()
+    w.key("fields")
+    w.begin_array()
+    for f in s.fields {
+        w.begin_object()
+        w.field_str("name", f.name)
+        match f.kind {
+            .Bool => w.field_str("type", "bool"), .I64 => w.field_str("type", "int"), .F64 => w.field_str("type", "float"),
+            .Time => w.field_str("type", "time"), .Str => w.field_str("type", "string"), .Bytes => w.field_str("type", "bytes"),
+            .Json => w.field_str("type", "json"), .Sparse => w.field_str("type", "sparse"),
+            .List { of } => { w.field_str("type", "list"); w.field_str("of", scalar_name(of)) },
+            .Vector { dim, metric } => {
+                w.field_str("type", "vector")
+                w.field_u64("dim", dim.to_u64())
+                w.field_str("metric", match metric { .L2 => "l2", .Cosine => "cosine", .Dot => "dot" })
+            },
+        }
+        w.field_bool("nullable", f.nullable)
+        w.field_str("index", match f.indexing { .Auto => "auto", .Words => "words", .None => "none" })
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn field_index(fields: [lp.types.Field], name: [u8]) -> Option<u64> {
+    for i in 0..fields.len { if std.bytes.eq(fields[i].name, name) { return .Some(i) } }
+    .None
+}
+priv fn field_named(fields: [lp.types.Field], n: std.json.DocNode, what: str) -> lp.types.FieldId fails { lp.types.Error } {
+    let name = n.as_str_bytes() ?? fail expected(what, "a field name")
+    let i = field_index(fields, name) ?? fail .Invalid { why: "there is no field '${std.text.from_utf8_lossy(name)}'" }
+    fields[i].id
+}
+
+// Values
+
+/// A value of `kind`. JSON `null` reads as `Null`. `name` is for the error message.
+priv fn read_value(n: std.json.DocNode, kind: lp.types.Kind, name: str) -> lp.types.Value fails { lp.types.Error } {
+    if n.is_null() { return .Null }
+    match kind {
+        .Bool => read_scalar(n, .Bool, name)?, .I64 => read_scalar(n, .I64, name)?, .F64 => read_scalar(n, .F64, name)?,
+        .Time => read_scalar(n, .Time, name)?, .Str => read_scalar(n, .Str, name)?,
+        .Bytes => .Bytes(read_base64(n.as_str_bytes() ?? fail expected(name, "a base64 string"), name)?),
+        .Json => .Json(std.text.from_utf8_lossy(n.raw_bytes())),
+        .List { of } => {
+            if !n.is_array() { fail expected(name, "an array") }
+            let items: Vec<lp.types.Value> = Vec.with_capacity(n.len())
+            let it = n.elems()
+            while it.next(n) is .Some(e) { items.push(read_scalar(e, of, name)?) }
+            .List(items)
+        },
+        .Vector { .. } => .Vector(read_floats(n, name)?),
+        .Sparse => {
+            if n.is_object() { only(n, name, ["dims", "weights"])? }
+            let (dims, weights) = read_sparse(n, name)?
+            .Sparse { dims, weights }
+        },
+    }
+}
+priv fn read_scalar(n: std.json.DocNode, kind: lp.types.Scalar, name: str) -> lp.types.Value fails { lp.types.Error } {
+    match kind {
+        .Bool => .Bool(n.as_bool() ?? fail expected(name, "true or false")),
+        .I64 => .I64(n.as_i64() ?? fail expected(name, "a 64-bit integer")),
+        .F64 => .F64(n.as_f64() ?? fail expected(name, "a number")),
+        .Str => .Str(n.as_str() ?? fail expected(name, "a string")),
+        .Time => {
+            if n.as_i64() is .Some(ns) { return .Time(ns) }
+            let s = n.as_str() ?? fail expected(name, "an RFC 3339 time or nanoseconds since 1970")
+            let t = std.time.parse_rfc3339(s) catch { std.Malformed { .. } => fail expected(name, "an RFC 3339 time, such as 2026-01-31T12:00:00Z, from 1678 to 2261") }
+            .Time(t.ns)
+        },
+    }
+}
+priv fn read_base64(s: [u8], name: str) -> Vec<u8> fails { lp.types.Error } {
+    std.enc.base64_decode_vec(s, .Standard) catch { std.Malformed { .. } => fail expected(name, "valid base64") }
+}
+/// Finite floats from an array of numbers, or from base64 of little-endian `f32`s.
+priv fn read_floats(n: std.json.DocNode, name: str) -> Vec<f32> fails { lp.types.Error } {
+    if n.as_str_bytes() is .Some(s) {
+        let raw = read_base64(s, name)?
+        if raw.len() % 4 != 0 { fail expected(name, "base64 of 4-byte floats") }
+        let out: Vec<f32> = Vec.with_capacity(raw.len() / 4)
+        for i in 0..raw.len() / 4 {
+            let bits = std.bytes.load_u32_le(raw, i * 4)
+            if bits & 0x7f80_0000 == 0x7f80_0000 { fail expected(name, "finite numbers") }
+            out.push(std.f32.from_bits(bits))
+        }
+        return out
+    }
+    if !n.is_array() { fail expected(name, "an array of numbers, or base64 of little-endian 32-bit floats") }
+    let out: Vec<f32> = Vec.with_capacity(n.len())
+    let it = n.elems()
+    while it.next(n) is .Some(e) {
+        let x = (e.as_f64() ?? fail expected(name, "an array of numbers")).to_f32()
+        if !x.is_finite() { fail expected(name, "numbers that fit in 32-bit floats") }
+        out.push(x)
+    }
+    out
+}
+priv fn read_sparse(n: std.json.DocNode, name: str) -> (Vec<u32>, Vec<f32>) fails { lp.types.Error } {
+    if !n.is_object() { fail expected(name, "an object with 'dims' and 'weights'") }
+    let list = need(n, "dims")?
+    if !list.is_array() { fail expected("'dims'", "an array") }
+    let dims: Vec<u32> = Vec.with_capacity(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(d) {
+        let x = d.as_u64() ?? fail expected("'dims'", "an array of 32-bit integers")
+        if x > std.u32.MAX.to_u64() { fail expected("'dims'", "an array of 32-bit integers") }
+        dims.push(x.to_u32())
+    }
+    let weights = read_floats(need(n, "weights")?, "'weights'")?
+    if weights.len() != dims.len() { fail invalid("'dims' and 'weights' must be the same length") }
+    (dims, weights)
+}
+
+priv fn write_value(mut w: std.json.Writer, v: lp.types.Value) {
+    match v {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .I64(x) => w.i64(x),
+        .F64(x) => w.f64(x),
+        .Time(ns) => w.str(std.time.format_rfc3339(std.time.Timestamp { ns })),
+        .Str(s) => w.str(s),
+        .Bytes(b) => w.str(std.enc.base64_str(b, .Standard)),
+        // Stored text was checked when it came in. If it is damaged, `null` keeps the reply well formed.
+        .Json(s) => w.raw(s) catch { std.json.Bad { .. } => w.null() },
+        .List(items) => { w.begin_array(); for x in items { write_value(mut w, x) }; w.end_array() },
+        .Vector(xs) => { w.begin_array(); for x in xs { w.f32(x) }; w.end_array() },
+        .Sparse { dims, weights } => {
+            w.begin_object()
+            w.key("dims"); w.begin_array(); for d in dims { w.u64(d.to_u64()) }; w.end_array()
+            w.key("weights"); w.begin_array(); for x in weights { w.f32(x) }; w.end_array()
+            w.end_object()
+        },
+    }
+}
+
+// Rows and batches
+
+/// A row in schema order from an object of field names. Absent fields are `Null`.
+priv fn read_row(n: std.json.DocNode, s: lp.types.Schema) -> Vec<lp.types.Value> fails { lp.types.Error } {
+    if !n.is_object() { fail expected("a row", "an object") }
+    let row: Vec<lp.types.Value> = Vec.with_capacity(s.fields.len())
+    for _i in 0..s.fields.len() { row.push(.Null) }
+    let it = n.fields()
+    // Clients send fields in the same order each time, so the next field is usually the next in the schema.
+    let hint: u64 = 0
+    while it.next(n) is .Some(f) {
+        let i = if hint < s.fields.len() && f.key_eq(s.fields[hint].name) { hint } else {
+            field_index(s.fields, f.key()) ?? fail .Invalid { why: "there is no field '${f.key_str()}'" }
+        }
+        if !(row[i] is .Null) { fail .Invalid { why: "a row has '${s.fields[i].name}' twice" } }
+        row[i] = read_value(f.value, s.fields[i].kind, s.fields[i].name)?
+        hint = i + 1
+    }
+    row
+}
+/// A key: one value, or an array with one value per key field.
+priv fn read_key(n: std.json.DocNode, s: lp.types.Schema) -> Vec<lp.types.Value> fails { lp.types.Error } {
+    let out: Vec<lp.types.Value> = Vec.with_capacity(s.key.len())
+    if !n.is_array() {
+        if s.key.len() != 1 { fail .Invalid { why: "a key here is an array of ${s.key.len()} values" } }
+        out.push(read_key_part(n, s, 0)?)
+        return out
+    }
+    if n.len() != s.key.len() { fail .Invalid { why: "a key here has ${s.key.len()} values, not ${n.len()}" } }
+    let it = n.elems()
+    while it.next(n) is .Some(e) { let part = read_key_part(e, s, out.len())?; out.push(part) }
+    out
+}
+priv fn read_key_part(n: std.json.DocNode, s: lp.types.Schema, i: u64) -> lp.types.Value fails { lp.types.Error } {
+    let f = lp.types.field_at(s, s.key[i]) ?? fail invalid("the schema's key names a missing field")
+    if n.is_null() { fail expected(s.fields[f].name, "a value, because it is part of the key") }
+    read_value(n, s.fields[f].kind, s.fields[f].name)?
+}
+
+/// `{"put": [row], "delete": [key]}`. Puts come first.
+pub fn read_batch(n: std.json.DocNode, s: lp.types.Schema) -> lp.types.Batch fails { lp.types.Error } {
+    only(n, "a write", ["put", "delete"])?
+    let writes: Vec<lp.types.Write> = []
+    if n.get("put") is .Some(list) {
+        if !list.is_array() { fail expected("'put'", "an array of rows") }
+        writes.reserve(list.len())
+        let it = list.elems()
+        while it.next(list) is .Some(r) { writes.push(.Put(read_row(r, s)?)) }
+    }
+    if n.get("delete") is .Some(list) {
+        if !list.is_array() { fail expected("'delete'", "an array of keys") }
+        writes.reserve(list.len())
+        let it = list.elems()
+        while it.next(list) is .Some(k) { writes.push(.Delete(read_key(k, s)?)) }
+    }
+    if writes.is_empty() { fail invalid("a write needs at least one of 'put' and 'delete'") }
+    lp.types.Batch { writes }
+}
+
+// Queries
+
+/// The member `key` as a filter, or `True` when it is absent.
+priv fn read_filter_of(n: std.json.DocNode, s: lp.types.Schema) -> lp.types.Filter fails { lp.types.Error } {
+    if n.get("filter") is .Some(f) { read_filter(f, s, 0)? } else { .True }
+}
+priv fn read_filter(n: std.json.DocNode, s: lp.types.Schema, depth: u32) -> lp.types.Filter fails { lp.types.Error } {
+    if !n.is_object() { fail expected("a filter", "an object") }
+    if depth == MAX_FILTER_DEPTH { fail .Invalid { why: "a filter nests at most $MAX_FILTER_DEPTH deep" } }
+    if n.get("and") is .Some(list) { only(n, "'and'", ["and"])?; return .And(read_filters(list, s, depth)?) }
+    if n.get("or") is .Some(list) { only(n, "'or'", ["or"])?; return .Or(read_filters(list, s, depth)?) }
+    if n.get("not") is .Some(one) { only(n, "'not'", ["not"])?; return .Not(std.Box.new(read_filter(one, s, depth + 1)?)) }
+    only(n, "a filter", ["field", "path", "op", "value"])?
+    let field = field_named(s.fields, need(n, "field")?, "'field'")?
+    let f = lp.types.field_at(s, field) ?? fail invalid("the filter names a missing field")
+    let kind = s.fields[f].kind
+    let path = if n.get("path") is .Some(p) {
+        if !(kind is .Json) { fail .Invalid { why: "'path' is only for json fields, and '${s.fields[f].name}' is not one" } }
+        text(p, "'path'")?
+    } else { "" }
+    let op = text(need(n, "op")?, "'op'")?
+    if op == "is_null" {
+        if n.get("value") is .Some(_) { fail invalid("'is_null' takes no 'value'") }
+        return .IsNull { field, path }
+    }
+    let value = need(n, "value")?
+    let cmp: lp.types.Cmp = match op {
+        "=" => .Eq, "!=" => .Ne, "<" => .Lt, "<=" => .Le, ">" => .Gt, ">=" => .Ge,
+        "in" => {
+            if !value.is_array() { fail expected("the value of 'in'", "an array") }
+            let values: Vec<lp.types.Value> = Vec.with_capacity(value.len())
+            let it = value.elems()
+            while it.next(value) is .Some(v) { values.push(read_operand(v, kind)?) }
+            return .In { field, path, values }
+        },
+        "contains" => {
+            let .List { of } = kind else { fail .Invalid { why: "'contains' needs a list field" } }
+            return .Contains { field, value: read_scalar(value, of, "the value")? }
+        },
+        "prefix" => return .Prefix { field, path, prefix: text(value, "the value of 'prefix'")? },
+        "match" => return .Match { field, words: text(value, "the value of 'match'")?, all: true },
+        "match_any" => return .Match { field, words: text(value, "the value of 'match_any'")?, all: false },
+        _ => fail .Invalid { why: "'$op' is not an operator. The operators are =, !=, <, <=, >, >=, in, contains, prefix, is_null, match and match_any" },
+    }
+    .Compare { field, path, op: cmp, value: read_operand(value, kind)? }
+}
+priv fn read_filters(list: std.json.DocNode, s: lp.types.Schema, depth: u32) -> Vec<lp.types.Filter> fails { lp.types.Error } {
+    if !list.is_array() { fail expected("'and' and 'or'", "arrays of filters") }
+    let out: Vec<lp.types.Filter> = Vec.with_capacity(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(one) { out.push(read_filter(one, s, depth + 1)?) }
+    out
+}
+/// The right side of a comparison. Inside JSON the value itself says its type.
+priv fn read_operand(n: std.json.DocNode, kind: lp.types.Kind) -> lp.types.Value fails { lp.types.Error } {
+    match kind {
+        .Json => {
+            if n.is_null() { return .Null }
+            if n.as_bool() is .Some(b) { return .Bool(b) }
+            if n.as_i64() is .Some(x) { return .I64(x) }
+            if n.as_f64() is .Some(x) { return .F64(x) }
+            .Str(n.as_str() ?? fail expected("the value", "a string, a number, true or false"))
+        },
+        // A whole number column can be compared with 2.5, and the engine compares by exact value.
+        .I64 => if n.as_i64() is .Some(x) { .I64(x) } else if n.is_null() { .Null } else { .F64(n.as_f64() ?? fail expected("the value", "a number")) },
+        .Bool | .F64 | .Time | .Str => read_value(n, kind, "the value")?,
+        .Bytes | .Sparse | .Vector { .. } | .List { .. } => fail invalid("this field can't be compared"),
+    }
+}
+
+/// Each is a search of its own.
+priv const MAX_RANKS: u64 = 16
+priv const DEFAULT_LIMIT: u32 = 10
+priv const DEFAULT_RECALL: f32 = 0.95
+
+pub fn read_query(n: std.json.DocNode, s: lp.types.Schema) -> lp.query.Query fails { lp.types.Error } {
+    only(n, "a query", ["near", "words", "sparse", "filter", "order", "limit", "fields", "after", "explain"])?
+    let rank: Vec<lp.query.Rank> = []
+    for kind in ["near", "words", "sparse"] {
+        let .Some(r) = n.get(kind) else { continue }
+        if r.is_array() {
+            if r.len() == 0 { fail expected("'$kind'", "at least one ranking") }
+            let it = r.elems()
+            while it.next(r) is .Some(one) { rank.push(read_rank(kind, one, s)?) }
+        } else { rank.push(read_rank(kind, r, s)?) }
+    }
+    if rank.len() > MAX_RANKS { fail .Invalid { why: "a query joins at most $MAX_RANKS rankings" } }
+    let order: Option<lp.query.Order> = if n.get("order") is .Some(o) {
+        if o.is_object() {
+            only(o, "'order'", ["field", "desc"])?
+            let desc = if o.get("desc") is .Some(d) { d.as_bool() ?? fail expected("'desc'", "true or false") } else { false }
+            .Some(lp.query.Order { field: field_named(s.fields, need(o, "field")?, "'field'")?, desc })
+        } else { .Some(lp.query.Order { field: field_named(s.fields, o, "'order'")?, desc: false }) }
+    } else { .None }
+    let limit = if n.get("limit") is .Some(l) {
+        let x = l.as_u64() ?? fail expected("'limit'", "a whole number")
+        if x > std.u32.MAX.to_u64() { fail expected("'limit'", "a 32-bit number") }
+        x.to_u32()
+    } else { DEFAULT_LIMIT }
+    let after: Option<Vec<u8>> = if n.get("after") is .Some(a) {
+        .Some(read_base64(a.as_str_bytes() ?? fail expected("'after'", "the 'next' of an earlier reply"), "'after'")?)
+    } else { .None }
+    let explain = if n.get("explain") is .Some(e) { e.as_bool() ?? fail expected("'explain'", "true or false") } else { false }
+    lp.query.Query { rank, filter: read_filter_of(n, s)?, order, limit, fields: read_fields(n, s)?, after, explain }
+}
+priv fn read_rank(kind: str, n: std.json.DocNode, s: lp.types.Schema) -> lp.query.Rank fails { lp.types.Error } {
+    if !n.is_object() { fail expected("'$kind'", "an object") }
+    let field = field_named(s.fields, need(n, "field")?, "'field'")?
+    match kind {
+        "near" => {
+            only(n, "'near'", ["field", "vector", "recall"])?
+            let recall = if n.get("recall") is .Some(r) { (r.as_f64() ?? fail expected("'recall'", "a number")).to_f32() } else { DEFAULT_RECALL }
+            .Near { field, vector: read_floats(need(n, "vector")?, "'vector'")?, recall }
+        },
+        "words" => {
+            only(n, "'words'", ["field", "text"])?
+            .Words { field, words: text(need(n, "text")?, "'text'")? }
+        },
+        _ => {
+            only(n, "'sparse'", ["field", "dims", "weights"])?
+            let (dims, weights) = read_sparse(n, "'sparse'")?
+            .Sparse { field, dims, weights }
+        },
+    }
+}
+/// The fields to return. By default all but dense and sparse vectors, which are large and rarely wanted back.
+priv fn read_fields(n: std.json.DocNode, s: lp.types.Schema) -> Vec<lp.types.FieldId> fails { lp.types.Error } {
+    let .Some(list) = n.get("fields") else {
+        return [f.id for f in s.fields if !(f.kind is .Vector { .. } | .Sparse)]
+    }
+    if !list.is_array() { fail expected("'fields'", "an array of field names") }
+    let out: Vec<lp.types.FieldId> = Vec.with_capacity(list.len())
+    let it = list.elems()
+    while it.next(list) is .Some(f) {
+        let id = field_named(s.fields, f, "'fields'")?
+        // Otherwise a short request could ask for a large value a million times.
+        if out.contains(id) { fail expected("'fields'", "field names without repeats") }
+        out.push(id)
+    }
+    out
+}
+
+pub fn write_row(mut w: std.json.Writer, s: lp.types.Schema, fields: [lp.types.FieldId], values: [lp.types.Value]) {
+    w.begin_object()
+    for i in 0..std.num.min(fields.len, values.len) {
+        if lp.types.field_at(s, fields[i]) is .Some(f) { w.key(s.fields[f].name); write_value(mut w, values[i]) }
+    }
+    w.end_object()
+}
+pub fn write_page(mut w: std.json.Writer, s: lp.types.Schema, q: lp.query.Query, p: lp.query.Page) {
+    w.begin_object()
+    w.key("rows")
+    w.begin_array()
+    for r in p.rows {
+        w.begin_object()
+        if !q.rank.is_empty() { w.field_f32("score", r.score + 0.0) } // Adding zero turns -0 into 0.
+        w.key("row")
+        write_row(mut w, s, q.fields, r.values)
+        w.end_object()
+    }
+    w.end_array()
+    if p.next is .Some(c) { w.field_str("next", std.enc.base64_str(c, .Standard)) }
+    if p.explain is .Some(e) {
+        w.key("explain")
+        w.begin_object()
+        w.field_str("access", match e.access {
+            .Probe => "probe", .Postings => "postings", .ScoreMatches => "score_matches",
+            .IndexOrder => "index_order", .KeyOrder => "key_order", .SortMatches => "sort_matches",
+        })
+        w.field_u64("matches_low", e.matches_low); w.field_u64("matches_high", e.matches_high); w.field_u64("matches", e.matches)
+        w.field_u64("clusters", e.clusters); w.field_u64("codes", e.codes); w.field_u64("refined", e.refined); w.field_u64("exact", e.exact)
+        w.field_u64("bytes_read", e.bytes_read); w.field_u64("reads", e.reads); w.field_u64("micros", e.micros)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// `{"key", "fields"}`
+pub fn read_get(n: std.json.DocNode, s: lp.types.Schema) -> (Vec<lp.types.Value>, Vec<lp.types.FieldId>) fails { lp.types.Error } {
+    only(n, "a get", ["key", "fields"])?
+    (read_key(need(n, "key")?, s)?, read_fields(n, s)?)
+}
+/// `{"filter"}`, which may be absent to count every row.
+pub fn read_count(n: std.json.DocNode, s: lp.types.Schema) -> lp.types.Filter fails { lp.types.Error } {
+    only(n, "a count", ["filter"])?
+    read_filter_of(n, s)?
+}

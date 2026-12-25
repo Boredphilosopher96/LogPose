@@ -1,0 +1,54 @@
+/// The `logpose` program. Everything but starting the server goes over HTTP, so any client will do.
+namespace lp.main
+
+/// Serve the collections in a directory over HTTP until interrupted.
+@derive(cli.Command)
+@cli.Command(name: "logpose")
+priv struct Args {
+    @cli.Command(help: "Directory that holds the data. Created if missing", default: "logpose-data")
+    dir: str,
+    @cli.Command(help: "Port to listen on", default: "7700")
+    port: u16,
+    @cli.Command(help: "Accept connections from other machines. There is no authentication yet")
+    public: bool,
+    @cli.Command(help: "Memory for rows, keys and indexes, in MiB", default: "4096")
+    memory: u64,
+}
+
+/// How many threads may wait for the disk at once: the workers of two reactors and the background tasks.
+priv const LANES: u32 = 72
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Fs } {
+    let args = cli.parse<Args>(std.os.args()) catch { e => return cli.report(e) }
+    // Before any thread starts, so that every thread leaves the signals to this one.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => { std.sys.Stdio.eprintln("logpose: $e"); return 1 } }
+    defer signals.close() ?? ()
+    provide { std.tasks.PoolTasks, lp.disk_os.Sys, lp.kern.LlvmPrefetch } {
+        try { provide { lp.disk_os.Os(LANES), lp.kern.Prefetch } { run(args, signals)? } } catch { e => { std.sys.Stdio.eprintln("logpose: $e"); 1 } }
+    }
+}
+/// Returns the exit status.
+priv fn run(args: Args, signals: std.sys.SignalWatcher) -> u8
+    needs { lp.disk.Disk, lp.kern.Ahead, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { lp.types.Error }
+{
+    if args.memory < 64 { std.sys.Stdio.eprintln("logpose: --memory has to be at least 64"); return 1 }
+    let (found, log) = lp.engine.open(args.dir, lp.engine.Options { memory: args.memory.saturating_mul(1_048_576) })?
+    let stop = std.sync.Atomic.new(false)
+    provide { lp.wal.Log.Grouped(move log), lp.engine.Engine.Live(move found) } {
+        scope {
+            let work = fork { tend_all(stop) }
+            defer std.tasks.Task.join_ok(move work)
+            defer stop.store(true, .Release)
+            try { lp.server.serve(if args.public { http.ANY_ADDR } else { http.LOOPBACK }, args.port, signals)?; 0 } catch { e => { std.sys.Stdio.eprintln("logpose: $e"); 1 } }
+        }
+    }
+}
+
+priv fn tend_all(stop: std.sync.Atomic<bool>) needs { lp.engine.Upkeep, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } { let _ = std.tasks.run_workers(5) { i => tend(i == 0, stop) } }
+/// One task guards, three merge, and one more keeps merges going while another measures vectors.
+priv fn tend(guards: bool, stop: std.sync.Atomic<bool>) needs { lp.engine.Upkeep, std.sys.Clock, std.sys.Stdio } {
+    while !stop.load(.Acquire) {
+        let busy = try { if guards { lp.engine.Upkeep.guard()? } else { lp.engine.Upkeep.merge()? } } catch { e => { std.sys.Stdio.eprintln("logpose: background work failed: $e"); std.sys.Clock.sleep(std.time.seconds(1)); false } }
+        if !busy { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+}

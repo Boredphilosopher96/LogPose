@@ -1,0 +1,108 @@
+/// Every route over the model engine, with no socket: the requests go straight to `Api`.
+namespace lp.server
+
+priv const SCHEMA: str = """
+{"key":["id"],"fields":[
+ {"name":"id","type":"int"},
+ {"name":"city","type":"string"},
+ {"name":"price","type":"float"},
+ {"name":"day","type":"time"},
+ {"name":"tags","type":"list","of":"string"},
+ {"name":"doc","type":"json"},
+ {"name":"pic","type":"bytes"},
+ {"name":"v","type":"vector","dim":2,"metric":"l2"},
+ {"name":"s","type":"sparse"}]}
+"""
+priv const ROWS: str = """
+{"put":[
+ {"id":1,"city":"Oslo","price":1.5,"day":"2025-01-02T03:04:05Z","tags":["a","b"],"doc":{"x":{"y":7}},"pic":"AQI=","v":[0,0],"s":{"dims":[3,9],"weights":[1,2]}},
+ {"id":2,"city":"Rome","price":2.5,"v":[3,4]},
+ {"id":3,"city":"Oslo","price":9,"v":"AACAPwAAAAA="}]}
+"""
+
+priv fn roll(mut s: u64, n: u64) -> u64 { s = std.hash.mix64(s); s % n }
+priv fn call(method: str, path: str, body: str) -> (u16, str) needs { http.Exchange, http.SseHub, http.PipeLane } {
+    let q = match method { "GET" => http.TestReq.get(path), "PUT" => http.TestReq.put(path), "DELETE" => http.TestReq.delete(path), _ => http.TestReq.post(path) }
+    let r = http.call_exchange(if body.is_empty() { q } else { q.body_text(body) })
+    (r.status, r.body_text() ?? "not text")
+}
+priv fn expect(method: str, path: str, body: str, status: u16, reply: str) needs { http.Exchange, http.SseHub, http.PipeLane } {
+    let got = call(method, path, body)
+    if got.0 != status || got.1 != reply { dbg("$path $body: ${got.0} ${got.1}") }
+    assert "$method $path $body: ${got.0} ${got.1}" == "$method $path $body: $status $reply"
+}
+priv fn expect_code(method: str, path: str, body: str, status: u16, code: str) needs { http.Exchange, http.SseHub, http.PipeLane } {
+    let got = call(method, path, body)
+    let want = "$status {\"error\":{\"code\":\"$code\","
+    let all = "${got.0} ${got.1}"
+    if !all.starts_with(want) { dbg("$path $body: $all") }
+    assert "$method $path $body: ${all[..std.num.min(want.len(), all.len())]}" == "$method $path $body: $want"
+}
+
+test "rows go in, and come back by key, filter and distance" {
+    provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api } {
+        expect("GET", "/health", "", 200, "{\"status\":\"ok\"}")
+        expect("GET", "/v1/collections", "", 200, "{\"collections\":[]}")
+        expect("PUT", "/v1/collections/shop", SCHEMA, 201, "{\"created\":\"shop\"}")
+        expect("GET", "/v1/collections", "", 200, "{\"collections\":[\"shop\"]}")
+        let about = call("GET", "/v1/collections/shop", "")
+        assert about.0 == 200 && about.1.contains("{\"name\":\"v\",\"type\":\"vector\",\"dim\":2")
+        expect("POST", "/v1/collections/shop/write", ROWS, 200, "{}")
+        expect("POST", "/v1/collections/shop/get", "{\"key\":[1],\"fields\":[\"id\",\"city\",\"price\",\"day\",\"tags\",\"doc\",\"pic\",\"v\",\"s\"]}", 200, "{\"row\":{\"id\":1,\"city\":\"Oslo\",\"price\":1.5,\"day\":\"2025-01-02T03:04:05Z\",\"tags\":[\"a\",\"b\"],\"doc\":{\"x\":{\"y\":7}},\"pic\":\"AQI=\",\"v\":[0.0,0.0],\"s\":{\"dims\":[3,9],\"weights\":[1.0,2.0]}}}")
+        expect("POST", "/v1/collections/shop/get", "{\"key\":[2],\"fields\":[\"price\",\"tags\"]}", 200, "{\"row\":{\"price\":2.5,\"tags\":null}}")
+        expect("POST", "/v1/collections/shop/count", "{}", 200, "{\"count\":3}")
+        expect("POST", "/v1/collections/shop/count", "{\"filter\":{\"field\":\"city\",\"op\":\"=\",\"value\":\"Oslo\"}}", 200, "{\"count\":2}")
+        expect("POST", "/v1/collections/shop/count", "{\"filter\":{\"field\":\"doc\",\"path\":\"x.y\",\"op\":\">\",\"value\":6}}", 200, "{\"count\":1}")
+        expect("POST", "/v1/collections/shop/query", "{\"near\":{\"field\":\"v\",\"vector\":[1,0]},\"filter\":{\"field\":\"city\",\"op\":\"=\",\"value\":\"Oslo\"},\"fields\":[\"id\"]}", 200,
+            "{\"rows\":[{\"score\":0.0,\"row\":{\"id\":3}},{\"score\":-1.0,\"row\":{\"id\":1}}]}")
+        expect("POST", "/v1/collections/shop/write", "{\"delete\":[[1]]}", 200, "{}")
+        expect_code("POST", "/v1/collections/shop/get", "{\"key\":[1]}", 404, "not_found")
+        expect("DELETE", "/v1/collections/shop", "", 200, "{\"dropped\":\"shop\"}")
+        expect_code("GET", "/v1/collections/shop", "", 404, "not_found")
+    }
+}
+
+test "pages follow each other until the last row" {
+    provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api } {
+        let _ = call("PUT", "/v1/collections/shop", SCHEMA)
+        let _ = call("POST", "/v1/collections/shop/write", ROWS)
+        let first = call("POST", "/v1/collections/shop/query", "{\"order\":\"price\",\"limit\":2,\"fields\":[\"id\"]}")
+        assert first.0 == 200
+        let doc = std.json.Doc.parse(first.1)?
+        let next = std.text.from_utf8((doc.root().get("next") ?? doc.root()).raw_bytes().to_vec())?
+        let last = call("POST", "/v1/collections/shop/query", "{\"order\":\"price\",\"limit\":2,\"fields\":[\"id\"],\"after\":$next}")
+        assert last.0 == 200 && last.1.contains("{\"id\":3}") && !last.1.contains("next")
+    }
+}
+
+test "bad requests say what is wrong and change nothing" {
+    provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api } {
+        let _ = call("PUT", "/v1/collections/shop", SCHEMA)
+        expect_code("PUT", "/v1/collections/shop", SCHEMA, 400, "invalid")
+        expect_code("PUT", "/v1/collections/x", "{\"key\":[\"a\"],\"fields\":[]}", 400, "invalid")
+        expect_code("PUT", "/v1/collections/x", "{\"key\":[\"a\"],\"fields\":[{\"name\":\"a\",\"type\":\"int\"},{\"name\":\"v\",\"type\":\"vector\",\"dim\":16385,\"metric\":\"l2\"}]}", 400, "invalid")
+        expect_code("POST", "/v1/nothing", "", 404, "not_found")
+        expect_code("POST", "/health", "", 405, "method_not_allowed")
+        let write = "/v1/collections/shop/write"
+        let query = "/v1/collections/shop/query"
+        for bad in ["", "[]", "{", "{\"puts\":[]}", "{\"put\":[{\"id\":1,\"nope\":2}]}", "{\"put\":[{\"id\":\"1\"}]}", "{\"put\":[{\"city\":\"x\"}]}",
+            "{\"put\":[{\"id\":1.5}]}", "{\"put\":[{\"id\":1,\"v\":[1]}]}", "{\"put\":[{\"id\":1,\"v\":\"AAAA\"}]}", "{\"put\":[{\"id\":1,\"day\":\"soon\"}]}",
+            "{\"put\":[{\"id\":4}, {\"id\":null}]}", "{\"put\":[{\"id\":9223372036854775808}]}"] { expect_code("POST", write, bad, 400, "invalid") }
+        for bad in ["{\"limits\":1}", "{\"limit\":-1}", "{\"limit\":0}", "{\"near\":[]}", "{\"near\":{\"field\":\"city\",\"vector\":[1,2]}}", "{\"near\":{\"field\":\"v\",\"vector\":[1]}}",
+            "{\"filter\":{\"field\":\"city\",\"op\":\"~\",\"value\":1}}", "{\"filter\":{\"field\":\"city\",\"op\":\"=\",\"value\":1}}", "{\"order\":\"nope\"}"] { expect_code("POST", query, bad, 400, "invalid") }
+        expect("POST", "/v1/collections/shop/count", "{}", 200, "{\"count\":0}")
+    }
+}
+
+test "no damaged body stops the server" (seed: u64) {
+    provide { lp.engine.Engine.Model, http.SseHub.None, http.PipeLane.None, Api } {
+        let _ = call("PUT", "/v1/collections/shop", SCHEMA)
+        let s = std.hash.mix64(seed + 1)
+        for _i in 0u64..200 {
+            let bytes = std.bytes.of_str(ROWS)
+            for _j in 0u64..1 + roll(mut s, 3) { bytes[roll(mut s, bytes.len())] = roll(mut s, 128).to_u8() }
+            let res = http.call_exchange(http.TestReq.post("/v1/collections/shop/write").body_bytes(bytes))
+            assert res.status == 200 || res.status == 400
+        }
+    }
+}

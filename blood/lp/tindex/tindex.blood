@@ -1,39 +1,482 @@
-/// Term to (row, impact) postings, for ranking by words (BM25) and by sparse vectors. Rows are cut into
-/// blocks, and every term keeps its largest impact per block. A search visits blocks from the
-/// highest possible score down and stops when no block can still enter the top k, so results are exact.
-/// Because rows are stored in cluster order, similar rows share blocks and the bounds are tight.
+/// Term to (row, weight) postings, for ranking by words (BM25) and by sparse vectors.
+///
+/// Rows are cut into blocks of 64, and 64 blocks make a group. A term keeps one byte per block it
+/// occurs in, from which a query computes the most that term can add to a row there. A search adds
+/// these bounds up, visits blocks from the highest bound down, and stops when no block can still
+/// enter the top k. Inside a block it does the same with terms: once the terms left cannot lift an
+/// unseen row into the top k, they are looked up only for the rows still in the race. Most blocks
+/// have none left after one or two terms.
+///
+/// Results are exact to the bit, by two rules:
+/// 1. A row's score adds its terms in one fixed order, highest weight first. Rounded addition is
+///    monotone, so adding bounds in that order gives at least the score.
+/// 2. `Rule.gain` is built from monotone steps only, so a bound computed from a block's highest count and
+///    shortest row is at least the gain of every row in it.
+///
+/// | Section | Bytes |
+/// | --- | --- |
+/// | Header | 160: magic, rows, words, terms, flags, directory place, 32 row lengths that cut the range evenly |
+/// | Row lengths | 4 per row, for words only |
+/// | Terms, sorted | see `Found` |
+/// | Directory | bucket starts, then 12 per term: hash, place; a bucket holds about 4 terms |
+/// | Padding | 64, so a wide load never passes the end |
 namespace lp.tindex
-
-/// Splits text into terms: Unicode words, case folded. The same function serves writes and queries.
-pub fn words(text: str) -> Vec<str> { [text.clone()] }
-
-/// One term of one row. For words, `weight` is how often the term occurs; for sparse vectors, its weight.
-pub struct Posting { pub term: Vec<u8>, pub row: u32, pub weight: f32 }
-/// Appends an index section. Postings are sorted by term, then row. `lengths[row]` is the row's word
-/// count, and is empty for a sparse vector.
-pub fn build(postings: [Posting], lengths: [u32], unit_rows: u32, mut out: std.bytes.Bytes) {
-    let _ = postings.len; let _ = lengths.len; out.push_u32_le(unit_rows)
-}
 
 /// What BM25 needs from a unit. A query adds these over all units first, so a row's score does not
 /// depend on which unit holds it. Dead rows count until a merge drops them.
 @derive(Copy, Show) pub struct Totals { pub rows: u64, pub words: u64 }
-pub fn totals(index: [u8]) -> Totals { let _ = index.len; Totals { rows: 0, words: 0 } }
+pub fn totals(index: [u8]) -> Totals fails { lp.types.Error } {
+    let h = open(index)?
+    let words = std.bytes.load_u64_le(index, 8)
+    if words > h.rows.to_u64() * std.u32.MAX.to_u64() { fail corrupt("word total") }
+    Totals { rows: h.rows.to_u64(), words }
+}
 /// How many rows of the unit hold `term`.
-pub fn holders(index: [u8], term: [u8]) -> u32 { let _ = index.len; let _ = term.len; 0 }
+pub fn holders(index: [u8], term: [u8]) -> u32 fails { lp.types.Error } {
+    if find(index, open(index)?, term)? is .Some(f) { f.rows } else { 0 }
+}
 
-/// A query term with its final weight: the inverse frequency for words, the query weight for sparse.
+/// A query term with its final weight, which is never negative: the inverse frequency for words, the query
+/// weight for sparse.
 pub struct Term { pub term: Vec<u8>, pub weight: f32 }
 /// `Bm25` divides by the row's length relative to `mean_words`; `Dot` uses stored weights as they are.
+/// A term adds `weight * (k1 + 1) * n / (n + k1 * (1 - b + b * length / mean_words))`, or `weight * stored`.
 @derive(Copy, Show) pub enum Scoring { Bm25 { k1: f32, b: f32, mean_words: f32 }, Dot }
 
-/// Offers the best rows that are in `keep`. A hit's `dist` is the negated score, so smaller is better
-/// here as everywhere else. Returns how many rows it scored.
-pub fn search(index: [u8], terms: [Term], how: Scoring, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK) -> u64 fails { lp.types.Error } {
-    let _ = index.len; let _ = terms.len; let _ = how is .Dot; let _ = lp.rowset.RowSet.rows(keep)
-    let _ = slot; let _ = lp.quant.TopK.bound(top); fail .Invalid { why: "todo" }
+/// The memory a search needs. Reused, it stops allocating once it has seen the largest unit and query.
+pub struct Scratch {
+    priv terms: Vec<Found>,
+    /// 256 bounds per term, by code.
+    priv bounds: Vec<f32>,
+    /// Per term and group: the first entry in the high half, one more than its place in `groups` in the low half. 0 if absent.
+    priv places: Vec<u64>,
+    /// The highest score each block allows.
+    priv most: Vec<f32>,
+    priv order: Vec<u32>, priv sorted: Vec<u32>,
 }
+pub fn Scratch.new() -> Scratch {
+    Scratch { terms: [], bounds: [], places: [], most: [], order: [], sorted: [] }
+}
+
+/// Offers the best rows that are in `keep` and hold at least one term. A hit's `dist` is the negated
+/// score, so smaller is better here as everywhere else. Returns how many rows it scored.
+pub fn search(index: [u8], terms: [Term], how: Scoring, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK, mut s: Scratch) -> u64 fails { lp.types.Error } {
+    let h = open(index)?
+    if keep.rows() != h.rows { fail .Invalid { why: "the row set is for another unit" } }
+    if h.rows == 0 { return 0 }
+    let rule = Rule.new(h, how)?
+    s.terms.clear()
+    for i in 0..terms.len {
+        if !(terms[i].weight >= 0.0 && terms[i].weight.is_finite()) { fail .Invalid { why: "a query weight is negative or not finite" } }
+        if find(index, h, terms[i].term)? is .Some(found) {
+            // A place by weight, then term, so every unit adds in the same order.
+            let f = found
+            f.weight = terms[i].weight * rule.lift
+            f.asked = i.to_u32()
+            s.terms.push(f)
+            let at = s.terms.len() - 1
+            while at > 0 && before(terms, f, s.terms[at - 1]) {
+                s.terms[at] = s.terms[at - 1]
+                at -= 1
+            }
+            s.terms[at] = f
+        }
+    }
+    if s.terms.is_empty() { return 0 }
+    let peak = bound_blocks(index, h, rule, mut s)?
+    // Take the blocks in rounds, highest bounds first. After the first round `top` is close to its
+    // final state, so the later ones find few blocks worth sorting.
+    let steps = count_steps(peak, s)
+    let scored: u64 = 0
+    let under = std.f32.INFINITY
+    let limit: u64 = 128
+    let step = STEPS
+    while step > 0 {
+        let blocks: u64 = 0
+        while step > 0 && blocks < limit {
+            step -= 1
+            blocks += steps[step]
+        }
+        let from = if step == 0 { 0.0 } else { peak * (step.to_f32() / STEPS.to_f32()) }
+        let floor = 0.0 - top.bound()
+        gather(std.num.max(from, floor), under, peak, mut s)
+        for i in 0..s.order.len() { scored += visit(index, h, rule, s.order[i], keep, slot, mut top, s)? }
+        if 0.0 - top.bound() > from { break }
+        under = from
+        limit *= 8
+    }
+    scored
+}
+
 /// ORs the rows holding any of `terms` into `out`, or only those holding every one when `all`.
+/// Weights are not used. No terms select no rows.
 pub fn select(index: [u8], terms: [Term], all: bool, mut out: lp.rowset.RowSet) fails { lp.types.Error } {
-    let _ = index.len; let _ = terms.len; let _ = all; let _ = lp.rowset.RowSet.rows(out); fail .Invalid { why: "todo" }
+    let h = open(index)?
+    if out.rows() != h.rows { fail .Invalid { why: "the row set is for another unit" } }
+    if !all || terms.len == 1 {
+        for i in 0..terms.len { if find(index, h, terms[i].term)? is .Some(f) { each_entry(index, h, f) { first, e => out.or_bits(first.to_u32(), e.rows) }? } }
+        return
+    }
+    if terms.len == 0 { return }
+    let both = lp.rowset.RowSet.full(h.rows)
+    let one = lp.rowset.RowSet.empty(h.rows)
+    for i in 0..terms.len {
+        let .Some(f) = find(index, h, terms[i].term)? else { return }
+        one.clear()
+        each_entry(index, h, f) { first, e => one.or_bits(first.to_u32(), e.rows) }?
+        both.and_with(one)
+    }
+    out.or_with(both)
+}
+
+priv const MAGIC: u32 = 0x3154_504c
+priv const HEADER: u64 = 160
+priv const PAD: u64 = 64
+priv const EDGES: u64 = 32
+priv const BLOCK: u64 = 64
+priv const GROUP: u64 = 64
+priv const STEPS: u64 = 256
+/// The term's length, holders, groups, entries, bytes of postings and scale, before its bytes.
+priv const TERM_HEAD: u64 = 22
+
+/// The header, checked. Every place it names leaves `PAD` bytes after it.
+@derive(Copy) priv struct Head { rows: u32, terms: u32, words: bool, bits: u32, dir: u64, end: u64 }
+
+priv fn corrupt(what: str) -> lp.types.Error { .Corrupt { at: "scored index: $what" } }
+
+priv fn open(index: [u8]) -> Head fails { lp.types.Error } {
+    if index.len < HEADER + PAD || std.bytes.load_u32_le(index, 0) != MAGIC { fail corrupt("header") }
+    let h = Head {
+        rows: std.bytes.load_u32_le(index, 4), terms: std.bytes.load_u32_le(index, 16),
+        words: index[20] == 0, bits: index[21].to_u32(),
+        dir: std.bytes.load_u64_le(index, 24), end: index.len - PAD,
+    }
+    if index[20] > 1 || h.bits > 32 || h.dir > h.end || h.dir < terms_at(h) { fail corrupt("header") }
+    if h.end - h.dir != ((1u64 << h.bits.to_u64()) + 1) * 4 + h.terms.to_u64() * 12 { fail corrupt("directory size") }
+    h
+}
+@inline priv fn terms_at(h: Head) -> u64 { HEADER + (if h.words { h.rows.to_u64() * 4 } else { 0 }) }
+@inline priv fn Head.blocks(h: Head) -> u64 { (h.rows.to_u64() + BLOCK - 1) / BLOCK }
+@inline priv fn Head.groups(h: Head) -> u64 { (h.blocks() + GROUP - 1) / GROUP }
+@inline priv fn word_count(index: [u8], row: u64) -> f32 { std.bytes.load_u32_le(index, HEADER + row * 4).to_f32() }
+
+/// A term's section. After its bytes come four arrays:
+///
+/// - `groups`, 8 bytes each: bits 0 to 17 group, 18 to 23 entries less one, 24 to 62 where its postings
+///   start, 63 whether they are wide.
+/// - `ids`, 1 byte per entry: the block within its group.
+/// - `counts`, 1 byte per entry: the block's postings less one.
+/// - `codes`, 1 byte per entry: the bound. For words, 3 bits of highest count and 5 of shortest row;
+///   for sparse vectors, a multiple of `scale`.
+///
+/// Then the postings: per block, which rows (their places in the block when there are at most 8, otherwise
+/// a 64-bit map), then a weight for each: 1 byte when all of the group are whole and fit, otherwise an f32.
+@derive(Copy) priv struct Found {
+    weight: f32, asked: u32, rows: u32, group_count: u32, entries: u64, bytes: u64, scale: f32,
+    groups: u64, ids: u64, counts: u64, codes: u64, posts: u64,
+}
+
+priv fn find(index: [u8], h: Head, term: [u8]) -> Option<Found> fails { lp.types.Error } {
+    let hash = std.hash.wyhash(term, 0)
+    let bucket = bucket_of(hash, h.bits)
+    let from = std.bytes.load_u32_le(index, h.dir + bucket * 4)
+    let to = std.bytes.load_u32_le(index, h.dir + bucket * 4 + 4)
+    if from > to || to > h.terms { fail corrupt("directory") }
+    let base = h.dir + ((1u64 << h.bits.to_u64()) + 1) * 4
+    for i in from..to {
+        let at = base + i.to_u64() * 12
+        if std.bytes.load_u32_le(index, at) == low_half(hash) {
+            let place = std.bytes.load_u64_le(index, at + 4)
+            if std.bytes.eq(term_at(index, h, place)?, term) { return .Some(read_term(index, h, place, term.len)?) }
+        }
+    }
+    .None
+}
+/// The bytes of the term whose section starts at `place`.
+priv fn term_at(index: [u8], h: Head, place: u64) -> [u8] from { index } fails { lp.types.Error } {
+    if place >= h.dir || h.dir - place < TERM_HEAD { fail corrupt("term place") }
+    let len = std.bytes.load_u16_le(index, place).to_u64()
+    if h.dir - place - TERM_HEAD < len { fail corrupt("term") }
+    index[place + TERM_HEAD..place + TERM_HEAD + len]
+}
+
+@inline priv fn bucket_of(hash: u64, bits: u32) -> u64 { if bits == 0 { 0 } else { hash >> (64 - bits).to_u64() } }
+@inline priv fn low_half(hash: u64) -> u32 { (hash & 0xffff_ffffu64).to_u32() }
+
+priv fn read_term(index: [u8], h: Head, place: u64, len: u64) -> Found fails { lp.types.Error } {
+    let group_count = std.bytes.load_u32_le(index, place + 6)
+    let entries = std.bytes.load_u32_le(index, place + 10).to_u64()
+    let bytes = std.bytes.load_u32_le(index, place + 14).to_u64()
+    let groups = place + TERM_HEAD + len
+    // Each is below 2^32, so this cannot overflow.
+    if h.dir - groups < group_count.to_u64() * 8 + entries * 3 + bytes || group_count.to_u64() > h.groups() { fail corrupt("term size") }
+    let scale = std.f32.from_bits(std.bytes.load_u32_le(index, place + 18))
+    if !(scale >= 0.0 && scale.is_finite()) { fail corrupt("scale") }
+    let ids = groups + group_count.to_u64() * 8
+    Found {
+        weight: 0.0, asked: 0, rows: std.bytes.load_u32_le(index, place + 2), group_count, entries, bytes,
+        scale, groups, ids, counts: ids + entries, codes: ids + entries * 2, posts: ids + entries * 3,
+    }
+}
+
+/// One record of `groups`.
+@derive(Copy) priv struct Group { id: u64, entries: u64, posts: u64, wide: bool }
+@inline priv fn read_group(index: [u8], f: Found, i: u64) -> Group {
+    let w = std.bytes.load_u64_le(index, f.groups + i * 8)
+    Group { id: w & 0x3ffff, entries: ((w >> 18) & 63) + 1, posts: (w >> 24) & 0x7f_ffff_ffff, wide: w >> 63 == 1 }
+}
+
+/// How one term adds to a score.
+@derive(Copy) priv struct Rule { words: bool, lift: f32, flat: f32, slope: f32 }
+priv fn Rule.new(h: Head, how: Scoring) -> Rule fails { lp.types.Error } {
+    match how {
+        .Dot => {
+            if h.words { fail .Invalid { why: "an index of words is ranked by Bm25" } }
+            Rule { words: false, lift: 1.0, flat: 0.0, slope: 0.0 }
+        },
+        .Bm25 { k1, b, mean_words } => {
+            if !h.words { fail .Invalid { why: "an index of sparse vectors is ranked by Dot" } }
+            if !(k1 >= 0.0 && k1.is_finite() && b >= 0.0 && b <= 1.0 && mean_words > 0.0) { fail .Invalid { why: "bad Bm25 settings" } }
+            Rule { words: true, lift: k1 + 1.0, flat: k1 * (1.0 - b), slope: k1 * b / mean_words }
+        },
+    }
+}
+/// What `n` occurrences in a row of `words` words add; `per` is `1 / n`. Each step rounds a monotone
+/// function, so this never falls when `n` grows or `words` shrinks.
+@inline(always) priv fn Rule.gain(r: Rule, weight: f32, per: f32, words: f32) -> f32 { weight / (1.0 + (r.flat + r.slope * words) * per) }
+
+/// `1 / n` for the counts that fit a byte.
+priv const PER: [f32; 256] = per_table()
+priv fn per_table() -> [f32; 256] {
+    let t: [f32; 256] = [0.0; 256]
+    for n in 1u64..256 { t[n] = 1.0 / n.to_f32() }
+    t
+}
+/// The highest count each of the first 7 steps of a word code covers. The last step covers all.
+priv const COUNT_STEPS: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 6.0, 10.0, 255.0]
+
+/// Whether `a` is added before `b`.
+priv fn before(terms: [Term], a: Found, b: Found) -> bool {
+    if a.weight != b.weight { return a.weight > b.weight }
+    std.slice.cmp(terms[a.asked.to_u64()].term, terms[b.asked.to_u64()].term) == .Less
+}
+
+/// Fills `bounds`, `places` and `most`, and returns the highest of `most`.
+priv fn bound_blocks(index: [u8], h: Head, r: Rule, mut s: Scratch) -> f32 fails { lp.types.Error } {
+    let groups = h.groups()
+    refill(mut s.most, groups * GROUP, 0.0)
+    refill(mut s.places, groups * s.terms.len(), 0u64)
+    s.bounds.clear()
+    for t in 0..s.terms.len() {
+        let f = s.terms[t]
+        for code in 0..256u64 { s.bounds.push(most_of(index, r, f, code)) }
+        let bounds = s.bounds.view_of()[t * 256..t * 256 + 256]
+        let ids = index[f.ids..f.ids + f.entries]
+        let codes = index[f.codes..f.codes + f.entries]
+        let entry: u64 = 0
+        let next: u64 = 0
+        for i in 0..f.group_count.to_u64() {
+            let g = read_group(index, f, i)
+            if g.id < next || g.id >= groups || g.entries > f.entries - entry { fail corrupt("group order") }
+            next = g.id + 1
+            s.places[t * groups + g.id] = (entry << 32) | (i + 1)
+            let most = s.most.slice_mut(g.id * GROUP, g.id * GROUP + GROUP)
+            for j in entry..entry + g.entries { most[(ids[j] & 63).to_u64()] += bounds[codes[j].to_u64()] }
+            entry += g.entries
+        }
+        if entry != f.entries { fail corrupt("entry count") }
+    }
+    let peak: f32 = 0.0
+    for b in 0..s.most.len() { if s.most[b] > peak { peak = s.most[b] } }
+    peak
+}
+/// The most a term can add to a row of a block with this code.
+priv fn most_of(index: [u8], r: Rule, f: Found, code: u64) -> f32 {
+    if !r.words { return f.weight * (f.scale * code.to_f32()) }
+    let per = if code >> 5 == 7 { 0.0f32 } else { 1.0 / COUNT_STEPS[code >> 5] }
+    r.gain(f.weight, per, std.bytes.load_u32_le(index, 32 + (code & 31) * 4).to_f32())
+}
+/// Makes `v` hold `n` times `x`, in the memory it has if that is enough.
+priv fn refill<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
+    v.clear()
+    v.reserve(n)
+    for _ in 0..n { v.push(x.clone()) }
+}
+
+/// Which of `STEPS` equal parts of `0..peak` holds `x`.
+@inline priv fn step_of(x: f32, scale: f32) -> u64 { std.num.min((x * scale).to_u64(), STEPS - 1) }
+@inline priv fn scale_to(peak: f32) -> f32 { if peak > 0.0 && peak < std.f32.INFINITY { STEPS.to_f32() / peak } else { 0.0 } }
+
+/// How many blocks have a bound in each step.
+priv fn count_steps(peak: f32, s: Scratch) -> [u64; 256] {
+    let steps: [u64; 256] = [0; 256]
+    let scale = scale_to(peak)
+    for b in 0..s.most.len() { steps[step_of(s.most[b], scale)] += 1 }
+    steps
+}
+/// Lists in `order` the blocks with a bound in `from..under`, by step from the highest, then by row.
+priv fn gather(from: f32, under: f32, peak: f32, mut s: Scratch) {
+    s.sorted.clear()
+    let starts: [u64; 257] = [0; 257]
+    let scale = scale_to(peak)
+    for g in 0..s.most.len() / 64 {
+        let bits = at_least(s.most, g * 64, from)
+        if under < std.f32.INFINITY { bits = bits & ~at_least(s.most, g * 64, under) }
+        while bits != 0 {
+            let b = g * 64 + bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            s.sorted.push(b.to_u32())
+            starts[STEPS - step_of(s.most[b], scale)] += 1
+        }
+    }
+    for i in 1..STEPS + 1 { starts[i] += starts[i - 1] }
+    refill(mut s.order, s.sorted.len(), 0u32)
+    for i in 0..s.sorted.len() {
+        let b = s.sorted[i]
+        let to = STEPS - 1 - step_of(s.most[b.to_u64()], scale)
+        s.order[starts[to]] = b
+        starts[to] += 1
+    }
+}
+
+/// Scores the rows of `keep` in one block. Returns how many hold a term that was added in full.
+priv fn visit(index: [u8], h: Head, r: Rule, block: u32, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK, s: Scratch) -> u64 fails { lp.types.Error } {
+    let b = block.to_u64()
+    // Damaged bytes can name a block past the last one.
+    if b >= h.blocks() { return 0 }
+    let want = keep.words()[b]
+    let floor = 0.0 - top.bound()
+    if want == 0 || s.most[b] < floor { return 0 }
+    let first = b * BLOCK
+    let size = std.num.min(h.rows.to_u64() - first, BLOCK)
+
+    // The most that the terms from `t` on can add. An f32 sum of n values is off by less than n * 2^-24
+    // of the sum. The slack covers that twice, for this bound and for the scores.
+    let rest = s.most[b].to_f64()
+    let slack = (s.terms.len() + 2).to_f64() * 2.4e-7 * rest
+    let groups = h.groups()
+    let sums: [f32; 64] = [0.0; 64]
+    let seen: u64 = 0
+    let race = want
+    let open = true
+    for t in 0..s.terms.len() {
+        if rest + slack < floor.to_f64() {
+            // A row must have this much by now, which leaves out the unseen ones.
+            open = false
+            race = race & at_least(sums, 0, below(floor.to_f64() - rest - slack))
+            if race == 0 { return (seen & want).popcount() }
+        }
+        let place = s.places[t * groups + b / GROUP]
+        if place == 0 { continue }
+        if locate(index, s.terms[t], place, b % GROUP, size)? is .Some(e) {
+            add_entry(index, r, s.terms[t].weight, e, first, race, mut sums)
+            if open { seen = seen | e.rows }
+            rest -= s.bounds[t * 256 + e.code].to_f64()
+        }
+    }
+    race = race & seen & at_least(sums, 0, floor)
+    while race != 0 {
+        let row = race.trailing_zeros()
+        race = race & (race - 1)
+        top.offer(lp.quant.Hit { dist: 0.0 - sums[row], unit: slot, row: (first + row).to_u32() })
+    }
+    (seen & want).popcount()
+}
+
+/// An f32 a little below `x`. The margin is wider than any rounding on the way.
+@inline priv fn below(x: f64) -> f32 { (x - x.abs() * 1.0e-6 - 1.0e-44).to_f32() }
+/// Bit `i` is set when `xs[from + i] >= floor`.
+@inline(always) priv fn at_least(xs: [f32], from: u64, floor: f32) -> u64 {
+    let f = std.simd.f32x8.splat(floor)
+    let bits: u64 = 0
+    for g in 0..8u64 { bits = bits | ((std.simd.f32x8.load_slice(xs, from + g * 8) >= f).bitmask().to_u64() << (g * 8)) }
+    bits
+}
+
+/// A term's postings in one block: which rows, and where their weights start.
+@derive(Copy) priv struct Entry { rows: u64, weights: u64, code: u64, wide: bool }
+
+/// The entry of a term for block `b` of a group. Checks everything `add_entry` relies on.
+@inline priv fn locate(index: [u8], f: Found, place: u64, b: u64, size: u64) -> Option<Entry> fails { lp.types.Error } {
+    let g = read_group(index, f, (place & 0xffff_ffff) - 1)
+    let from = place >> 32
+    let i = b
+    if g.entries < GROUP {
+        let same = (std.simd.u8x64.load(index, f.ids + from) == std.simd.u8x64.splat(b.to_u8())).bitmask() & ((1u64 << g.entries) - 1)
+        if same == 0 { return .None }
+        i = same.trailing_zeros()
+    }
+    let at = g.posts + bytes_before(index, f.counts + from, i, g.wide)
+    .Some(read_entry(index, f, from + i, at, g.wide, size)?)
+}
+/// Entry `i` of a term, whose postings start at `at`.
+@inline priv fn read_entry(index: [u8], f: Found, i: u64, at: u64, wide: bool, size: u64) -> Entry fails { lp.types.Error } {
+    let n = index[f.counts + i].to_u64() + 1
+    if at + entry_bytes(n, wide) > f.bytes { fail corrupt("postings") }
+    let rows = std.bytes.load_u64_le(index, f.posts + at)
+    if n <= LISTED {
+        let list = rows
+        rows = 0
+        for _ in 0..n {
+            rows = rows | (1u64 << (list & 63))
+            list = list >> 8
+        }
+    }
+    if rows.popcount() != n || (size < BLOCK && rows >> size != 0) { fail corrupt("rows of a block") }
+    Entry { rows, weights: f.posts + at + std.num.min(n, LISTED), code: index[f.codes + i].to_u64(), wide }
+}
+/// A block with at most this many postings lists its rows. A map takes as many bytes as the longest list.
+priv const LISTED: u64 = 8
+@inline priv fn entry_bytes(n: u64, wide: bool) -> u64 { std.num.min(n, LISTED) + n * (if wide { 4 } else { 1 }) }
+/// The bytes of the first `i` blocks' postings.
+@inline priv fn bytes_before(index: [u8], counts: u64, i: u64, wide: bool) -> u64 {
+    let zero = std.simd.u8x64.splat(0)
+    let less = std.simd.u8x64.select(std.simd.u8x64.from_array(FIRST) < std.simd.u8x64.splat(i.to_u8()), std.simd.u8x64.load(index, counts), zero)
+    // `less` is one below each count, and so is the 7.
+    let n = sum_bytes(less) + i
+    let rows = sum_bytes(std.simd.u8x64.min(less, std.simd.u8x64.splat(7))) + i
+    rows + n * (if wide { 4 } else { 1 })
+}
+@inline priv fn sum_bytes(v: simd<u8, 64>) -> u64 {
+    std.simd.i32x16.reduce_add(std.simd.u8x64.usdot(std.simd.i32x16.splat(0), v, std.simd.i8x64.splat(1))).to_u64()
+}
+priv const FIRST: [u8; 64] = first_64()
+priv fn first_64() -> [u8; 64] {
+    let t: [u8; 64] = [0; 64]
+    for i in 0..64u64 { t[i] = i.to_u8() }
+    t
+}
+
+/// Adds a term to the sums of the rows it shares with `race`.
+@inline priv fn add_entry(index: [u8], r: Rule, weight: f32, e: Entry, first: u64, race: u64, mut sums: [f32; 64]) {
+    let bits = e.rows & race
+    while bits != 0 {
+        let row = bits.trailing_zeros()
+        let i = (e.rows & ((1u64 << row) - 1)).popcount()
+        bits = bits & (bits - 1)
+        if r.words {
+            let per = if e.wide { 1.0 / wide_at(index, e, i) } else { PER[index[e.weights + i].to_u64()] }
+            sums[row] += r.gain(weight, per, word_count(index, first + row))
+        } else {
+            sums[row] += weight * (if e.wide { wide_at(index, e, i) } else { index[e.weights + i].to_f32() })
+        }
+    }
+}
+@inline priv fn wide_at(index: [u8], e: Entry, i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(index, e.weights + i * 4)) }
+
+/// Calls `each` with every entry of a term and the first row of its block.
+priv fn each_entry(index: [u8], h: Head, f: Found, each: (u64, Entry) -> ()) fails { lp.types.Error } {
+    let entry: u64 = 0
+    for i in 0..f.group_count.to_u64() {
+        let g = read_group(index, f, i)
+        if g.entries > f.entries - entry { fail corrupt("group order") }
+        let at = g.posts
+        for j in entry..entry + g.entries {
+            let block = g.id * GROUP + index[f.ids + j].to_u64()
+            if block >= h.blocks() { fail corrupt("block order") }
+            each(block * BLOCK, read_entry(index, f, j, at, g.wide, std.num.min(h.rows.to_u64() - block * BLOCK, BLOCK))?)
+            at += entry_bytes(index[f.counts + j].to_u64() + 1, g.wide)
+        }
+        entry += g.entries
+    }
 }

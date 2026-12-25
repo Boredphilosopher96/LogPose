@@ -1,0 +1,143 @@
+namespace lp.disk_os
+
+priv fn said<T>(r: Result<T, lp.types.Error>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => match e { .Io { .. } => "Io", .Corrupt { .. } => "Corrupt", _ => "$e" },
+    }
+}
+
+priv fn dice(mut r: u64, n: u64) -> u64 { r = std.rand.splitmix_mix(r + 1); r % n }
+
+/// Runs random calls and writes down everything a caller can see. Few files, short names and offsets
+/// close to block edges and to the lane's size, so calls meet each other and every boundary.
+priv fn story(dir: str, seed: u64, steps: u64) -> Vec<str> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let out: Vec<str> = []
+    let rng = seed
+    let held = lp.disk.Disk.lock("$dir/a/b")?
+    out.push(said(try lp.disk.Disk.lock("$dir/a/b")))
+    let files: Vec<lp.disk.File> = []
+    for step in 0..steps {
+        let path = "$dir/a/b/${dice(mut rng, 4)}"
+        let edge = dice(mut rng, 5) * ALIGN + dice(mut rng, 3) * 700
+        let what = dice(mut rng, 12)
+        let f = if files.is_empty() { held } else { files[dice(mut rng, files.len())] }
+        let line = if what == 0 {
+            match try lp.disk.Disk.create(path) { .Ok(n) => { files.push(n); "ok" }, .Err(e) => said(Result<(), lp.types.Error>.Err(e)) }
+        } else if what == 1 {
+            match try lp.disk.Disk.open(path) { .Ok(n) => { files.push(n); "ok" }, .Err(e) => said(Result<(), lp.types.Error>.Err(e)) }
+        } else if what == 2 {
+            // The handle stays in `files`, so later steps use it retired.
+            if dice(mut rng, 3) == 0 && f != held { lp.disk.Disk.close(f) }
+            "closed"
+        } else if what < 6 {
+            let n = [1u64, 700, ALIGN, 3 * ALIGN, 3 * ALIGN + 5, LANE + ALIGN + 9][dice(mut rng, 6)]
+            let b = Vec.with_capacity<u8>(n)
+            for i in 0..n { b.push((step * 31 + i / 256 + i).to_u8()) }
+            said(try lp.disk.Disk.write_at(f, edge, b))
+        } else if what < 9 {
+            let reads: Vec<lp.disk.Read> = []
+            for _i in 0..dice(mut rng, 5) {
+                let at = dice(mut rng, 4) * ALIGN + dice(mut rng, 3) * 100
+                reads.push(lp.disk.Read { file: f, at, len: [0u32, 1, 90, 4096, 9000, 2_200_000][dice(mut rng, 6)] })
+            }
+            let b = std.bytes.Bytes.from_vec([7])
+            let r = said(try lp.disk.Disk.read_many(reads, mut b))
+            let c = std.bytes.Bytes.from_vec([7])
+            match try lp.disk.Disk.read_cached(reads, mut c) {
+                .Ok(true) => assert c.view_of() == b.view_of(),
+                .Ok(false) => assert c.len() == 1,
+                .Err(_) => assert r != "ok" && c.len() == 1,
+            }
+            "$r ${b.len()} ${std.hash.xxh64(b.view_of(), 0)}"
+        } else if what == 9 { said(try lp.disk.Disk.truncate(f, edge)) }
+        else if what == 10 { said(try lp.disk.Disk.rename(path, "$dir/a/b/${dice(mut rng, 4)}")) }
+        else { said(try lp.disk.Disk.remove(path)) }
+        let size = match try lp.disk.Disk.size(f) { .Ok(n) => "$n", .Err(_) => "gone" }
+        out.push("$step: $what $line $size ${lp.disk.Disk.list("$dir/a/b")?}")
+        lp.disk.Disk.sync(held)?
+    }
+    lp.disk.Disk.sync_dir("$dir/a/b")?
+    out.push(said(try lp.disk.Disk.list("$dir/none")))
+    out
+}
+
+test "the real disk and the simulated one answer alike" {
+    provide { std.os.Libc, std.sys.SystemFs, Sys } {
+        for seed in 0u64..20 {
+            let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let real = provide { Os(1) } { story(tmp.path(), seed, 200)? }
+            let sim = provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }) } { story("d", seed, 200)? }
+            for i in 0..sim.len() { assert real[i] == sim[i] }
+        }
+    }
+}
+
+test "calls on many threads share the rings without mixing their bytes" {
+    provide { std.os.Libc, std.sys.SystemFs, Sys } {
+        // Not `/tmp`, which may be a memory file system, where `read_cached` never hits.
+        let tmp = std.r#test.TempDir.new_in("/var/tmp", "disk_os")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let bad = std.sync.Atomic.new<u64>(0)
+        let hits = std.sync.Atomic.new<u64>(0)
+        provide { Os(2), std.tasks.PoolTasks } {
+            let file = lp.disk.Disk.create("${tmp.path()}/a")?
+            std.tasks.parallel_for(8, { t => for round in 0..50u64 {
+                // Each thread owns every eighth block.
+                let at = (round % 5 * 8 + t) * ALIGN
+                let mine = Vec.filled<u8>(ALIGN, (t * 50 + round).to_u8())
+                let b = std.bytes.Bytes.new()
+                let _ = try lp.disk.Disk.write_at(file, at, mine)
+                // More reads than a ring takes at once.
+                let reads = [lp.disk.Read { file, at: at + i, len: 90 } for i in 0..601u64]
+                let _ = try lp.disk.Disk.read_many(reads, mut b)
+                let n = if (try lp.disk.Disk.read_cached(reads, mut b)) is .Ok(true) { let _ = hits.fetch_add(1, .Relaxed); 1202 } else { 601 }
+                if b.view_of() != Vec.filled<u8>(n * 90, mine[0]).view_of() { let _ = bad.fetch_add(1, .Relaxed) }
+            } })
+        }
+        assert bad.load(.Relaxed) == 0 && hits.load(.Relaxed) > 0
+    }
+}
+
+test "a failed sync holds for every handle of the file, and not for the next file" {
+    provide { std.os.Libc, std.sys.SystemFs, Sys } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let t = new_table()
+        defer close_all(move t)
+        let path = "${tmp.path()}/a"
+        let f = open(t, path, O_CREAT | O_EXCL)?
+        let g = open(t, path, 0)?
+        condemn(t, f)
+        close(t, f)
+        assert (try sync(t, g)) is .Err(_)
+        assert (try sync(t, open(t, path, 0)?)) is .Err(_)
+        close(t, g)
+        remove(path)?
+        sync(t, open(t, path, O_CREAT | O_EXCL)?)?
+    }
+}
+
+priv fn read_often(f: lp.disk.File, times: u64) needs { lp.disk.Disk } fails { lp.types.Error } {
+    for _i in 0..times {
+        let b = std.bytes.Bytes.new()
+        lp.disk.Disk.read_many([lp.disk.Read { file: f, at: 0, len: 2_000_000 }], mut b)?
+    }
+    if times < 9 { fail .NotFound }
+}
+
+test "cancelling calls that wait for a ring harms nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, Sys } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "disk_os")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { Os(1), std.tasks.PoolTasks } {
+            let f = lp.disk.Disk.create("${tmp.path()}/a")?
+            lp.disk.Disk.write_at(f, 0, Vec.filled<u8>(2_000_000, 7))?
+            // The last one fails, which cancels the rest.
+            let r = try { let _ = all { read_often(f, 50)?, read_often(f, 50)?, read_often(f, 50)?, read_often(f, 5)? } }
+            assert r is .Err(_)
+            read_often(f, 10)?
+        }
+    }
+}

@@ -1,0 +1,484 @@
+/// The store against a plain model of its rows, on a simulated disk with the real log: first alone, then
+/// with the power cut at every change, then with writers, readers and merges at once.
+namespace lp.collection
+
+priv const KEYS: u64 = 40
+priv const KEY: lp.types.FieldId = lp.types.FieldId { n: 1 }
+priv const VALUE: lp.types.FieldId = lp.types.FieldId { n: 2 }
+priv const POINT: lp.types.FieldId = lp.types.FieldId { n: 3 }
+priv const ARROW: lp.types.FieldId = lp.types.FieldId { n: 4 }
+/// Tiny, so that every kind of merge happens within a few writes.
+priv fn tiny(dice: u64) -> Options {
+    Options { flush_bytes: 2_000 + dice % 5 * 1_500, fanout: 2 + (dice / 8 % 2).to_u32(), max_unit_rows: 10 + (dice / 32 % 3 * 40).to_u32(), slice_rows: 1 + (dice / 128 % 3 * 6).to_u32(),
+        leaf_rows: 1 + (dice / 512 % 3 * 3).to_u32() }
+}
+priv fn small_schema() -> lp.types.Schema {
+    lp.types.Schema { key: [KEY], fields: [
+        lp.types.Field { id: KEY, name: "k", kind: .I64, nullable: false }, lp.types.Field { id: VALUE, name: "v", kind: .I64 },
+        lp.types.Field { id: POINT, name: "p", kind: .Vector { dim: 2, metric: .L2 } },
+        lp.types.Field { id: ARROW, name: "a", kind: .Vector { dim: 3, metric: .Cosine } },
+    ] }
+}
+priv fn row_of(k: i64, value: i64) -> Vec<lp.types.Value> { [.I64(k), .I64(value), .Vector([k.to_f32(), value.to_f32()]), arrow(value)] }
+/// Some rows have none.
+priv fn arrow(value: i64) -> lp.types.Value { if value % 3 == 0 { .Null } else { .Vector([value.to_f32(), (value % 7).to_f32(), 5.0]) } }
+
+/// What the store must hold. `maybe` is the other possibility after a commit that ended `Unknown`.
+/// `base` is where the log must be opened if there is no store yet.
+priv struct Run { priv base: lp.wal.Lsn, priv want: Vec<i64>, priv maybe: Option<Vec<i64>>, priv s: u64, priv next: i64, priv o: Options }
+priv const GONE: i64 = 0
+priv fn Run.new(seed: u64) -> Run {
+    Run { base: lp.wal.Lsn { n: 0 }, want: Vec.filled<i64>(KEYS, GONE), maybe: .None, s: std.rand.splitmix_mix(seed), next: 1, o: tiny(std.rand.splitmix_mix(seed + 7)) }
+}
+priv fn Run.roll(mut r: Run, n: u64) -> u64 { r.s = std.rand.splitmix_mix(r.s); r.s % n }
+
+priv fn encoded_key(k: u64) -> Vec<u8> fails { lp.types.Error } {
+    let b = std.bytes.Bytes.new()
+    lp.types.encode_key([.I64(k.to_i64())], mut b)?
+    b.into_vec()
+}
+priv fn whole(v: lp.types.Value) -> i64 { if v is .I64(n) { n } else { GONE } }
+
+/// The rows of a version by key, or none if two rows share a key or a row has another's vector.
+priv fn scan(v: Version) -> Option<Vec<i64>> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let out = Vec.filled<i64>(KEYS, GONE)
+    let fine = true
+    for p in v.parts {
+        let rows: Vec<u32> = []
+        let live = p.live()
+        let r = live.next(0)
+        while r < live.rows() { rows.push(r); r = live.next(r + 1) }
+        for got in given(p.unit.with() { u => try u.fetch(rows, [KEY, VALUE, POINT]) })? {
+            let k = whole(got[0]).to_u64()
+            let point = got[2] is .Vector(p) && p[0] == k.to_f32() && p[1] == whole(got[1]).to_f32()
+            if out[k] != GONE || !point { fine = false }
+            out[k] = whole(got[1])
+        }
+    }
+    if fine && clustered(v)? { .Some(out) } else { .None }
+}
+/// Every live row with a vector is found once, under a node of the router whose centroid its code was made with.
+priv fn clustered(v: Version) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    filed(v, 0, POINT, [20.0f32, -50.0])? && filed(v, 1, ARROW, [1.0f32, 2.0, 3.0])?
+}
+priv fn filed(v: Version, router: u64, field: lp.types.FieldId, q: [f32]) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let .Some(spec) = lp.unit.spec_of(v.schema, field) else { return false }
+    let query = lp.quant.Query.new(spec, q)
+    let nodes = v.routers[router].with() { r => [r.centroid(n.id).to_vec() for n in r.nodes()] }
+    let fine = true
+    for p in v.parts {
+        let left = p.live()
+        left.minus(given(p.unit.with() { u => try u.select(.IsNull { field, path: "" }, p.live()) })?)
+        let seen = lp.rowset.RowSet.empty(p.dead.rows())
+        for i in 0..nodes.len() {
+            query.aim(nodes[i])
+            let top = lp.quant.TopK.new(p.dead.rows())
+            let _ = given(p.unit.with() { u => try u.scan(field, lp.types.NodeId { n: i.to_u32() }, query, p.live(), 0, mut top) })?
+            let hits = top.sorted()
+            let rows = [h.row for h in hits]
+            let exact: Vec<f32> = []
+            given(p.unit.with() { u => try u.exact(field, q, rows, mut exact) })?
+            let values = given(p.unit.with() { u => try u.fetch(rows, [field]) })?
+            for j in 0..hits.len() {
+                fine = fine && !seen.has(rows[j])
+                seen.set(rows[j])
+                let .Vector(x) = values[j][0] else { return false }
+                // Far more than a code is ever off, and less than another centroid would make it.
+                let scale = (lp.quant.exact(.L2, q, nodes[i]) * lp.quant.exact(.L2, x, nodes[i])).sqrt()
+                fine = fine && (spec.metric is .Cosine || (hits[j].dist - exact[j]).abs() <= 0.25 * scale + 0.01 * exact[j])
+            }
+        }
+        fine = fine && seen.words() == left.words()
+    }
+    fine
+}
+priv fn pinned_scan(s: Store) -> Option<Vec<i64>> needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let v = s.pin()
+    defer unpin(move v)
+    given(v.with() { v => try scan(v) })?
+}
+/// The value a get returns.
+priv fn get(s: Store, k: u64) -> i64 needs { lp.disk.Disk } fails { lp.types.Error } {
+    match move s.find(encoded_key(k)?)? {
+        .None => GONE,
+        .Some(f) => {
+            let Found { version, spot, .. } = move f
+            defer unpin(move version)
+            let rows = given(version.with() { v => try fetch_one(v, spot) })?
+            whole(rows[0][0])
+        },
+    }
+}
+priv fn fetch_one(v: Version, at: Spot) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    given(v.parts[at.part.to_u64()].unit.with() { u => try u.fetch([at.row], [VALUE]) })?
+}
+/// Both ways to read agree with `want`.
+priv fn holds(s: Store, want: Vec<i64>) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let .Some(got) = pinned_scan(s)? else { return false }
+    if got != want { return false }
+    for k in 0..KEYS { if get(s, k)? != want[k] { return false } }
+    true
+}
+
+/// Up to six random writes, and what they leave.
+priv fn batch(mut r: Run, mut after: Vec<i64>) -> lp.types.Batch {
+    let writes: Vec<lp.types.Write> = []
+    for _i in 0..r.roll(6) + 1 {
+        let k = r.roll(KEYS)
+        r.next += 1
+        let gone = r.roll(4) == 0
+        writes.push(if gone { .Delete { key: [.I64(k.to_i64())] } } else { .Put { row: row_of(k.to_i64(), r.next) } })
+        after[k] = if gone { GONE } else { r.next }
+    }
+    lp.types.Batch { writes }
+}
+/// One random step. An `Io` error must leave everything as it was. Sets `ended` after `Unknown`.
+priv fn step(mut r: Run, s: Store, mut ended: bool) needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
+    match r.roll(16) {
+        0 => s.flush()?,
+        1 | 2 | 3 | 4 => { let _ = s.maintain()? },
+        5 => lp.wal.Log.trim(s.checkpoint())?,
+        _ => {
+            let after = r.want.clone()
+            match try s.write(batch(mut r, mut after)) {
+                .Ok(_) => r.want = move after,
+                .Err(e) => match e {
+                    .Busy => { let _ = s.maintain()? },
+                    .Unknown { .. } => { r.maybe = .Some(move after); ended = true },
+                    _ => fail e.clone(),
+                },
+            }
+        },
+    }
+}
+
+priv fn opened_log(from: lp.wal.Lsn, mut at: Vec<lp.wal.Lsn>, mut frames: Vec<lp.wal.Frame>) -> lp.wal.Wal needs { lp.disk.Disk } fails { lp.types.Error } {
+    let _ = lp.disk.Disk.lock("w")?
+    lp.wal.Wal.open("w", from, lp.wal.Options { segment_bytes: 16_384, ahead: 8_192 }) { l, f => { at.push(l); frames.push(f.clone()) } }?
+}
+/// Opens the log and the collection as an engine would, and lets it work.
+priv fn with_old(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let s = Store.open("c", 1, r.o)?
+    defer s.close()
+    let at: Vec<lp.wal.Lsn> = []
+    let frames: Vec<lp.wal.Frame> = []
+    let w = opened_log(s.checkpoint(), mut at, mut frames)?
+    provide { lp.wal.Log.Grouped(move w) } {
+        for i in 0..at.len() { s.replay(at[i], frames[i])? }
+        s.start()?
+        judge(mut r, s)? && tidy(s)? && live(mut r, s, steps, strict)
+    }
+}
+/// The log is older than the collection, and trimmed.
+priv fn with_new(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let w = opened_log(r.base, mut [], mut [])?
+    provide { lp.wal.Log.Grouped(move w) } {
+        for _i in 0..2u64 { let _ = lp.wal.Log.commit([lp.wal.Frame { collection: 2, seq: lp.types.Seq { n: 1 }, body: Vec.filled<u8>(20_000, 1) }])? }
+        r.base = lp.wal.Log.next()
+        lp.wal.Log.trim(r.base)?
+        let s = Store.create("c", 1, small_schema(), r.o)?
+        defer s.close()
+        live(mut r, s, steps, strict)
+    }
+}
+/// Runs `steps` steps. `strict` lets no error pass, and reads everything back.
+priv fn live(mut r: Run, s: Store, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } {
+    let ended = false
+    for _i in 0..steps {
+        if ended { break }
+        match try step(mut r, s, mut ended) {
+            .Ok(_) => (),
+            .Err(e) => if strict || e is .Corrupt { .. } | .Invalid { .. } { return false },
+        }
+    }
+    !strict || (try holds(s, r.want)) is .Ok(true)
+}
+/// No file is left over.
+priv fn tidy(s: Store) -> bool needs { lp.disk.Disk } fails { lp.types.Error } {
+    let v = s.pin()
+    defer unpin(move v)
+    let named = v.with() { v => [p.id() for p in v.parts if p.in_file()] }
+    [f.clone() for f in lp.disk.Disk.list("c")? if f.ends_with(".unit")].len() == named.len()
+}
+/// After a restart the store holds what was acknowledged, with or without the commit that ended `Unknown`.
+priv fn judge(mut r: Run, s: Store) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    if r.maybe is .Some(other) { if holds(s, other)? { r.want = other.clone() } }
+    r.maybe = .None
+    holds(s, r.want)?
+}
+/// One process. Fails only while opening.
+priv fn life(mut r: Run, steps: u64, strict: bool) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    if !(lp.disk.Disk.list("c") ?? []).contains(NAME) { with_new(mut r, steps, strict)? } else { with_old(mut r, steps, strict)? }
+}
+
+test "random writes, merges, flushes and restarts match a model" (seed: u64) {
+    for n in 0u64..15 {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead } {
+            let r = Run.new(seed * 1000 + n)
+            for _round in 0u64..4 {
+                assert life(mut r, 60, true)?
+                lp.disk_sim.Power.kill()
+            }
+        }
+    }
+}
+
+/// Processes that each die at a seeded change, by a power cut or by a kill. `first_cut` places the first
+/// death. What a kill leaves is visible to the next process, and a power cut can still take it. So after
+/// a kill the next death comes early, while the store opens.
+priv fn survives(seed: u64, lives: u64, faults: lp.disk_sim.Faults, first_cut: u64) -> bool fails { lp.types.Error } {
+    provide { lp.disk_sim.Sim(faults), lp.kern.NoAhead } {
+        let r = Run.new(seed)
+        let cut = first_cut
+        for n in 0..lives {
+            lp.disk_sim.Power.cut(cut)
+            match try life(mut r, 40, false) {
+                .Ok(fine) => if !fine { return false },
+                .Err(e) => if e is .Corrupt { .. } | .Invalid { .. } | .NotFound { return false },
+            }
+            let kill = n + 1 < lives && r.roll(2) == 0
+            if kill { lp.disk_sim.Power.kill() } else { lp.disk_sim.Power.crash(r.roll(1 << 40)) }
+            cut = 1 + r.roll(if kill { 12 } else { 90 })
+        }
+        lp.disk_sim.Power.faults(lp.disk_sim.Faults { seed })
+        life(mut r, 10, true)?
+    }
+}
+test "a power cut or kill at any change loses nothing acknowledged" {
+    for cut in 1u64..150 { for seed in 0u64..6 { assert survives(seed * 1000 + cut, 2, lp.disk_sim.Faults { seed }, cut)? } }
+}
+/// The manifest that a killed process renamed can give way to the one before it, so the files that only
+/// the older one names must outlive the next opening.
+test "a kill during a file merge, then a power cut while opening, loses nothing" {
+    for first in 1u64..12 { for second in 1u64..20 { for seed in 0u64..8 {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: seed + first * 50 + second * 1000 }), lp.kern.NoAhead } {
+            let r = Run.new(1)
+            r.o = Options { flush_bytes: 1_000_000, fanout: 2 }
+            assert two_files_merge(mut r, first)?
+            lp.disk_sim.Power.kill()
+            lp.disk_sim.Power.cut(second)
+            assert !((try with_old(mut r, 0, false)) is .Ok(false))
+            lp.disk_sim.Power.crash(seed)
+            assert with_old(mut r, 0, true)?
+        }
+    } } }
+}
+/// Merges two files, and dies at change `cut` of that.
+priv fn two_files_merge(mut r: Run, cut: u64) -> bool needs { lp.disk.Disk, lp.disk_sim.Power, lp.kern.Ahead } fails { lp.types.Error } {
+    let w = opened_log(r.base, mut [], mut [])?
+    provide { lp.wal.Log.Grouped(move w) } {
+        let s = Store.create("c", 1, small_schema(), r.o)?
+        defer s.close()
+        for k in 0u64..2 {
+            let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of(k.to_i64(), 5) }] })?
+            r.want[k] = 5
+            s.flush()?
+        }
+        lp.disk_sim.Power.cut(cut)
+        let done = try s.maintain()
+        !(done is .Ok(false))
+    }
+}
+test "repeated crashes lose nothing acknowledged" (seed: u64) {
+    for n in 0u64..60 { assert survives(seed * 10_000 + n, 6, lp.disk_sim.Faults { seed: n }, 1 + n * 7 % 200)? }
+}
+test "failed writes and syncs lose nothing acknowledged" (seed: u64) {
+    for n in 0u64..30 {
+        assert survives(seed * 10_000 + n, 4, lp.disk_sim.Faults { seed: n, fail_sync_every: 5 + (n % 11).to_u32() }, 1000)?
+        assert survives(seed * 10_000 + n, 4, lp.disk_sim.Faults { seed: n, fail_write_every: 3 + (n % 7).to_u32() }, 1000)?
+    }
+}
+
+/// Four writers with their own keys, while others scan, get, merge and flush. A writer's own reads and every
+/// reader's view of a key must never go back.
+priv fn crowd(s: Store, seed: u64, bad: std.sync.Atomic<u64>) needs { lp.disk.Disk, lp.wal.Log, std.tasks.Tasks, lp.kern.Ahead } {
+    let left = std.sync.Atomic.new<u64>(4)
+    std.tasks.parallel_for(8, { t =>
+        let fine = try { if t < 4 { writer(s, seed, t, left)? } else if t < 6 { reader(s, left)? } else { keeper(s, t == 6, left)? } }
+        if !(fine is .Ok(true)) { let _ = bad.fetch_add(1, .Relaxed) }
+    })
+}
+priv fn writer(s: Store, seed: u64, t: u64, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.wal.Log } fails { lp.types.Error } {
+    let fine = true
+    defer left.fetch_sub(1, .Relaxed)
+    for i in 1u64..400 {
+        let k = t * 10 + std.rand.splitmix_mix(seed + i * 4 + t) % 10
+        // All ten keys at once, to keep the key map and the version apart for longer.
+        let gone = i % 3 == 0
+        while true {
+            let writes: Vec<lp.types.Write> = []
+            for k in t * 10..t * 10 + 10 { writes.push(if gone { .Delete { key: [.I64(k.to_i64())] } } else { .Put { row: row_of(k.to_i64(), i.to_i64()) } }) }
+            match try s.write(lp.types.Batch { writes }) {
+                .Ok(_) => break,
+                .Err(e) => if !(e is .Busy) { fail e.clone() },
+            }
+        }
+        fine = fine && get(s, k)? == (if gone { GONE } else { i.to_i64() })
+    }
+    fine
+}
+/// A get between two pins of one version must return what that version holds.
+priv fn reader(s: Store, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let seen = Vec.filled<i64>(KEYS, GONE)
+    let k = 0u64
+    while left.load(.Relaxed) > 0 {
+        let v = s.pin()
+        let seq = v.with() { v => v.seq }
+        let all = v.with() { v => try scan(v) }
+        unpin(move v)
+        let .Some(now) = given(move all)? else { return false }
+        for _i in 0..4 {
+            k = (k + 1) % KEYS
+            let got = get(s, k)?
+            let same = s.now.with() { mut v => v.with() { v => v.seq == seq } }
+            if same && got != now[k] { return false }
+            for x in [now[k], got] { if x != GONE { if x < seen[k] { return false }; seen[k] = x } }
+        }
+    }
+    true
+}
+/// One merges, and the other flushes and trims the log.
+priv fn keeper(s: Store, flushes: bool, left: std.sync.Atomic<u64>) -> bool needs { lp.disk.Disk, lp.wal.Log, lp.kern.Ahead } fails { lp.types.Error } {
+    while left.load(.Relaxed) > 0 {
+        if flushes { s.flush()?; lp.wal.Log.trim(s.checkpoint())? } else { let _ = s.maintain()? }
+    }
+    true
+}
+test "writers, readers, merges and flushes at once: no read goes back, and a crash loses nothing" {
+    for seed in 0u64..12 {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed }), lp.kern.NoAhead, std.tasks.PoolTasks } {
+            let bad = std.sync.Atomic.new<u64>(0)
+            let r = Run.new(seed)
+            let w = opened_log(r.base, mut [], mut [])?
+            provide { lp.wal.Log.Grouped(move w) } {
+                let s = Store.create("c", 1, small_schema(), r.o)?
+                defer s.close()
+                crowd(s, seed, bad)
+                r.want = pinned_scan(s)? ?? []
+            }
+            assert bad.load(.Relaxed) == 0
+            lp.disk_sim.Power.crash(seed)
+            assert with_old(mut r, 0, true)?
+        }
+    }
+}
+
+test "a get that meets a dead place looks again" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
+        provide { lp.wal.Log.Grouped(move w) } {
+            let s = Store.create("c", 1, small_schema(), Options {})?
+            defer s.close()
+            let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of(1, 5) }] })?
+            s.flush()?
+            // A delete that has published its version and not yet changed the key map.
+            let v = s.pin()
+            s.publish(v.with() { v => v.next([[0u32]], []) })
+            unpin(move v)
+            let key = encoded_key(1)?
+            let again = match move s.try_find(key)? {
+                .None => true,
+                .Some(.None) => false,
+                .Some(.Some(f)) => { let Found { version, .. } = move f; unpin(move version); false },
+            }
+            assert again
+        }
+    }
+}
+test "merges in memory hold nothing back, and units too large to merge are flushed" {
+    for max_unit_rows in [1u32, 100_000] {
+        provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+            let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
+            provide { lp.wal.Log.Grouped(move w) } {
+                let s = Store.create("c", 1, small_schema(), Options { max_unit_rows })?
+                defer s.close()
+                for i in 0u64..1100 {
+                    let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of((i % 1050).to_i64(), i.to_i64()) }] })?
+                    while s.maintain()? {}
+                    assert s.saved.with() { mut k => k.kept.is_empty_linear() }
+                }
+            }
+        }
+    }
+}
+
+test "clusters are split in step with a load, and stay split after a restart" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        let r = Run.new(1)
+        r.o = Options { flush_bytes: 10_000_000, leaf_rows: 32 }
+        let w = opened_log(r.base, mut [], mut [])?
+        provide { lp.wal.Log.Grouped(move w) } {
+            let s = Store.create("c", 1, small_schema(), r.o)?
+            defer s.close()
+            for n in 0u64..160 {
+                let writes: Vec<lp.types.Write> = [.Put { row: [.I64((n * 50 + i).to_i64()), .I64(1), .Vector([anywhere(n * 100 + i), anywhere(n * 100 + i + 1_000_000)]), arrow((n * 50 + i).to_i64())] } for i in 0u64..50]
+                let _ = s.write(lp.types.Batch { writes })?
+            }
+            while s.maintain()? {}
+            s.flush()?
+            assert well_split(s)?
+        }
+        lp.disk_sim.Power.crash(1)
+        let s = Store.open("c", 1, r.o)?
+        defer s.close()
+        assert well_split(s)?
+    }
+}
+priv fn anywhere(k: u64) -> f32 { (std.rand.splitmix_mix(k) % 10_000).to_f32() }
+/// No node holds over 1.5 times `leaf_rows`, and there are not many more than it takes.
+priv fn well_split(s: Store) -> bool needs { lp.disk.Disk, lp.kern.Ahead } fails { lp.types.Error } {
+    let v = s.pin()
+    defer unpin(move v)
+    let nodes = v.with() { v => v.routers[0].with() { r => r.nodes().len() } }
+    let rows = Vec.filled<u32>(nodes, 0)
+    v.with() { v => for p in v.parts { let _ = p.unit.with() { u => try u.each_node(POINT) { node, n => rows[node.n.to_u64()] = rows[node.n.to_u64()] + n } } } }
+    let most = 0u32
+    let all = 0u32
+    for n in rows { most = std.num.max(most, n); all += n }
+    all == 8000 && nodes < 600 && most <= 48 && given(v.with() { v => try clustered(v) })?
+}
+test "null and repeated vectors don't add clusters, and aren't sampled again at every merge" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
+        provide { lp.wal.Log.Grouped(move w) } {
+            let s = Store.create("c", 1, small_schema(), Options { flush_bytes: 10_000_000, leaf_rows: 64 })?
+            defer s.close()
+            for n in 0u64..100 {
+                let writes: Vec<lp.types.Write> = []
+                for i in n * 100..n * 100 + 100 {
+                    let a: lp.types.Value = if i % 20 == 0 { .Vector([anywhere(i), anywhere(i + 100_000), anywhere(i + 200_000)]) } else { .Null }
+                    writes.push(.Put { row: [.I64(i.to_i64()), .I64(1), .Vector([anywhere(i % 4), 1.0]), a] })
+                }
+                let _ = s.write(lp.types.Batch { writes })?
+                while s.maintain()? {}
+            }
+            let v = s.pin()
+            defer unpin(move v)
+            let leaves = v.with() { v => [r.with() { r => [n for n in r.nodes() if n.leaf].len() } for r in v.routers] }
+            assert leaves[0] == 4
+            // 500 vectors.
+            assert leaves[1] >= 6 && leaves[1] <= 24
+            let failed = s.split_work.with() { mut f => f.clone() }
+            let due = given(v.with() { v => try find_splits(v, 64, mut failed) })?
+            assert due[0].is_empty() && due[1].is_empty()
+            for i in 1u64..5 { assert failed[0][i] > 0 }
+        }
+    }
+}
+test "a file that can't be read doesn't stop flushes of other rows" {
+    provide { lp.disk_sim.Sim(lp.disk_sim.Faults { seed: 1 }), lp.kern.NoAhead } {
+        let w = opened_log(lp.wal.Lsn { n: 0 }, mut [], mut [])?
+        provide { lp.wal.Log.Grouped(move w) } {
+            let s = Store.create("c", 1, small_schema(), Options { leaf_rows: 32 })?
+            defer s.close()
+            for n in 0i64..2 {
+                let _ = s.write(lp.types.Batch { writes: [.Put { row: row_of(n * 40 + i, i) } for i in 0i64..40] })?
+                s.flush()?
+                for f in lp.disk.Disk.list("c")? {
+                    let at = 5u64
+                    if f.ends_with(".unit") { while (try lp.disk_sim.Power.flip("c/$f", at)) is .Ok(_) { at += 4096 } }
+                }
+            }
+        }
+    }
+}

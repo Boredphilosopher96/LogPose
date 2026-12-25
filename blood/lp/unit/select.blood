@@ -2,11 +2,15 @@
 /// from a scan of its column pages where it does not.
 namespace lp.unit
 
-/// The rows matching `f`, before dead rows are removed. Uses indexes where they exist and block scans
-/// elsewhere, cheapest first, and skips a term that can no longer change the result.
-pub fn Unit.select(u: Unit, f: lp.types.Filter) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error } {
+/// The rows of `within` matching `f`. Uses indexes where they exist and block scans elsewhere, cheapest
+/// first. It reads only blocks that hold rows of `within`, and skips a term that can no longer change the result.
+pub fn Unit.select(u: Unit, f: lp.types.Filter, within: lp.rowset.RowSet) -> lp.rowset.RowSet needs { lp.disk.Disk } fails { lp.types.Error }
+    requires within.rows() == u.rows
+{
     u.check(f)?
-    u.answer(f, lp.rowset.RowSet.full(u.rows))?
+    let s = u.answer(f, within)?
+    s.and_with(within)
+    s
 }
 /// Fails if any part of `f` does not fit its field. `answer` may skip that part, depending on the rows.
 priv fn Unit.check(u: Unit, f: lp.types.Filter) fails { lp.types.Error } {
@@ -29,9 +33,11 @@ priv fn Unit.answer(u: Unit, f: lp.types.Filter, within: lp.rowset.RowSet) -> lp
         .True => lp.rowset.RowSet.full(u.rows),
         .And(of) => {
             let left = within.clone()
+            let done = Vec.filled<bool>(of.len(), false)
             for i in u.cheapest_first(of) {
                 if left.count() == 0 { break }
-                let s = u.answer(of[i], left)?
+                if done[i] { continue }
+                let s = if u.interval(of, i, mut done)? is .Some(s) { s } else { u.answer(of[i], left)? }
                 left.and_with(s)
             }
             left
@@ -55,6 +61,26 @@ priv fn Unit.answer(u: Unit, f: lp.types.Filter, within: lp.rowset.RowSet) -> lp
             u.leaf(f, field, within)?
         },
     }
+}
+/// Selects by all comparisons on the field of `of[i]` at once, and marks them done. Each side of a narrow
+/// range may match half the unit. None when an index can't join them: a list or JSON path has many values.
+priv fn Unit.interval(u: Unit, of: [lp.types.Filter], i: u64, mut done: [bool]) -> Option<lp.rowset.RowSet> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let .Compare { field, op, .. } = of[i] else { return .None }
+    if op is .Ne { return .None }
+    let kind = u.columns[u.column(field)?].kind
+    if lp.types.scalar_of(kind) is .None { return .None }
+    let .Some(p) = u.piece(.Index, field) else { return .None }
+    let all = everything()
+    let out = lp.rowset.RowSet.empty(u.rows)
+    for j in 0..of.len {
+        let .Compare { field: other, path, op, value } = of[j] else { continue }
+        if other != field || op is .Ne { continue }
+        done[j] = true
+        let .Some(r) = compare_range(kind, path, op, value)? else { return .Some(out) }
+        all.narrow(r)
+    }
+    u.select_ranges(p, [all], mut out)?
+    .Some(out)
 }
 priv fn complement(s: lp.rowset.RowSet) -> lp.rowset.RowSet {
     let all = lp.rowset.RowSet.full(s.rows())
@@ -128,7 +154,7 @@ priv fn leaf_ranges(k: lp.types.Kind, f: lp.types.Filter) -> Vec<lp.oindex.Range
     match f {
         .Compare { path, op, value, .. } => if compare_range(k, path, op, value)? is .Some(r) { out.push(r) },
         .In { path, values, .. } => {
-            if !(k is .Json) { no_path(path)?; if scalar_of(k) is .None { fail unfit() } }
+            if !(k is .Json) { no_path(path)?; if lp.types.scalar_of(k) is .None { fail unfit() } }
             for v in values { if compare_range(k, path, .Eq, v)? is .Some(r) { out.push(r) } }
         },
         .Contains { value, .. } => if contains_range(k, value)? is .Some(r) { out.push(r) },
@@ -146,39 +172,38 @@ priv fn Unit.scan_column(u: Unit, c: u64, f: lp.types.Filter, within: lp.rowset.
     let kind = u.columns[c].kind
     // Comparisons on a scalar run on the encoded page. Everything else looks at one value at a time.
     let tests: Vec<(lp.types.Cmp, lp.types.Value)> = []
-    let on_page = scalar_of(kind) is .Some(_) && f is .Compare { .. } | .In { .. }
-    if scalar_of(kind) is .Some(of) {
+    let on_page = lp.types.scalar_of(kind) is .Some(_) && f is .Compare { .. } | .In { .. }
+    if lp.types.scalar_of(kind) is .Some(of) {
         if f is .Compare { op, value, .. } { if restate(of, op, value)? is .Some(t) { tests.push(t) } }
         if f is .In { values, .. } { for v in values { if restate(of, .Eq, v)? is .Some(t) { tests.push(t) } } }
     }
     let section = u.must(.Blocks)?
-    let count = u.blocks.len() - 1
     let l = Loaded.new()
     let wants: Vec<Want> = []
-    let firsts: Vec<u32> = []
-    for b in 0..count {
-        let first = b.to_u32() * BLOCK_ROWS
-        if within.count_range(first, std.num.min(first + BLOCK_ROWS, u.rows)) > 0 {
-            wants.push(u.block_want(section, b))
-            firsts.push(first)
-        }
-        if wants.len() < SCAN_BLOCKS && b + 1 < count { continue }
+    let blocks: Vec<Block> = []
+    let next = within.next(0)
+    while next < u.rows {
+        let b = u.block_of(next)
+        wants.push(u.block_want(section, b.n))
+        blocks.push(b)
+        next = within.next(b.end)
+        if wants.len() < SCAN_BLOCKS && next < u.rows { continue }
         u.load(wants, mut l)?
-        for i in 0..firsts.len() {
+        for i in 0..blocks.len() {
+            let b = blocks[i]
             let page = page_in(l.view(u, i), c)?
             if on_page {
-                for t in tests { lp.codec.select(page, t.0, t.1, firsts[i], mut out)? }
+                for t in tests { lp.codec.select(page, t.0, t.1, b.first, mut out)? }
                 continue
             }
-            let end = std.num.min(firsts[i] + BLOCK_ROWS, u.rows)
-            let row = within.next(firsts[i])
-            while row < end {
-                if leaf_matches(kind, false, lp.codec.get(page, row - firsts[i])?, f)? { out.set(row) }
+            let row = within.next(b.first)
+            while row < b.end {
+                if leaf_matches(kind, false, lp.codec.get(page, row - b.first)?, f)? { out.set(row) }
                 row = within.next(row + 1)
             }
         }
         wants.clear()
-        firsts.clear()
+        blocks.clear()
     }
 }
 
@@ -237,7 +262,7 @@ pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: 
     let kind = u.columns[c].kind
     let r = if kind is .Json { json_ordered(path) } else {
         no_path(path)?
-        if scalar_of(kind) is .None { fail unfit() }
+        if lp.types.scalar_of(kind) is .None { fail unfit() }
         everything()
     }
     if from.len > 0 {
@@ -250,14 +275,12 @@ pub fn Unit.walk(u: Unit, field: lp.types.FieldId, path: str, from: [u8], desc: 
     }
     let terms = Terms.new()
     let section = u.must(.Blocks)?
-    for b in 0..u.blocks.len() - 1 {
-        let first = b.to_u32() * BLOCK_ROWS
-        let end = std.num.min(first + BLOCK_ROWS, u.rows)
-        let row = keep.next(first)
-        if row >= end { continue }
-        let page = page_in(u.peek(u.block_want(section, b), mut l)?, c)?
-        while row < end {
-            let one: [lp.types.Value; 1] = [lp.codec.get(page, row - first)?]
+    let row = keep.next(0)
+    while row < u.rows {
+        let b = u.block_of(row)
+        let page = page_in(u.peek(u.block_want(section, b.n), mut l)?, c)?
+        while row < b.end {
+            let one: [lp.types.Value; 1] = [lp.codec.get(page, row - b.first)?]
             terms.add(one, 0, row)?
             row = keep.next(row + 1)
         }

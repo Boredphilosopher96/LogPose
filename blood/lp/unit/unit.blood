@@ -6,14 +6,15 @@
 /// Without one, by key. `RowSet`s, code blocks and vectors therefore line up in a probed cluster.
 ///
 /// Bytes, all little-endian, each section starting on a cache line, every 4 KiB page covered by a checksum:
-///   blocks | key order | per field: index, scored index | metadata | section table | page checksums | footer
+///   blocks | per vector field: vectors, codes, places | scored indexes | key order | rows by key |
+///   indexes | metadata | section table | page checksums | footer
 /// Sections do not start on their own page, so a unit of one row takes about 1 KiB and not 40.
 ///
 /// This file reads. `layout` has the byte format, `build` and `merge` write it, `select` answers filters,
-/// and `terms` turns values and filters into index terms.
+/// `terms` turns values and filters into index terms, and `vectors` does all for vector fields.
 namespace lp.unit
 
-@derive(Copy, Eq, Show) @repr(u8) pub enum Section { Blocks, KeyOrder, Index, Scored }
+@derive(Copy, Eq, Show) @repr(u8) pub enum Section { Blocks, KeyOrder, ByKey, Index, Scored, Vectors, Codes, Places }
 
 /// `held` keeps some or all sections in memory within the engine's budget. A section that does not fit
 /// is read on demand through `Disk`; results are the same and `explain` counts the bytes. The unit's
@@ -29,6 +30,8 @@ pub struct Unit {
     /// The length of every key, or 0 when they differ.
     priv key_width: u32,
     priv columns: Vec<Column>,
+    /// The first block of each group of rows, and after the last one the number of blocks.
+    priv groups: Vec<u32>,
     /// Where each block starts in its section, and after the last one its end.
     priv blocks: Vec<u64>,
 }
@@ -39,24 +42,17 @@ pub fn Unit.rows(u: Unit) -> u32 { u.rows }
 pub fn Unit.bytes(u: Unit) -> u64 { u.size }
 /// Bytes held in memory.
 pub fn Unit.memory(u: Unit) -> u64 {
-    let n = u.held.len() + u.pieces.len() * 40 + u.checks.len() * 4 + u.blocks.len() * 8
-    for c in u.columns { if c.null_rows is .Some(_) { n += u.rows.to_u64() / 8 } }
+    let n = u.held.len() + u.pieces.len() * 40 + u.checks.len() * 4 + u.groups.len() * 4 + u.blocks.len() * 8
+    for c in u.columns { if c.null_rows is .Some(_) { n += u.rows.to_u64() / 8 }; n += c.nodes.len() * 16 }
     n
 }
 /// The open file behind the unit, or `.None` when it lives in memory only. Whoever drops the last
 /// reference to the unit closes it.
 pub fn Unit.file(u: Unit) -> Option<lp.disk.File> { u.file }
 
-/// Vector fields and what encodes them, passed to every build and merge.
-pub struct Plan { pub schema: lp.types.Schema, pub specs: Vec<lp.quant.Spec> }
-
 /// What encodes a vector field. It depends on the schema alone, so a query can ask for it too.
 pub fn spec_of(s: lp.types.Schema, field: lp.types.FieldId) -> Option<lp.quant.Spec> {
-    for f in s.fields {
-        if f.id == field {
-            return if f.kind is .Vector { dim, metric } { .Some(lp.quant.Spec { dim, metric, seed: field.n.to_u64() + 1 }) } else { .None }
-        }
-    }
+    for f in s.fields { if f.id == field { return spec_at(f.id, f.kind) } }
     .None
 }
 
@@ -77,8 +73,7 @@ pub fn Unit.persist(u: Unit, path: str) -> lp.disk.File needs { lp.disk.Disk } f
 }
 /// Opens a file, checks the footer and section table, and loads the sections `resident` accepts. It is
 /// asked once per section, so it can count down a budget. Every byte is checked when it is read, here or later.
-pub fn Unit.open(p: Plan, path: str, resident: (Section, u64) -> bool) -> Unit needs { lp.disk.Disk } fails { lp.types.Error } {
-    check_schema(p.schema)?
+pub fn Unit.open(s: lp.types.Schema, path: str, resident: (Section, u64) -> bool) -> Unit needs { lp.disk.Disk } fails { lp.types.Error } {
     let f = lp.disk.Disk.open(path)?
     errdefer lp.disk.Disk.close(f)
     let size = lp.disk.Disk.size(f)?
@@ -91,10 +86,10 @@ pub fn Unit.open(p: Plan, path: str, resident: (Section, u64) -> bool) -> Unit n
     tail.clear()
     read_range(f, from, size - FOOT_BYTES, mut tail)?
     let sums = tail.view_range(foot.body - from, tail.len())
-    if std.hash.crc32c(sums) != foot.checks_crc { fail .Corrupt { at: "$path page checksums" } }
+    if sum(sums) != foot.checks_crc { fail .Corrupt { at: "$path page checksums" } }
     let checks: Vec<u32> = Vec.from_fn(sums.len / 4) { i => std.bytes.load_u32_le(sums, i * 4) }
     check_pages(tail.view_range(0, foot.body - from), from, checks, foot.id)?
-    let meta = take_meta(tail.view_range(foot.meta - from, foot.table - from), foot.rows, p.schema)?
+    let meta = take_meta(tail.view_range(foot.meta - from, foot.table - from), foot.rows, s)?
     let pieces = take_pieces(tail.view_range(foot.table - from, foot.body - from), foot.pieces, foot.body)?
 
     let wants: Vec<Want> = []
@@ -102,10 +97,17 @@ pub fn Unit.open(p: Plan, path: str, resident: (Section, u64) -> bool) -> Unit n
     for i in 0..pieces.len() { if resident(pieces[i].kind, pieces[i].len) { wants.push(pieces[i].whole()); kept.push(i) } }
     let u = Unit {
         id: foot.id, rows: foot.rows, size, body: foot.body, held: [], file: .Some(f), pieces: move pieces, checks: move checks,
-        key_width: meta.key_width, columns: move meta.columns, blocks: move meta.blocks,
+        key_width: meta.key_width, columns: move meta.columns, groups: move meta.groups, blocks: move meta.blocks,
     }
     let (rows, keys) = (u.rows.to_u64(), u.must(.KeyOrder)?.len)
-    if u.blocks[u.blocks.len() - 1] != u.must(.Blocks)?.len || (if u.key_width == 0 { keys < (rows + 1) * 4 } else { keys != rows * u.key_width.to_u64() }) {
+    let fits = if u.piece(.ByKey, NO_FIELD) is .Some(p) { p.len == rows * 4 } else { true }
+    for c in u.columns {
+        let .Some(spec) = spec_at(c.id, c.kind) else { continue }
+        let nodes = c.nodes.clone()
+        fits = fits && u.section(.Vectors, c.id)?.len == rows * spec.dim.to_u64() * 4 && u.section(.Codes, c.id)?.len == lay_out(spec, mut nodes, u.rows)
+        if u.piece(.Places, c.id) is .Some(p) { fits = fits && p.len == rows * 4 }
+    }
+    if !fits || u.blocks[u.blocks.len() - 1] != u.must(.Blocks)?.len || (if u.key_width == 0 { keys < (rows + 1) * 4 } else { keys != rows * u.key_width.to_u64() }) {
         fail .Corrupt { at: "$path sections" }
     }
     let l = Loaded.new()
@@ -126,16 +128,26 @@ fn Unit.piece(u: Unit, kind: Section, field: lp.types.FieldId) -> Option<Piece> 
     for p in u.pieces { if p.kind == kind && p.field == field { return .Some(p) } }
     .None
 }
-fn Unit.must(u: Unit, kind: Section) -> Piece fails { lp.types.Error } {
-    let .Some(p) = u.piece(kind, NO_FIELD) else { fail .Corrupt { at: "unit ${u.id.n} lacks a section" } }
-    p
-}
+fn Unit.must(u: Unit, kind: Section) -> Piece fails { lp.types.Error } { u.section(kind, NO_FIELD)? }
 /// The column of a field. Naming a field that the schema lacks is the caller's mistake.
 fn Unit.column(u: Unit, field: lp.types.FieldId) -> u64 fails { lp.types.Error } {
     for c in 0..u.columns.len() { if u.columns[c].id == field { return c } }
     fail no_field()
 }
-fn Unit.block_want(u: Unit, blocks: Piece, b: u64) -> Want { blocks.want(u.blocks[b], u.blocks[b + 1] - u.blocks[b]) }
+fn Unit.block_want(u: Unit, blocks: Piece, b: u32) -> Want { let i = b.to_u64(); blocks.want(u.blocks[i], u.blocks[i + 1] - u.blocks[i]) }
+/// A block by number, with the rows `first..end` that it holds.
+@derive(Copy) struct Block { priv n: u32, priv first: u32, priv end: u32 }
+/// The block that holds `row`. Block `k` of the `cut` in a group of `n` rows starts at row `k * n / cut`, rounded up.
+fn Unit.block_of(u: Unit, row: u32) -> Block {
+    let g = row / GROUP_ROWS
+    let start = g * GROUP_ROWS
+    let n = std.num.min(u.rows - start, GROUP_ROWS)
+    let first = u.groups[g.to_u64()]
+    let cut = u.groups[g.to_u64() + 1] - first
+    let k = (row - start) * cut / n
+    Block { n: first + k, first: start + starts_at(k, n, cut), end: start + starts_at(k + 1, n, cut) }
+}
+fn starts_at(k: u32, n: u32, cut: u32) -> u32 { (k * n + cut - 1) / cut }
 /// The page of column `c` in a block.
 fn page_in(block: [u8], c: u64) -> [u8] from { block } fails { lp.types.Error } {
     if block.len < 4 * c + 8 { fail .Corrupt { at: "a unit block ends early" } }
@@ -147,22 +159,6 @@ priv fn slice_of(d: [u8], base: u64, from: u64, to: u64) -> [u8] from { d } fail
     d[from - base..to - base]
 }
 
-/// Rows filed under `node` in vector field `field`, as `from..to`. Empty when there are none. For a
-/// second vector field the range indexes that field's own order, mapped by its node directory.
-pub fn Unit.node_rows(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId) -> (u32, u32) { let _ = field; let _ = node; let _ = u.rows; (0, 0) }
-/// Scores the rows of `node` that are in `keep`, and returns how many it refined.
-pub fn Unit.scan(u: Unit, field: lp.types.FieldId, node: lp.types.NodeId, q: lp.quant.Query, keep: lp.rowset.RowSet, slot: u32, mut top: lp.quant.TopK)
-    -> u32 needs { lp.disk.Disk } fails { lp.types.Error }
-{
-    let _ = field; let _ = node; let _ = lp.rowset.RowSet.rows(keep); let _ = slot; let _ = lp.quant.TopK.bound(top)
-    let _ = lp.quant.scan_block(q, [], [], 0, slot, 0, mut top); let _ = u.rows
-    lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?; 0
-}
-/// Exact distances of `rows`, in order, on the scale of `lp.quant.Hit.dist`: squared L2, `1 - cos`, or
-/// `-dot`. None of the rows has a null vector.
-pub fn Unit.exact(u: Unit, field: lp.types.FieldId, q: [f32], rows: [u32], mut out: Vec<f32>) needs { lp.disk.Disk } fails { lp.types.Error } {
-    let _ = field; let _ = q.len; let _ = u.rows; for _r in rows { out.push(0.0) }; lp.disk.Disk.read_many([], mut std.bytes.Bytes.new())?
-}
 /// The bytes of a field's scored index, for `lp.tindex`. Empty when the field has none. A section that
 /// is not in memory is read into `got`.
 pub fn Unit.scored(u: Unit, field: lp.types.FieldId, mut got: std.bytes.Bytes) -> [u8] from { u, got } needs { lp.disk.Disk } fails { lp.types.Error } {
@@ -175,30 +171,108 @@ pub fn Unit.scored(u: Unit, field: lp.types.FieldId, mut got: std.bytes.Bytes) -
 }
 /// The listed fields of `rows`, in order. Reads every block it needs in one `read_many`.
 pub fn Unit.fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId]) -> Vec<Vec<lp.types.Value>> needs { lp.disk.Disk } fails { lp.types.Error } {
+    let reads: Vec<lp.disk.Read> = []
+    let f = u.plan_fetch(rows, fields, mut reads)?
+    let bytes = std.bytes.Bytes.new()
+    if !reads.is_empty() { lp.disk.Disk.read_many(reads, mut bytes)? }
+    let room = std.u64.MAX
+    u.finish_fetch(f, reads, bytes.view_of(), mut room)?
+}
+/// A fetch whose reads are still to be made, so that several units can share one `read_many`.
+pub struct Fetch {
+    /// What the fetch decodes from, in memory or read.
+    pub bytes: u64,
+    priv rows: Vec<u32>, priv blocks: Vec<u32>,
+    /// The column of each field, and where its vectors start among the wants. Row `i` has the `i`th.
+    priv at: Vec<u64>, priv vectors: Vec<Option<u64>>,
+    priv got: Vec<Got>,
+    /// The reads of this fetch, among all that were planned together.
+    priv from: u64, priv to: u64,
+}
+/// Adds the reads a fetch takes to `reads`.
+pub fn Unit.plan_fetch(u: Unit, rows: [u32], fields: [lp.types.FieldId], mut reads: Vec<lp.disk.Read>) -> Fetch fails { lp.types.Error } {
     let blocks: Vec<u32> = Vec.with_capacity(rows.len)
     for r in rows {
         if r >= u.rows { fail .Invalid { why: "a fetch names a row past the end of its unit" } }
-        blocks.push(r / BLOCK_ROWS)
+        blocks.push(u.block_of(r).n)
     }
     blocks.sort_unstable()
     blocks.dedup()
     let section = u.must(.Blocks)?
     let wants: Vec<Want> = Vec.with_capacity(blocks.len())
-    for b in blocks { wants.push(u.block_want(section, b.to_u64())) }
-    let l = Loaded.new()
-    u.load(wants, mut l)?
+    let scalars = false
+    for f in fields { if spec_at(f, u.columns[u.column(f)?].kind) is .None { scalars = true } }
+    if !scalars { blocks.clear() }
+    for b in blocks { wants.push(u.block_want(section, b)) }
     let at: Vec<u64> = Vec.with_capacity(fields.len)
-    for f in fields { at.push(u.column(f)?) }
-    let out: Vec<Vec<lp.types.Value>> = Vec.with_capacity(rows.len)
-    for r in rows {
-        let block = l.view(u, blocks.binary_search(r / BLOCK_ROWS) ?? 0)
-        let row: Vec<lp.types.Value> = Vec.with_capacity(fields.len)
-        for c in at { row.push(lp.codec.get(page_in(block, c)?, r % BLOCK_ROWS)?) }
+    let vectors: Vec<Option<u64>> = Vec.with_capacity(fields.len)
+    for f in fields {
+        let c = u.column(f)?
+        at.push(c)
+        let .Some(s) = spec_at(f, u.columns[c].kind) else { vectors.push(.None); continue }
+        vectors.push(.Some(wants.len()))
+        for w in u.vector_wants(f, s, rows)? { wants.push(w) }
+    }
+    let from = reads.len()
+    let l = Loaded.new()
+    u.place(wants, mut l, mut reads)?
+    let bytes = 0u64
+    for w in wants { bytes += w.len }
+    Fetch { bytes, rows: rows.to_vec(), blocks: move blocks, at: move at, vectors: move vectors, got: move l.got, from, to: reads.len() }
+}
+/// The rows of a planned fetch. `bytes` is what `read_many` returned for all of `reads`. Takes the size of
+/// the values from `room`, and fails `Invalid` when they don't fit: equal values are stored once, so a few
+/// bytes can decode to many.
+pub fn Unit.finish_fetch(u: Unit, f: Fetch, reads: [lp.disk.Read], bytes: [u8], mut room: u64) -> Vec<Vec<lp.types.Value>> fails { lp.types.Error } {
+    let start = size_of(reads[..f.from])
+    let mine = bytes[start..start + size_of(reads[f.from..f.to])]
+    u.check_reads(reads[f.from..f.to], mine)?
+    let out: Vec<Vec<lp.types.Value>> = Vec.with_capacity(f.rows.len())
+    for i in 0..f.rows.len() {
+        let r = f.rows[i]
+        let row: Vec<lp.types.Value> = Vec.with_capacity(f.at.len())
+        for c in 0..f.at.len() {
+            let .Some(first) = f.vectors[c] else {
+                let b = u.block_of(r)
+                row.push(lp.codec.get(page_in(f.got[f.blocks.binary_search(b.n) ?? 0].of(u, mine), f.at[c])?, r - b.first)?)
+                continue
+            }
+            if u.is_null_at(f.at[c], r) { row.push(.Null); continue }
+            let v: Vec<f32> = []
+            read_floats(f.got[first + i].of(u, mine), mut v)
+            row.push(.Vector(move v))
+        }
+        for x in row {
+            let n = bytes_of(x)
+            if n > room { fail .Invalid { why: "the values take too many bytes: ask for fewer rows or fields" } }
+            room -= n
+        }
         out.push(move row)
     }
     out
 }
+priv fn bytes_of(x: lp.types.Value) -> u64 {
+    match x {
+        .Null | .Bool(_) | .I64(_) | .F64(_) | .Time(_) => 8,
+        .Str(s) | .Json(s) => s.len(),
+        .Bytes(b) => b.len(),
+        .List(of) => { let n = 0u64; for y in of { n += bytes_of(y) }; n },
+        .Vector(f) => f.len() * 4,
+        .Sparse { dims, .. } => dims.len() * 8,
+    }
+}
 
+fn Unit.is_null_at(u: Unit, c: u64, row: u32) -> bool {
+    if u.columns[c].null_rows is .Some(set) { set.has(row) } else { u.columns[c].nulls == u.rows }
+}
+
+/// The row of the `k`th key.
+fn Unit.row_of_key(u: Unit, k: u32, mut l: Loaded) -> u32 needs { lp.disk.Disk } fails { lp.types.Error } {
+    let .Some(p) = u.piece(.ByKey, NO_FIELD) else { return k }
+    let row = std.bytes.load_u32_le(u.peek(p.want(k.to_u64() * 4, 4), mut l)?, 0)
+    if row >= u.rows { fail .Corrupt { at: "unit ${u.id.n} rows by key" } }
+    row
+}
 /// Rows whose keys a walk over all of them reads at once.
 priv const KEY_SPAN: u32 = 8192
 /// The keys of rows `from..to`, in memory or read from the file.
@@ -259,17 +333,23 @@ pub fn Unit.each_hash(u: Unit, each: (u64, u32) -> ()) needs { lp.disk.Disk } fa
         each(lp.keymap.hash(w.key(u, row)?), row)
     }
 }
-/// Calls `each` with rows in key order from the first key at or after `from`, until it returns false.
+/// Calls `each` with rows in key order from the first key at or after `from`, until it returns false. In a
+/// unit with vectors this jumps around the file, so keep `KeyOrder` and `ByKey` in memory there.
 pub fn Unit.keys_from(u: Unit, from: [u8], each: ([u8], u32) -> bool) needs { lp.disk.Disk } fails { lp.types.Error } {
     let w = KeyWindow.new()
+    let l = Loaded.new()
+    // Neighbours in key order are neighbours in the file only when rows are in key order.
+    let span: u32 = if u.piece(.ByKey, NO_FIELD) is .None { KEY_SPAN } else { 1 }
     let (lo, hi): (u32, u32) = (0, u.rows)
     while lo < hi {
         let m = lo + (hi - lo) / 2
-        u.show_keys(m, 1, mut w)?
-        if std.bytes.cmp(w.key(u, m)?, from) is .Less { lo = m + 1 } else { hi = m }
+        let row = u.row_of_key(m, mut l)?
+        u.show_keys(row, 1, mut w)?
+        if std.bytes.cmp(w.key(u, row)?, from) is .Less { lo = m + 1 } else { hi = m }
     }
-    for row in lo..u.rows {
-        u.show_keys(row, KEY_SPAN, mut w)?
+    for k in lo..u.rows {
+        let row = u.row_of_key(k, mut l)?
+        u.show_keys(row, span, mut w)?
         if !each(w.key(u, row)?, row) { return }
     }
 }

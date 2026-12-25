@@ -4,9 +4,9 @@ Package {
     entry: "lp.vecbench.main"
     caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "lp.kern" }
-        Dep { name: "lp.quant" }
-        Dep { name: "lp.router" }
+        Dep { name: "lp.kern", allow_ffi: true }
+        Dep { name: "lp.quant", allow_ffi: true }
+        Dep { name: "lp.router", allow_ffi: true }
         Dep { name: "lp.types" }
     ]
 }

@@ -1,0 +1,242 @@
+/// The routes, and the reactors that serve them: threads that each own a share of the connections, parse
+/// requests and answer the cheap ones, which includes a get of a row in memory. Everything that may take long or
+/// wait for the disk runs on workers, so many writers can wait at once and share one sync.
+namespace lp.server
+
+/// There is one reactor per CPU, but not more than this.
+priv const REACTORS: u64 = 4
+/// A get with a longer body is left to a worker.
+priv const SHORT_BODY: u64 = 4096
+/// Requests of one reactor that may run or wait for the disk at once. Fewer where a container allows fewer threads.
+priv const WORKERS: u64 = 32
+/// Requests of one reactor that may wait or run. More are refused with 503.
+priv const QUEUE: u64 = 1024
+priv const MAX_BODY: u64 = 33_554_432
+
+priv const LIST: u32 = 1
+priv const CREATE: u32 = 2
+priv const DESCRIBE: u32 = 3
+priv const DROP: u32 = 4
+priv const WRITE: u32 = 5
+priv const GET: u32 = 6
+priv const QUERY: u32 = 7
+priv const COUNT: u32 = 8
+priv const HEALTH: u32 = 9
+
+priv fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let heavy: http.BodyPlan = .Worker {}
+    b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
+    b.add_with_plan(.Get, "/v1/collections", LIST, .Discard)?
+    b.add_with_plan(.Put, "/v1/collections/{name}", CREATE, heavy)?
+    b.add_with_plan(.Get, "/v1/collections/{name}", DESCRIBE, .Discard)?
+    b.add_with_plan(.Delete, "/v1/collections/{name}", DROP, heavy)?
+    b.add_with_plan(.Post, "/v1/collections/{name}/write", WRITE, heavy)?
+    b.add_with_plan(.Post, "/v1/collections/{name}/get", GET, heavy)?
+    b.add_with_plan(.Post, "/v1/collections/{name}/query", QUERY, heavy)?
+    b.add_with_plan(.Post, "/v1/collections/{name}/count", COUNT, heavy)?
+}
+
+/// Answers every route on the calling thread. Under a worker lane only the cheap ones come here.
+pub layer Api: http.Exchange needs { lp.engine.Engine } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b)? }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(answer_now(req) ?? answer(req)) }
+}
+pub layer Workers: http.WorkerHandler needs { lp.engine.Engine } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(answer(req)) }
+}
+
+/// The reply to a get, unless that would wait.
+priv fn answer_now(req: http.Request) -> Option<http.Response> needs { lp.engine.Engine } {
+    if req.route_id() != GET || req.body_bytes().len > SHORT_BODY { return .None }
+    let w = std.json.Writer.with_capacity(256)
+    try {
+        provide { GetNow } { let _ = run(req, mut w)? }
+        .Some(good(200, move w))
+    } catch { lp.types.Error.Busy => .None, e => .Some(refuse(e)) }
+}
+priv layer GetNow: lp.engine.Engine needs { lp.engine.Engine } {
+    fn get(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } { lp.engine.Engine.get_cached(id, key, fields)? }
+    ..
+}
+/// Keeps from the workers what the reactor can answer now.
+priv layer NowOrWorker: http.WorkerLane needs { http.WorkerLane, lp.engine.Engine } {
+    let ready: std.sync.Mutex<Vec<http.OffloadResult<http.Outcome>>> = std.sync.Mutex.new([])
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let now = answer_now(req)
+        if move now is .Some(r) {
+            ready.with({ mut v => v.push(http.OffloadResult { conn, value: .Reply(move r) }) })
+            return .Ok(())
+        }
+        http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let mine = ready.with({ mut v => std.mem.replace(mut v, []) })
+        let n = mine.len()
+        for x in move mine { out.push(move x) }
+        n + http.WorkerLane.drain_into(reactor_id, mut out)
+    }
+    ..
+}
+
+priv fn good(status: u16, move w: std.json.Writer) -> http.Response { http.Response { status, content_type: "application/json", headers: "", body: .Bytes(w.finish_bytes().into_vec()) } }
+priv fn answer(req: http.Request) -> http.Response needs { lp.engine.Engine } {
+    if http.unmatched_response(req) is .Some(r) {
+        let e = reply_error(r.status, if r.status == 405 { "method_not_allowed" } else { "not_found" }, "there is no such route")
+        e.headers = r.headers
+        return e
+    }
+    let w = std.json.Writer.with_capacity(256)
+    try {
+        let status = run(req, mut w)?
+        good(status, move w)
+    } catch { e => refuse(e) }
+}
+
+/// Runs one request and writes its JSON reply. Returns the status.
+priv fn run(req: http.Request, mut w: std.json.Writer) -> u16 needs { lp.engine.Engine } fails { lp.types.Error } {
+    let name = req.param(0) ?? ""
+    match req.route_id() {
+        HEALTH => { w.begin_object(); w.field_str("status", "ok"); w.end_object() },
+        LIST => {
+            w.begin_object(); w.key("collections"); w.begin_array()
+            for c in lp.engine.Engine.list() { w.str(c) }
+            w.end_array(); w.end_object()
+        },
+        CREATE => {
+            let doc = lp.server.wire.parse(req.body_bytes())?
+            let schema = lp.server.wire.read_schema(doc.root())?
+            lp.engine.Engine.create(name, move schema)?
+            w.begin_object(); w.field_str("created", name); w.end_object()
+            return 201
+        },
+        DESCRIBE => {
+            let at = lp.engine.Engine.find(name)?
+            let s = lp.engine.Engine.stats(at.id)?
+            w.begin_object()
+            w.field_str("name", name)
+            w.key("schema"); lp.server.wire.write_schema(mut w, at.schema)
+            w.key("stats"); w.begin_object()
+            w.field_u64("rows", s.rows); w.field_u64("units", s.units.to_u64())
+            w.field_u64("memory", s.memory); w.field_u64("unflushed", s.unflushed)
+            w.end_object()
+            w.end_object()
+        },
+        DROP => { lp.engine.Engine.drop(name)?; w.begin_object(); w.field_str("dropped", name); w.end_object() },
+        WRITE => {
+            let at = lp.engine.Engine.find(name)?
+            let doc = lp.server.wire.parse(req.body_bytes())?
+            let batch = lp.server.wire.read_batch(doc.root(), at.schema)?
+            lp.engine.Engine.write(at.id, move batch)?
+            w.begin_object(); w.end_object()
+        },
+        GET => {
+            let at = lp.engine.Engine.find(name)?
+            let doc = lp.server.wire.parse(req.body_bytes())?
+            let (key, fields) = lp.server.wire.read_get(doc.root(), at.schema)?
+            let row = lp.engine.Engine.get(at.id, key, fields)? ?? fail .NotFound
+            w.begin_object(); w.key("row"); lp.server.wire.write_row(mut w, at.schema, fields, row); w.end_object()
+        },
+        QUERY => {
+            let at = lp.engine.Engine.find(name)?
+            let doc = lp.server.wire.parse(req.body_bytes())?
+            let q = lp.server.wire.read_query(doc.root(), at.schema)?
+            let page = lp.engine.Engine.query(at.id, q)?
+            lp.server.wire.write_page(mut w, at.schema, q, page)
+        },
+        COUNT => {
+            let at = lp.engine.Engine.find(name)?
+            let doc = lp.server.wire.parse(req.body_bytes())?
+            let n = lp.engine.Engine.count(at.id, lp.server.wire.read_count(doc.root(), at.schema)?)?
+            w.begin_object(); w.field_u64("count", n); w.end_object()
+        },
+        _ => fail .NotFound,
+    }
+    200
+}
+
+/// Every error reply is `{"error": {"code", "message"}}`. The code is for programs and never changes.
+priv fn refuse(e: lp.types.Error) -> http.Response {
+    match e {
+        .Invalid(why) => reply_error(400, "invalid", why),
+        .NotFound => reply_error(404, "not_found", "there is no such collection or row"),
+        .Busy => reply_error(503, "busy", "the server is behind on background work. Try again shortly").with_added_header("Retry-After", "1"),
+        .Corrupt(at) => reply_error(500, "corrupt", "stored data is damaged at $at"),
+        .Io { code, at } => reply_error(500, "io", "the disk failed with error $code at $at"),
+        .Unknown(at) => reply_error(500, "unknown", "the change may or may not have been saved ($at). If the log failed, writes are refused until the server restarts"),
+    }
+}
+priv fn reply_error(status: u16, code: str, message: str) -> http.Response {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object(); w.key("error"); w.begin_object()
+    w.field_str("code", code); w.field_str("message", message)
+    w.end_object(); w.end_object()
+    good(status, move w)
+}
+
+/// Why a server could not start, or stopped by itself.
+@derive(Show) pub enum Failed { Io { at: str }, TooManyWorkers { requested: u64, limit: u64 }, Routes }
+
+/// `up` counts the reactors that listen.
+priv struct Stop { priv now: std.sync.Atomic<bool>, priv up: std.sync.Atomic<u64> }
+priv layer StopWhen(stop: std.sync.Shared<Stop>): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction { if stopping(stop) { .Stop } else { .Continue } }
+}
+priv fn stopping(stop: std.sync.Shared<Stop>) -> bool { stop.with { s => s.now.load(.Acquire) } }
+priv fn halt(stop: std.sync.Shared<Stop>) { stop.with { s => s.now.store(true, .Release) } }
+
+/// Serves until SIGINT or SIGTERM, then gives open requests five seconds to finish. Says on standard error where it
+/// listens, since port 0 picks a free one. `signals` has to be opened before any thread starts, or the
+/// signal ends the process at once.
+pub fn serve(addr: u32, port: u16, signals: std.sys.SignalWatcher)
+    needs { lp.engine.Engine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { Failed }
+{
+    let stop = std.sync.Shared.new(Stop { now: std.sync.Atomic.new(false), up: std.sync.Atomic.new(0) })
+    defer stop.release()
+    scope {
+        let served = fork { let r = try react_all(addr, port, stop); halt(stop); r.err() }
+        while !stopping(stop) && (std.sys.Signals.try_recv(signals) ?? .None) is .None { std.sys.Clock.sleep(std.time.millis(20)) }
+        halt(stop)
+        if std.tasks.Task.join_ok(move served) is .Some(e) { fail e }
+    }
+}
+priv fn react_all(addr: u32, port: u16, stop: std.sync.Shared<Stop>)
+    needs { lp.engine.Engine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Failed }
+{
+    let port = free_port(addr, port) catch { std.sys.IoError { path, kind } => fail .Io { at: "$path: $kind" } }
+    let n = std.num.clamp(std.tasks.Tasks.width(), 1, REACTORS)
+    let ends = std.tasks.run_workers(n) { _i => let r = try react(addr, port, n, stop); halt(stop); r.err() }
+    for e in move ends { if e is .Some(why) { fail why } }
+}
+/// The port to listen on. The reactors share it, which would let a second server share it too, so this fails if
+/// anyone listens there already.
+priv fn free_port(addr: u32, port: u16) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let probe = http.listen_on(addr, port)?
+    let got = try std.sys.Net.local_port(probe)
+    std.sys.Net.close_quiet(move probe)
+    match got { .Ok(p) => p, .Err(e) => fail e }
+}
+/// One of `n` reactors, with workers of its own.
+priv fn react(addr: u32, port: u16, n: u64, stop: std.sync.Shared<Stop>)
+    needs { lp.engine.Engine, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { Failed }
+{
+    let workers = std.num.min(WORKERS, http.WorkerPool.max_workers() / n)
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: QUEUE, retry_after_secs: .Some(1) }, workers, max_response_bytes: 134_217_728 }) catch {
+        e => fail .TooManyWorkers { requested: e.requested, limit: e.limit }
+    }
+    defer pool.release()
+    scope {
+        let working = fork { run_workers(pool) }
+        defer std.tasks.Task.join_ok(move working)
+        defer pool.close()
+        provide { http.SseHub.None, Api, http.PipeLane.None, StopWhen(stop), http.WorkerLane.FromPool(pool) } { provide { NowOrWorker } {
+            try {
+                let config = http.ServerConfig { addr, port, reuseport: true, config: http.Config { max_body: MAX_BODY, idle_ms: 300_000 }, tick_ms: .Some(100) }
+                let (server, handle) = http.BoundServer.bind(config)?
+                handle.release()
+                if stop.with({ s => s.up.fetch_add(1, .AcqRel) }) + 1 == n { std.sys.Stdio.eprintln("listening on port $port") }
+                server.run()?
+            } catch { std.sys.IoError { path, kind } => fail .Io { at: "$path: $kind" }, _ => fail .Routes }
+        } }
+    }
+}
+priv fn run_workers(pool: http.WorkerPool) needs { lp.engine.Engine, std.tasks.Tasks } { provide { Workers, http.SseHub.None } { pool.run() } }

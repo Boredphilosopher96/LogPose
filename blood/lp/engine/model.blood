@@ -1,0 +1,172 @@
+/// The slow twin of the engine: every collection is a sorted list of rows, and every read visits all of
+/// them. Tests compare the real engine with it, and the server runs on it in its own tests.
+namespace lp.engine
+
+priv struct ModelRow { priv key: Vec<u8>, priv values: Vec<lp.types.Value> }
+priv struct ModelTable { priv id: u32, priv name: str, priv schema: lp.types.Schema, priv rows: Vec<ModelRow> }
+
+pub layer Engine.Model: Engine {
+    let tables: std.sync.Mutex<Vec<ModelTable>> = std.sync.Mutex.new<Vec<ModelTable>>([])
+    let next: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+
+    fn create(name: str, move s: lp.types.Schema) fails { lp.types.Error } {
+        check_name(name)?
+        lp.collection.check_schema(s)?
+        tables.with { mut ts =>
+            if model_find(ts, name) is .Some(_) { fail taken(name) }
+            ts.push(ModelTable { id: next.fetch_add(1, .Relaxed), name: name.clone(), schema: s, rows: [] })
+        }
+    }
+    fn drop(name: str) fails { lp.types.Error } {
+        tables.with { mut ts => let i = model_find(ts, name) ?? fail .NotFound; let _ = ts.swap_remove(i) ?? fail .NotFound }
+    }
+    fn list() -> Vec<str> {
+        let names = tables.with { ts => [t.name.clone() for t in ts] }
+        names.sort()
+        names
+    }
+    fn find(name: str) -> Target fails { lp.types.Error } {
+        tables.with { ts => let i = model_find(ts, name) ?? fail .NotFound; Target { id: ts[i].id, schema: ts[i].schema.clone() } }
+    }
+    fn write(id: u32, move b: lp.types.Batch) fails { lp.types.Error } {
+        tables.with { mut ts => let i = model_at(ts, id)?; model_write(mut ts[i], b)? }
+    }
+    fn get_cached(_id: u32, _key: [lp.types.Value], _fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } { fail .Busy }
+    fn get(id: u32, key: [lp.types.Value], fields: [lp.types.FieldId]) -> Option<Vec<lp.types.Value>> fails { lp.types.Error } {
+        tables.with { ts =>
+            let i = model_at(ts, id)?
+            lp.collection.check_key(ts[i].schema, key)?
+            let k = encoded(key)?
+            let (at, found) = model_seek(ts[i].rows, k)
+            if found { .Some(pick(ts[i].schema, ts[i].rows[at].values, fields)?) } else { .None }
+        }
+    }
+    fn query(id: u32, q: lp.query.Query) -> lp.query.Page fails { lp.types.Error } {
+        tables.with { ts => model_query(ts[model_at(ts, id)?], q)? }
+    }
+    fn count(id: u32, f: lp.types.Filter) -> u64 fails { lp.types.Error } {
+        tables.with { ts =>
+            let i = model_at(ts, id)?
+            let n: u64 = 0
+            let _ = lp.unit.matches(ts[i].schema, blank(ts[i].schema), f)?
+            for r in ts[i].rows { if lp.unit.matches(ts[i].schema, r.values, f)? { n += 1 } }
+            n
+        }
+    }
+    fn stats(id: u32) -> lp.collection.Stats fails { lp.types.Error } {
+        tables.with { ts =>
+            let i = model_at(ts, id)?
+            lp.collection.Stats { rows: ts[i].rows.len(), units: 1, memory: 0, unflushed: 0 }
+        }
+    }
+}
+
+priv fn model_find(ts: Vec<ModelTable>, name: str) -> Option<u64> { ts.find_index { t => t.name == name } }
+priv fn model_at(ts: Vec<ModelTable>, id: u32) -> u64 fails { lp.types.Error } { ts.find_index({ t => t.id == id }) ?? fail .NotFound }
+
+fn encoded(values: [lp.types.Value]) -> Vec<u8> fails { lp.types.Error } {
+    let b = std.bytes.Bytes.new()
+    lp.types.encode_key(values, mut b)?
+    b.into_vec()
+}
+/// Where `key` is, or where it would go.
+priv fn model_seek(rows: [ModelRow], key: [u8]) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = rows.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(rows[mid].key, key) { .Less => lo = mid + 1, .Equal => return (mid, true), .Greater => hi = mid }
+    }
+    (lo, false)
+}
+priv fn key_of_row(s: lp.types.Schema, row: [lp.types.Value]) -> Vec<u8> fails { lp.types.Error } { encoded(pick(s, row, s.key)?)? }
+priv fn index_of(s: lp.types.Schema, id: lp.types.FieldId) -> u64 fails { lp.types.Error } {
+    s.fields.find_index { f => f.id == id } ?? fail .Invalid { why: "there is no field number ${id.n}" }
+}
+priv fn pick(s: lp.types.Schema, row: [lp.types.Value], fields: [lp.types.FieldId]) -> Vec<lp.types.Value> fails { lp.types.Error } {
+    let out: Vec<lp.types.Value> = Vec.with_capacity(fields.len)
+    for id in fields { out.push(row[index_of(s, id)?].clone()) }
+    out
+}
+
+/// Applies the writes in order, or none of them.
+priv fn model_write(mut t: ModelTable, b: lp.types.Batch) fails { lp.types.Error } {
+    if b.writes.is_empty() { fail .Invalid { why: "a write needs at least one row" } }
+    for w in b.writes { match w { .Put(row) => lp.collection.check_row(t.schema, row)?, .Delete(key) => lp.collection.check_key(t.schema, key)? } }
+    for w in b.writes {
+        match w {
+            .Put(row) => {
+                let key = key_of_row(t.schema, row)?
+                let (at, found) = model_seek(t.rows, key)
+                let new = ModelRow { key, values: row.clone() }
+                if found { t.rows[at] = new } else { t.rows.insert(at, new) ?? {} }
+            },
+            .Delete(key) => {
+                let (at, found) = model_seek(t.rows, encoded(key)?)
+                if found { let _ = t.rows.remove(at) ?? fail .NotFound }
+            },
+        }
+    }
+}
+
+priv struct Scored { priv score: f32, priv row: u64, priv sort: Vec<u8> }
+
+priv fn blank(s: lp.types.Schema) -> Vec<lp.types.Value> { s.fields.map() { _f => .Null } }
+priv fn model_query(t: ModelTable, q: lp.query.Query) -> lp.query.Page fails { lp.types.Error } {
+    if q.limit == 0 || q.limit > lp.query.MAX_LIMIT { fail .Invalid { why: "limit must be 1 to ${lp.query.MAX_LIMIT}" } }
+    if q.rank.len() > 1 { fail .Invalid { why: "the model ranks by one field" } }
+    // An empty table refuses what a full one would.
+    let _ = lp.unit.matches(t.schema, blank(t.schema), q.filter)?
+    for r in q.rank { let _ = score_of(t.schema, blank(t.schema), r)? }
+    let hits: Vec<Scored> = []
+    for i in 0..t.rows.len() {
+        let r = t.rows[i]
+        if !lp.unit.matches(t.schema, r.values, q.filter)? { continue }
+        if q.rank.is_empty() {
+            let sort = r.key.clone()
+            if q.order is .Some(o) {
+                let v = r.values[index_of(t.schema, o.field)?]
+                // Rows without a value come last, in either direction.
+                sort = [if v is .Null { 1u8 } else { 0u8 }]
+                if !(v is .Null) { for b in encoded([v.clone()])? { sort.push(if o.desc { ~b } else { b }) } }
+                sort.append_copy(r.key)
+            }
+            if q.after is .Some(a) && !(std.bytes.cmp(sort, a) is .Greater) { continue }
+            hits.push(Scored { score: 0.0, row: i, sort })
+        } else if score_of(t.schema, r.values, q.rank[0])? is .Some(score) { hits.push(Scored { score, row: i, sort: [] }) }
+    }
+    if q.rank.is_empty() { hits.sort_by { a, b => std.bytes.cmp(a.sort, b.sort) } }
+    else { hits.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.row.cmp(b.row) } } }
+    let n = std.num.min(hits.len(), q.limit.to_u64())
+    let rows: Vec<lp.query.Row> = Vec.with_capacity(n)
+    for h in hits[..n] {
+        let r = t.rows[h.row]
+        rows.push(lp.query.Row { score: h.score, values: pick(t.schema, r.values, q.fields)? })
+    }
+    let next: Option<Vec<u8>> = if q.rank.is_empty() && n > 0 && n < hits.len() { .Some(hits[n - 1].sort.clone()) } else { .None }
+    lp.query.Page { seq: lp.types.Seq { n: 0 }, rows, next, explain: .None }
+}
+/// Higher is better: minus the squared distance, the cosine, or the dot product. `.None` for a null.
+priv fn score_of(s: lp.types.Schema, row: [lp.types.Value], r: lp.query.Rank) -> Option<f32> fails { lp.types.Error } {
+    match r {
+        .Near { field, vector, .. } => {
+            let i = index_of(s, field)?
+            let .Vector { metric, dim } = s.fields[i].kind else { fail .Invalid { why: "'${s.fields[i].name}' is not a vector field" } }
+            if vector.len() != dim.to_u64() { fail .Invalid { why: "the query vector has another dimension" } }
+            let .Vector(x) = row[i] else { return .None }
+            .Some(match metric {
+                .L2 => { let sum: f32 = 0.0; for j in 0..x.len() { let d = x[j] - vector[j]; sum += d * d }; -sum },
+                .Dot => dot(x, vector),
+                .Cosine => dot(x, vector) / (dot(x, x) * dot(vector, vector)).sqrt(),
+            })
+        },
+        .Sparse { field, dims, weights } => {
+            let .Sparse { dims: d, weights: w } = row[index_of(s, field)?] else { return .None }
+            let sum: f32 = 0.0
+            for i in 0..dims.len() { for j in 0..d.len() { if dims[i] == d[j] { sum += weights[i] * w[j] } } }
+            if sum > 0.0 { .Some(sum) } else { .None }
+        },
+        .Words { .. } => fail .Invalid { why: "the model does not rank words" },
+    }
+}
+priv fn dot(a: [f32], b: [f32]) -> f32 { let sum: f32 = 0.0; for i in 0..a.len { sum += a[i] * b[i] }; sum }

@@ -1,7 +1,7 @@
 /// Recall and speed of kern, quant and router on real embeddings, without the rest of the engine.
 ///
 ///     BLOOD_CPU=native blood build lp.vecbench.main -o vecbench
-///     ./vecbench rows.f32 queries.f32 DIM [ROWS_PER_CLUSTER] [EXT_BITS]
+///     ./vecbench rows.f32 queries.f32 DIM [ROWS_PER_CLUSTER]
 ///
 /// Speed is the median of three rounds on one core. It leaves out evaluating the filter.
 ///
@@ -31,7 +31,7 @@ priv fn row_of(v: [f32], dim: u64, i: u64) -> [f32] { v[i * dim..(i + 1) * dim] 
 priv fn ms(from: u64) -> str { "${(std.perf.now_ns() - from) / 1_000_000} ms" }
 
 /// The leaf of every row, on all cores.
-priv fn assign(r: lp.router.Router, x: [f32], dim: u64) -> Vec<lp.types.NodeId> needs { std.tasks.Tasks } {
+priv fn assign(r: lp.router.Router, x: [f32], dim: u64) -> Vec<lp.types.NodeId> needs { std.tasks.Tasks, lp.kern.Ahead } {
     let part: u64 = 4096
     let starts = [i * part for i in 0..(x.len / dim + part - 1) / part]
     let found = std.tasks.par_map_dynamic(starts, 1) { from =>
@@ -59,7 +59,7 @@ priv fn order(owner: [lp.types.NodeId], nodes: u64) -> (Vec<u64>, Vec<u32>) {
 }
 
 /// Splits until no leaf holds over `1.5 * size` rows, as the engine does while it merges.
-priv fn build(spec: lp.quant.Spec, x: [f32], size: u64) -> Index needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn build(spec: lp.quant.Spec, x: [f32], size: u64) -> Index needs { std.sys.Stdio, std.tasks.Tasks, lp.kern.Ahead } fails { std.sys.IoError } {
     let dim = spec.dim.to_u64()
     let router = lp.router.Router.new(spec.dim, spec.metric)
     let t0 = std.perf.now_ns()
@@ -117,7 +117,7 @@ priv fn kth(t: lp.quant.TopK, mut best: Vec<f32>) -> f32 {
 
 /// One search: nodes nearest first until the next cannot improve the `K`-th hit, then exact distances
 /// for the pool. `keep` holds a mask per 32 places, counted from each node's start.
-priv fn search(ix: Index, x: [f32], v: [f32], beta: f32, keep: [Vec<u32>], mut q: lp.quant.Query, mut pool: lp.quant.TopK, mut top: lp.quant.TopK, mut best: Vec<f32>, mut cost: Cost) {
+priv fn search(ix: Index, x: [f32], v: [f32], beta: f32, keep: [Vec<u32>], mut q: lp.quant.Query, mut pool: lp.quant.TopK, mut top: lp.quant.TopK, mut best: Vec<f32>, mut cost: Cost) needs { lp.kern.Ahead } {
     let dim = ix.spec.dim.to_u64()
     let block = ix.spec.near_block()
     let each = 32 * ix.spec.ext_bytes()
@@ -126,25 +126,25 @@ priv fn search(ix: Index, x: [f32], v: [f32], beta: f32, keep: [Vec<u32>], mut q
     top.clear()
     let last = std.f32.INFINITY
     let walk = ix.router.walk(v, beta)
-    while walk.next() is .Some(step) {
+    while walk.next(ix.router) is .Some(step) {
         if step.key > last { break }
         let n = step.id.n.to_u64()
         if ix.codes[n].near.len() == 0 { continue }
         lp.quant.Query.aim(mut q, ix.router.centroid(step.id))
         let near: [u8] = ix.codes[n].near.view_of()
         let ext: [u8] = ix.codes[n].ext.view_of()
+        let rows = ix.rows[ix.starts[n]..ix.starts[n + 1]]
         cost.leaves += 1
         for b in 0..near.len / block {
             let mask = keep[n][b]
             if mask == 0 { continue }
             cost.codes += 32
-            cost.refined += lp.quant.scan_block(q, near[b * block..], ext[b * each..], mask, step.id.n, (32 * b).to_u32(), mut pool).to_u64()
+            cost.refined += lp.quant.scan_block(q, near[b * block..], ext[b * each..], mask, 0, rows[32 * b..std.num.min(32 * b + 32, rows.len)], mut pool).to_u64()
         }
         last = kth(pool, mut best)
     }
     for h in pool.hits() {
-        let row = ix.rows[ix.starts[h.unit.to_u64()] + h.row.to_u64()]
-        top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row, exact: true })
+        top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, h.row.to_u64())), unit: 0, row: h.row })
     }
 }
 
@@ -156,11 +156,11 @@ priv fn allowed(rule: Rule, row: u32, near: bool) -> bool {
         .FarClusters => !near && std.rand.splitmix_mix(row.to_u64()) % 10 == 0
     }
 }
-priv fn masks(ix: Index, rule: Rule, v: [f32]) -> Vec<Vec<u32>> {
+priv fn masks(ix: Index, rule: Rule, v: [f32]) -> Vec<Vec<u32>> needs { lp.kern.Ahead } {
     let near = Set.new<u32>()
     if rule is .FarClusters {
         let walk = ix.router.walk(v, 0.0)
-        for _i in 0..20u64 { if walk.next() is .Some(s) { near.insert(s.id.n) } }
+        for _i in 0..20u64 { if walk.next(ix.router) is .Some(s) { near.insert(s.id.n) } }
     }
     let out: Vec<Vec<u32>> = []
     for n in 0..ix.codes.len() {
@@ -180,13 +180,13 @@ priv fn truth(ix: Index, x: [f32], v: [f32], keep: [Vec<u32>]) -> Vec<u32> {
         for i in 0..ix.starts[n + 1] - ix.starts[n] {
             if (keep[n][i / 32] >> (i % 32).to_u32()) & 1 == 0 { continue }
             let row = ix.rows[ix.starts[n] + i]
-            top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row, exact: true })
+            top.offer(lp.quant.Hit { dist: lp.quant.exact(ix.spec.metric, v, row_of(x, dim, row.to_u64())), unit: 0, row })
         }
     }
     [h.row for h in top.sorted()]
 }
 
-priv fn run(ix: Index, x: [f32], qs: [f32], name: str, rule: Rule, queries: u64, pools: [u32], betas: [f32]) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run(ix: Index, x: [f32], qs: [f32], name: str, rule: Rule, queries: u64, pools: [u32], betas: [f32]) needs { std.sys.Stdio, std.tasks.Tasks, lp.kern.Ahead } fails { std.sys.IoError } {
     let dim = ix.spec.dim.to_u64()
     let ids = [i for i in 0..queries]
     // Only the far filter depends on the query.
@@ -226,18 +226,17 @@ priv fn run(ix: Index, x: [f32], qs: [f32], name: str, rule: Rule, queries: u64,
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     if args.len() < 3 {
-        std.sys.Stdio.write_out("usage: vecbench ROWS.f32 QUERIES.f32 DIM [ROWS_PER_CLUSTER] [EXT_BITS]\n")?
+        std.sys.Stdio.write_out("usage: vecbench ROWS.f32 QUERIES.f32 DIM [ROWS_PER_CLUSTER]\n")?
         return
     }
     let dim = std.num.parse_u64(args[2])?
     let size = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 512 }
-    let bits = if args.len() > 4 { std.num.parse_u64(args[4])? } else { 4 }
-    let spec = lp.quant.Spec { dim: dim.to_u32(), metric: .Cosine, seed: 42, ext_bits: bits.to_u8() }
+    let spec = lp.quant.Spec { dim: dim.to_u32(), metric: .Cosine, seed: 42 }
     let t = std.perf.now_ns()
     let x = floats(args[0])?
     let qs = floats(args[1])?
-    std.sys.Stdio.write_out("${x.len() / dim} rows, ${qs.len() / dim} queries, dim $dim, ext_bits $bits, loaded in ${ms(t)}\n")?
-    provide { std.tasks.PoolTasks } {
+    std.sys.Stdio.write_out("${x.len() / dim} rows, ${qs.len() / dim} queries, dim $dim, loaded in ${ms(t)}\n")?
+    provide { std.tasks.PoolTasks, lp.kern.LlvmPrefetch, lp.kern.Prefetch } {
         let ix = build(spec, x, size)?
         let many = std.num.min(1000, qs.len() / dim)
         let few = std.num.min(120, many)
