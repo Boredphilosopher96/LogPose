@@ -17,6 +17,7 @@ import (
 type cassandra struct {
 	server  *server
 	scylla  bool
+	mapped  bool // reads uncompressed, memory-mapped files
 	session *gocql.Session
 }
 
@@ -70,18 +71,16 @@ func (c *cassandra) createKeyspace(ctx context.Context) error {
 	return c.exec(ctx, s)
 }
 
-// CreateDocs turns compression off. LZ4 saves 5% on these rows, and Cassandra
-// would unpack 16 KiB for most point reads.
 func (c *cassandra) CreateDocs(ctx context.Context) error {
 	if err := c.createKeyspace(ctx); err != nil {
 		return err
 	}
-	compression := "{'enabled': false}"
-	if c.scylla {
-		compression = "{'sstable_compression': ''}"
+	options := ""
+	if c.mapped {
+		options = " WITH compression = {'enabled': false}" // compressed files can't be read in place
 	}
 	err := c.exec(ctx, `CREATE TABLE yard.docs (tenant bigint, seq int, category int, bucket int,
-		score bigint, payload text, PRIMARY KEY (tenant, seq)) WITH compression = `+compression)
+		score bigint, payload text, PRIMARY KEY (tenant, seq))`+options)
 	if err != nil {
 		return err
 	}

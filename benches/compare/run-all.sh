@@ -19,7 +19,7 @@ extra=("$@")
 
 # Rounds, not one system three times: a noisy spell on the machine then hits all of them.
 for n in $(seq "${RUNS:-3}"); do
-  for system in mongodb scylladb cassandra milvus; do
+  for system in mongodb scylladb cassandra cassandra-mmap milvus; do
     run docs "$system"
   done
   run docs cassandra -rows 8000000 -memory 6144 # more data than memory

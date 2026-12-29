@@ -59,7 +59,7 @@ var systems = map[string]spec{
 		tiny:    func(s *server, _ Durability) TinyStore { return &cassandra{server: s} },
 		vectors: func(s *server, _ Durability) VectorStore { return &cassandraVectors{cassandra{server: s}} },
 		notes: []string{
-			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes, memory-mapped files, a file cache of 20% of the memory limit, and no compression for docs. The heap is half of it, up to 4 GiB.",
+			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes, and a file cache of 20% of the memory limit. The heap is half of it, up to 4 GiB.",
 			"The official image runs Java 17, where Cassandra's vector library falls back to scalar distance code. It needs Java 20 or later for SIMD.",
 			"fsync is commitlog_sync: batch. default is commitlog_sync: periodic, which can lose up to 10 s of acknowledged writes on power loss.",
 			"Vector recall is tuned through LIMIT, because Cassandra 5.0 has no beam width setting.",
@@ -113,6 +113,16 @@ var systems = map[string]spec{
 }
 
 func init() {
+	mapped := systems["cassandra"]
+	mapped.args = func(d Durability, memoryMB int, scratch string) ([]string, []string, error) {
+		flags, command, err := cassandraArgs(d, memoryMB, scratch)
+		command[1] = "echo 'disk_access_mode: mmap' >> /etc/cassandra/cassandra.yaml\n" + command[1]
+		return flags, command, err
+	}
+	mapped.docs = func(s *server, _ Durability) DocStore { return &cassandra{server: s, mapped: true} }
+	mapped.tiny, mapped.vectors = nil, nil
+	mapped.notes = append([]string{"Reads uncompressed files through memory maps. That is faster than Cassandra's defaults while the data fits in memory, and slower once it doesn't."}, mapped.notes...)
+	systems["cassandra-mmap"] = mapped
 	for name, indexType := range map[string]string{"milvus-sq8": "HNSW_SQ", "milvus-rabitq": "IVF_RABITQ"} {
 		s := systems["milvus"]
 		s.docs, s.ranked = nil, nil
@@ -125,7 +135,7 @@ func cassandraArgs(d Durability, memoryMB int, _ string) ([]string, []string, er
 	edits := `set -e
 cd /etc/cassandra
 sed -i -e '/^storage_compatibility_mode:/d' -e '/^compaction_throughput:/d' -e 's/inherits: skiplist/inherits: trie/' cassandra.yaml
-printf 'storage_compatibility_mode: NONE\ncompaction_throughput: 0MiB/s\nsstable:\n  selected_format: bti\ndisk_access_mode: mmap\n' >> cassandra.yaml
+printf 'storage_compatibility_mode: NONE\ncompaction_throughput: 0MiB/s\nsstable:\n  selected_format: bti\n' >> cassandra.yaml
 ` + fmt.Sprintf("echo 'file_cache_size: %dMiB' >> cassandra.yaml\n", memoryMB/5)
 	if d == Fsync {
 		edits += "sed -i -e '/^commitlog_sync_period:/d' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' cassandra.yaml\n"
