@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -209,6 +210,14 @@ func (m *milvus) Get(ctx context.Context, key int64) (Doc, error) {
 	return only(m.docs(ctx, fmt.Sprintf("key == %d", key)))
 }
 
+func (m *milvus) GetMany(ctx context.Context, keys []int64) ([]Doc, error) {
+	list, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	return m.docs(ctx, fmt.Sprintf("key in %s", list))
+}
+
 func (m *milvus) Scan(ctx context.Context, from, to int64) ([]Doc, error) {
 	docs, err := m.docs(ctx, fmt.Sprintf("key >= %d and key < %d", from, to))
 	sort.Slice(docs, func(i, j int) bool { return docs[i].Key < docs[j].Key })
@@ -322,15 +331,17 @@ func (m *milvus) search(ctx context.Context, option milvusclient.SearchOption) (
 func (m *milvus) CreateRanked(ctx context.Context, words bool) error {
 	sparse := entity.NewField().WithName("terms").WithDataType(entity.FieldTypeSparseVector)
 	schema := entity.NewSchema().WithField(int64Field("id").WithIsPrimaryKey(true)).WithField(sparse)
+	// The fastest exact algorithm for each: MaxScore prunes well for words, but on
+	// SPLADE's many small weights it is five times slower than reading every posting.
 	params := map[string]string{
-		"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP", "inverted_index_algo": "DAAT_MAXSCORE",
+		"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP", "inverted_index_algo": "TAAT_NAIVE",
 	}
 	if words {
 		schema.WithField(entity.NewField().WithName("text").WithDataType(entity.FieldTypeVarChar).WithMaxLength(65535).
 			WithEnableAnalyzer(true).WithAnalyzerParams(map[string]any{"tokenizer": "whitespace"}))
 		schema.WithFunction(entity.NewFunction().WithName("bm25").WithType(entity.FunctionTypeBM25).
 			WithInputFields("text").WithOutputFields("terms"))
-		params["metric_type"] = "BM25"
+		params["metric_type"], params["inverted_index_algo"] = "BM25", "DAAT_MAXSCORE"
 		params["bm25_k1"], params["bm25_b"] = fmt.Sprint(bm25K1), fmt.Sprint(bm25B)
 	}
 	return m.create(ctx, "ranked", schema, map[string]index.Index{"terms": index.NewGenericIndex("terms", params)})

@@ -1,0 +1,478 @@
+{
+  "system": "milvus",
+  "image": "milvusdb/milvus:v2.6.24",
+  "version": "2.6.24",
+  "workload": "docs",
+  "durability": "fsync",
+  "rows": 1000000,
+  "started": "2026-12-29T05:48:35.178344761Z",
+  "harness_commit": "24bad2cf80ba",
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cpus": 4,
+    "memory_bytes": 16868569088,
+    "kernel": "6.18.44-fc-v5796",
+    "filesystem": "ext2/ext3",
+    "mount_options": "rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534",
+    "fdatasync_4k_p50_ms": 0.100053,
+    "fdatasync_4k_p99_ms": 0.24688899999999997,
+    "load_average_before": "15.92 13.66 9.33"
+  },
+  "limits": {
+    "server_cpus": "0,1",
+    "client_cpus": "2,3",
+    "server_memory_mb": 10240
+  },
+  "notes": [
+    "Standalone, embedded etcd, local storage. Reads use Bounded consistency, its default, and Strong where the workload needs read-your-writes.",
+    "fsync uses the Woodpecker log on local disk. default leaves mq.type at default, and that log is not synced before writes are acknowledged.",
+    "Its disk figure includes segments that compaction replaced, which Milvus keeps for three hours."
+  ],
+  "durability_check": {
+    "writes": 50,
+    "log_syncs": 151,
+    "ring_syncs": 0,
+    "sync_open_logs": 0,
+    "evidence": "the log was synced at least once per write"
+  },
+  "load": {
+    "rows": 1000000,
+    "clients": 8,
+    "batch_rows": 100,
+    "ingest_seconds": 73.467526691,
+    "rows_per_second": 13611.455904946139,
+    "settle_seconds": 29.763597822,
+    "idle_cores": 0.0583597714,
+    "server_cores": 1.2143955504211843,
+    "client_cores": 0.07955321573001829,
+    "footprint": {
+      "anonymous_rss_bytes": 1826230272,
+      "disk_bytes": 3371560960
+    }
+  },
+  "docs": [
+    {
+      "operation": "point read",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000118098,
+          "ops": 6845,
+          "errors": 0,
+          "qps": 855.4873710815563,
+          "p50_ms": 1.133766,
+          "p95_ms": 1.363744,
+          "p99_ms": 1.755412,
+          "p999_ms": 7.622696,
+          "max_ms": 9.991985999999999,
+          "server_cores": 1.1691508297031643,
+          "client_cores": 0.16915287792292788
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000596721,
+          "ops": 10345,
+          "errors": 0,
+          "qps": 1291.0287020077385,
+          "p50_ms": 11.124918,
+          "p95_ms": 19.773709,
+          "p99_ms": 32.458068,
+          "p999_ms": 56.530826,
+          "max_ms": 68.77860199999999,
+          "server_cores": 1.8378450464082576,
+          "client_cores": 0.24785851220259247
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000430158,
+          "ops": 10053,
+          "errors": 0,
+          "qps": 1248.5578653557193,
+          "p50_ms": 48.59243,
+          "p95_ms": 70.94911900000001,
+          "p99_ms": 97.649078,
+          "p999_ms": 119.306201,
+          "max_ms": 130.46934,
+          "server_cores": 1.942067244779765,
+          "client_cores": 0.20955960703231977
+        }
+      ]
+    },
+    {
+      "operation": "100 random keys",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000459272,
+          "ops": 2461,
+          "errors": 0,
+          "qps": 307.4823477458982,
+          "p50_ms": 2.051054,
+          "p95_ms": 9.76896,
+          "p99_ms": 22.454677999999998,
+          "p999_ms": 54.290186,
+          "max_ms": 57.94865,
+          "server_cores": 1.6287553581586434,
+          "client_cores": 0.1490055707391894
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000144322,
+          "ops": 5726,
+          "errors": 0,
+          "qps": 713.7371240038486,
+          "p50_ms": 15.952513000000001,
+          "p95_ms": 66.337636,
+          "p99_ms": 117.95707900000001,
+          "p999_ms": 145.926484,
+          "max_ms": 168.393989,
+          "server_cores": 1.8469467853682553,
+          "client_cores": 0.30988015968444926
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000086624,
+          "ops": 7480,
+          "errors": 0,
+          "qps": 926.9899625526855,
+          "p50_ms": 63.012214,
+          "p95_ms": 110.524951,
+          "p99_ms": 125.67318,
+          "p999_ms": 132.360087,
+          "max_ms": 140.879886,
+          "server_cores": 1.7727370821778743,
+          "client_cores": 0.39566884069779296
+        }
+      ]
+    },
+    {
+      "operation": "primary key range, 100 rows",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000443814,
+          "ops": 4889,
+          "errors": 0,
+          "qps": 610.9661055861019,
+          "p50_ms": 1.5514050000000001,
+          "p95_ms": 1.872768,
+          "p99_ms": 2.822772,
+          "p999_ms": 11.848538000000001,
+          "max_ms": 18.171615,
+          "server_cores": 1.1380675842091477,
+          "client_cores": 0.2659293721027062
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000993251,
+          "ops": 9840,
+          "errors": 0,
+          "qps": 1227.8475548985311,
+          "p50_ms": 12.177778,
+          "p95_ms": 20.595301,
+          "p99_ms": 28.352432,
+          "p999_ms": 34.845787,
+          "max_ms": 39.398928,
+          "server_cores": 1.7409951282309861,
+          "client_cores": 0.47665157066884767
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000232298,
+          "ops": 9812,
+          "errors": 0,
+          "qps": 1218.4646191382378,
+          "p50_ms": 49.023216,
+          "p95_ms": 77.983755,
+          "p99_ms": 83.312348,
+          "p999_ms": 88.783052,
+          "max_ms": 94.051332,
+          "server_cores": 1.7444140036394726,
+          "client_cores": 0.46672244766360654
+        }
+      ]
+    },
+    {
+      "operation": "index equality, ~100 rows",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000263361,
+          "ops": 4508,
+          "errors": 0,
+          "qps": 563.356454235107,
+          "p50_ms": 1.686708,
+          "p95_ms": 2.024367,
+          "p99_ms": 3.278468,
+          "p999_ms": 15.795626,
+          "max_ms": 21.211024,
+          "server_cores": 1.1137143186354161,
+          "client_cores": 0.2660496166133649
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000076968,
+          "ops": 8734,
+          "errors": 0,
+          "qps": 1089.7395156161203,
+          "p50_ms": 13.868315,
+          "p95_ms": 22.957506,
+          "p99_ms": 30.302018,
+          "p999_ms": 35.934025,
+          "max_ms": 40.353606,
+          "server_cores": 1.7576581159462665,
+          "client_cores": 0.5161336592780641
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000399728,
+          "ops": 9106,
+          "errors": 0,
+          "qps": 1130.1935287501426,
+          "p50_ms": 52.209146999999994,
+          "p95_ms": 81.01119,
+          "p99_ms": 94.619759,
+          "p999_ms": 109.858712,
+          "max_ms": 111.68341699999999,
+          "server_cores": 1.7562362538993377,
+          "client_cores": 0.48604271438973284
+        }
+      ]
+    },
+    {
+      "operation": "index range, ~100 rows",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000254625,
+          "ops": 4259,
+          "errors": 0,
+          "qps": 532.2330600196366,
+          "p50_ms": 1.7737530000000001,
+          "p95_ms": 2.16067,
+          "p99_ms": 3.915878,
+          "p999_ms": 16.457707,
+          "max_ms": 21.653903,
+          "server_cores": 1.1144657461449234,
+          "client_cores": 0.26807271774803043
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000814087,
+          "ops": 8756,
+          "errors": 0,
+          "qps": 1092.38883755605,
+          "p50_ms": 13.737644,
+          "p95_ms": 22.849528,
+          "p99_ms": 31.391655999999998,
+          "p999_ms": 39.863839999999996,
+          "max_ms": 43.386939999999996,
+          "server_cores": 1.7031324453771175,
+          "client_cores": 0.48139738758061706
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000142875,
+          "ops": 8588,
+          "errors": 0,
+          "qps": 1065.4809711757805,
+          "p50_ms": 55.925372,
+          "p95_ms": 90.394695,
+          "p99_ms": 101.841705,
+          "p999_ms": 105.33128599999999,
+          "max_ms": 106.22756,
+          "server_cores": 1.7090870626482406,
+          "client_cores": 0.49625538718894446
+        }
+      ]
+    },
+    {
+      "operation": "two predicates, ~100 rows",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000466849,
+          "ops": 3866,
+          "errors": 0,
+          "qps": 483.09680834226526,
+          "p50_ms": 1.9835159999999998,
+          "p95_ms": 2.4227879999999997,
+          "p99_ms": 4.205597999999999,
+          "p999_ms": 10.569946999999999,
+          "max_ms": 21.875683,
+          "server_cores": 1.1364014301410923,
+          "client_cores": 0.25125933747869467
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000604861,
+          "ops": 8439,
+          "errors": 0,
+          "qps": 1052.7954006401467,
+          "p50_ms": 14.186111,
+          "p95_ms": 23.973193000000002,
+          "p99_ms": 33.871707,
+          "p999_ms": 43.482094,
+          "max_ms": 46.927631999999996,
+          "server_cores": 1.7708905227984362,
+          "client_cores": 0.43579805034443386
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000227905,
+          "ops": 8075,
+          "errors": 0,
+          "qps": 1001.3464735164943,
+          "p50_ms": 59.409097,
+          "p95_ms": 95.743917,
+          "p99_ms": 104.295109,
+          "p999_ms": 120.80295000000001,
+          "max_ms": 123.752135,
+          "server_cores": 1.7308786488876908,
+          "client_cores": 0.429225147180354
+        }
+      ]
+    },
+    {
+      "operation": "95% read, 5% write",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000335017,
+          "ops": 1875,
+          "errors": 0,
+          "qps": 234.2401906942543,
+          "p50_ms": 1.625334,
+          "p95_ms": 26.119384999999998,
+          "p99_ms": 32.28834,
+          "p999_ms": 59.654514999999996,
+          "max_ms": 211.53574899999998,
+          "server_cores": 0.5644009797596206,
+          "client_cores": 0.051718709169151285
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000819571,
+          "ops": 3849,
+          "errors": 0,
+          "qps": 479.0759204086044,
+          "p50_ms": 13.951705,
+          "p95_ms": 29.83482,
+          "p99_ms": 48.863219,
+          "p999_ms": 5070.290433,
+          "max_ms": 5074.546455,
+          "server_cores": 0.785552005544658,
+          "client_cores": 0.08388278151310907
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000140803,
+          "ops": 7506,
+          "errors": 0,
+          "qps": 930.2336275393176,
+          "p50_ms": 66.82124999999999,
+          "p95_ms": 101.541473,
+          "p99_ms": 126.30771499999999,
+          "p999_ms": 158.829202,
+          "max_ms": 164.944107,
+          "server_cores": 1.6466058888688786,
+          "client_cores": 0.2266445109716152
+        }
+      ]
+    },
+    {
+      "operation": "50% read, 50% write",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.001100779,
+          "ops": 133,
+          "errors": 0,
+          "qps": 16.497729955664642,
+          "p50_ms": 28.689407,
+          "p95_ms": 45.938899,
+          "p99_ms": 54.76731,
+          "p999_ms": 5065.755271,
+          "max_ms": 5065.755271,
+          "server_cores": 0.1345857412302943,
+          "client_cores": 0.008039643766121846
+        },
+        {
+          "clients": 16,
+          "seconds": 8.001078974,
+          "ops": 4205,
+          "errors": 0,
+          "qps": 523.5543873035641,
+          "p50_ms": 26.791863999999997,
+          "p95_ms": 46.380632999999996,
+          "p99_ms": 66.123394,
+          "p999_ms": 5068.045398,
+          "max_ms": 5078.8494200000005,
+          "server_cores": 1.0703733281260823,
+          "client_cores": 0.11704521390717121
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000191804,
+          "ops": 7499,
+          "errors": 0,
+          "qps": 929.3527183039023,
+          "p50_ms": 65.04865099999999,
+          "p95_ms": 126.05754599999999,
+          "p99_ms": 161.197666,
+          "p999_ms": 179.451215,
+          "max_ms": 187.70005600000002,
+          "server_cores": 1.6203124198245786,
+          "client_cores": 0.14337168759210414
+        }
+      ]
+    },
+    {
+      "operation": "durable point write",
+      "runs": [
+        {
+          "clients": 1,
+          "seconds": 8.000479374,
+          "ops": 109,
+          "errors": 0,
+          "qps": 13.499191104845414,
+          "p50_ms": 32.145624999999995,
+          "p95_ms": 59.983697,
+          "p99_ms": 69.669696,
+          "p999_ms": 5064.566844,
+          "max_ms": 5064.566844,
+          "server_cores": 0.12685962922401253,
+          "client_cores": 0.007621293318767077
+        },
+        {
+          "clients": 16,
+          "seconds": 8.000757145,
+          "ops": 3773,
+          "errors": 0,
+          "qps": 469.58055742860574,
+          "p50_ms": 32.002346,
+          "p95_ms": 44.706326999999995,
+          "p99_ms": 66.04682600000001,
+          "p999_ms": 86.047035,
+          "max_ms": 86.248507,
+          "server_cores": 0.9726112236593828,
+          "client_cores": 0.08329436676083486
+        },
+        {
+          "clients": 64,
+          "seconds": 8.000255701,
+          "ops": 7102,
+          "errors": 0,
+          "qps": 879.7218817793884,
+          "p50_ms": 54.206205,
+          "p95_ms": 124.380367,
+          "p99_ms": 200.174027,
+          "p999_ms": 5079.434825,
+          "max_ms": 5079.614791,
+          "server_cores": 1.3890068514448848,
+          "client_cores": 0.09668603466053141
+        }
+      ]
+    }
+  ]
+}

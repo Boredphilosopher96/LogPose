@@ -201,6 +201,10 @@ func (l *logPose) Get(ctx context.Context, key int64) (Doc, error) {
 	return Doc(d), err
 }
 
+func (l *logPose) GetMany(ctx context.Context, keys []int64) ([]Doc, error) {
+	return l.docs(ctx, "", compare("key", "in", keys))
+}
+
 func (l *logPose) Scan(ctx context.Context, from, to int64) ([]Doc, error) {
 	return l.docs(ctx, "key", compare("key", ">=", from), compare("key", "<", to))
 }

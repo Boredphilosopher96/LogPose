@@ -64,6 +64,9 @@ type DocStore interface {
 	// SettleDocs brings storage and indexes to their steady state after a load.
 	SettleDocs(ctx context.Context) error
 	Get(ctx context.Context, key int64) (Doc, error)
+	// GetMany returns the rows of distinct keys, in any order, the way the
+	// system's documentation says to ask for many at once.
+	GetMany(ctx context.Context, keys []int64) ([]Doc, error)
 	// Scan returns the rows with from <= Key < to in key order. The range
 	// never crosses a multiple of tenantRows.
 	Scan(ctx context.Context, from, to int64) ([]Doc, error)

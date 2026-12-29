@@ -27,6 +27,24 @@ func runVectors(ctx context.Context, c config, s *server, store VectorStore, set
 	if err != nil {
 		return err
 	}
+	if c.limits.BuildCPUs != "" {
+		if err := s.moveTo(ctx, c.limits.ServerCPUs); err != nil {
+			return err
+		}
+		err := waitFor(ctx, 15*time.Minute, func() error {
+			ids, err := store.Search(ctx, set.query(0), topK, 10*topK, nil)
+			if err == nil && len(ids) < topK {
+				err = fmt.Errorf("a restarted server returned %d rows", len(ids))
+			}
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if _, _, err := s.awaitIdle(ctx, time.Now()); err != nil {
+			return err
+		}
+	}
 	prime(c, s, func(rng *rand.Rand) error {
 		vc := set.Cases[rng.IntN(len(set.Cases))]
 		_, err := store.Search(ctx, set.query(rng.IntN(queryCount)), topK, 4*topK, vc.Filter)

@@ -70,6 +70,13 @@ func runDocs(ctx context.Context, c config, s *server, store DocStore, r *Report
 	width := set.scoreWidth()
 	reads := []docOp{
 		{"point read", func(rng *rand.Rand) error { return get(rng.Int64N(set.rows)) }},
+		{"100 random keys", func(rng *rand.Rand) error {
+			docs, err := store.GetMany(ctx, set.randomKeys(rng))
+			if err == nil && len(docs) != resultRows {
+				err = fmt.Errorf("%d keys returned %d rows", resultRows, len(docs))
+			}
+			return err
+		}},
 		{"primary key range, 100 rows", func(rng *rand.Rand) error {
 			from, to := set.randomRange(rng)
 			docs, err := store.Scan(ctx, from, to)
@@ -137,6 +144,17 @@ func measureDocs(c config, s *server, op docOp) DocResult {
 	return result
 }
 
+// randomKeys picks resultRows distinct keys.
+func (s docSet) randomKeys(rng *rand.Rand) []int64 {
+	keys := make([]int64, 0, resultRows)
+	for len(keys) < resultRows {
+		if key := rng.Int64N(s.rows); !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 // randomRange picks resultRows consecutive keys inside one tenant.
 func (s docSet) randomRange(rng *rand.Rand) (from, to int64) {
 	tenant := rng.Int64N(max(1, s.rows/tenantRows))
@@ -172,8 +190,13 @@ func validateDocs(ctx context.Context, set docSet, store DocStore) error {
 		if err := compare("point read", []Doc{d}, err, func(d Doc) bool { return d.Key == key }); err != nil {
 			return err
 		}
+		keys := set.randomKeys(rng)
+		docs, err := store.GetMany(ctx, keys)
+		if err := compare("random keys", docs, err, func(d Doc) bool { return slices.Contains(keys, d.Key) }); err != nil {
+			return err
+		}
 		from, to := set.randomRange(rng)
-		docs, err := store.Scan(ctx, from, to)
+		docs, err = store.Scan(ctx, from, to)
 		if err := compare("range", docs, err, func(d Doc) bool { return d.Key >= from && d.Key < to }); err != nil {
 			return err
 		}
