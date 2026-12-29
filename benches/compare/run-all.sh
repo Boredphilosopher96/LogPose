@@ -40,6 +40,7 @@ for n in $(seq "${RUNS:-3}"); do
     run vectors "$system"
   done
   run vectors milvus -rows 1000000 -build-cpus 0-3
+  run vectors milvus-rabitq -rows 1000000
   run tiny cassandra
   run tiny scylladb
 done
