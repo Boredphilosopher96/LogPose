@@ -108,7 +108,7 @@ type ChurnResult struct {
 type config struct {
 	system, workload string
 	durability       Durability
-	rows             int
+	rows, repeat     int
 	workDir, output  string
 	window           time.Duration
 	docClients       []int
@@ -155,12 +155,14 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&c.workload, "workload", "docs", "docs, tiny, vectors, words or sparse")
 	durability := fs.String("durability", string(Fsync), "fsync (synced before acknowledgement) or default (as shipped)")
 	fs.IntVar(&c.rows, "rows", 0, "rows to load (default 200000000 tiny, 100000 vectors, 1000000 otherwise)")
+	fs.IntVar(&c.repeat, "repeat", 1, "number of this run, for its report file")
 	fs.StringVar(&c.workDir, "work", filepath.Join(home, ".cache", "logpose-yardstick"), "datasets and server data")
-	fs.StringVar(&c.output, "out", "", "report file (default results/<workload>-<system>-<durability>-<rows>.json)")
+	fs.StringVar(&c.output, "out", "", "report file (default results/<workload>-<system>-<durability>-<rows>-<repeat>.json)")
 	fs.DurationVar(&c.window, "window", 8*time.Second, "measured time per throughput run")
 	docClients := fs.String("doc-clients", "1,16,64", "client counts for document operations")
 	vectorClients := fs.String("vector-clients", "1,4,16", "client counts for vector search")
 	fs.StringVar(&c.limits.ServerCPUs, "server-cpus", "0,1", "CPUs for the server")
+	fs.StringVar(&c.limits.BuildCPUs, "build-cpus", "", "CPUs for the server while it loads vectors and builds indexes, if not the same")
 	fs.StringVar(&c.limits.ClientCPUs, "client-cpus", "2,3", "CPUs for this program")
 	fs.IntVar(&c.limits.MemoryMB, "memory", 0, "server memory limit in MiB (default 2048 for tiny, 10240 otherwise)")
 	if err := fs.Parse(args); err != nil {
@@ -191,6 +193,9 @@ func parseFlags(args []string) (config, error) {
 			c.limits.MemoryMB = 2048 // less than the raw rows take
 		}
 	}
+	if c.limits.BuildCPUs != "" && c.workload != "vectors" {
+		return c, errors.New("-build-cpus is for vectors only")
+	}
 	// Whole tenants only, so that every range has all its rows.
 	if (c.workload == "docs" || c.workload == "tiny") && c.rows%tenantRows != 0 {
 		return c, fmt.Errorf("-rows must be a multiple of %d", tenantRows)
@@ -202,7 +207,7 @@ func parseFlags(args []string) (config, error) {
 		return c, err
 	}
 	if c.output == "" {
-		c.output = fmt.Sprintf("results/%s-%s-%s-%d.json", c.workload, c.system, c.durability, c.rows)
+		c.output = fmt.Sprintf("results/%s-%s-%s-%d-%d.json", c.workload, c.system, c.durability, c.rows, c.repeat)
 	}
 	return c, nil
 }

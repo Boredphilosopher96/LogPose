@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,9 @@ type limits struct {
 	ServerCPUs string `json:"server_cpus"`
 	ClientCPUs string `json:"client_cpus"`
 	MemoryMB   int    `json:"server_memory_mb"`
+	// BuildCPUs, if set, are the server's CPUs while it loads and indexes. It
+	// restarts on ServerCPUs before anything is measured.
+	BuildCPUs string `json:"build_cpus,omitempty"`
 }
 
 // HNSW build parameters, the same for every graph index.
@@ -55,7 +59,7 @@ var systems = map[string]spec{
 		tiny:    func(s *server, _ Durability) TinyStore { return &cassandra{server: s} },
 		vectors: func(s *server, _ Durability) VectorStore { return &cassandraVectors{cassandra{server: s}} },
 		notes: []string{
-			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes. The heap is 40% of the memory limit.",
+			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes, memory-mapped files, a file cache of 20% of the memory limit, and no compression for docs. The heap is 40% of it.",
 			"The official image runs Java 17, where Cassandra's vector library falls back to scalar distance code. It needs Java 20 or later for SIMD.",
 			"fsync is commitlog_sync: batch. default is commitlog_sync: periodic, which can lose up to 10 s of acknowledged writes on power loss.",
 			"Vector recall is tuned through LIMIT, because Cassandra 5.0 has no beam width setting.",
@@ -121,8 +125,8 @@ func cassandraArgs(d Durability, memoryMB int, _ string) ([]string, []string, er
 	edits := `set -e
 cd /etc/cassandra
 sed -i -e '/^storage_compatibility_mode:/d' -e '/^compaction_throughput:/d' -e 's/inherits: skiplist/inherits: trie/' cassandra.yaml
-printf 'storage_compatibility_mode: NONE\ncompaction_throughput: 0MiB/s\nsstable:\n  selected_format: bti\n' >> cassandra.yaml
-`
+printf 'storage_compatibility_mode: NONE\ncompaction_throughput: 0MiB/s\nsstable:\n  selected_format: bti\ndisk_access_mode: mmap\n' >> cassandra.yaml
+` + fmt.Sprintf("echo 'file_cache_size: %dMiB' >> cassandra.yaml\n", memoryMB/5)
 	if d == Fsync {
 		edits += "sed -i -e '/^commitlog_sync_period:/d' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' cassandra.yaml\n"
 	}
@@ -210,8 +214,9 @@ func startServer(ctx context.Context, name string, d Durability, lim limits, wor
 		return nil, err
 	}
 	memory := fmt.Sprintf("%dm", lim.MemoryMB)
+	cpus := cmp.Or(lim.BuildCPUs, lim.ServerCPUs)
 	args := []string{"run", "-d", "--name", s.container, "--network", "host",
-		"--cpuset-cpus", lim.ServerCPUs, "--memory", memory, "--memory-swap", memory,
+		"--cpuset-cpus", cpus, "--memory", memory, "--memory-swap", memory,
 		"-v", data + ":" + sp.dataDir}
 	args = append(append(append(args, flags...), sp.image), command...)
 	id, err := docker(ctx, args...)
@@ -228,6 +233,15 @@ func startServer(ctx context.Context, name string, d Durability, lim limits, wor
 func (s *server) stop() {
 	_, _ = docker(context.Background(), "rm", "-f", s.container)
 	_ = os.RemoveAll(s.dir)
+}
+
+// moveTo restarts the server on other CPUs, so that its thread pools fit them.
+func (s *server) moveTo(ctx context.Context, cpus string) error {
+	if _, err := docker(ctx, "update", "--cpuset-cpus", cpus, s.container); err != nil {
+		return err
+	}
+	_, err := docker(ctx, "restart", "--timeout", "60", s.container)
+	return err
 }
 
 func (s *server) exec(ctx context.Context, command ...string) (string, error) {

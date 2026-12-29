@@ -133,6 +133,10 @@ func (m *mongoDB) Get(ctx context.Context, key int64) (Doc, error) {
 	return decode(raw)
 }
 
+func (m *mongoDB) GetMany(ctx context.Context, keys []int64) ([]Doc, error) {
+	return m.find(ctx, bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: keys}}}}, allRows())
+}
+
 func between(from, to int64) bson.D {
 	return bson.D{{Key: "$gte", Value: from}, {Key: "$lt", Value: to}}
 }

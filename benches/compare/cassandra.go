@@ -70,12 +70,18 @@ func (c *cassandra) createKeyspace(ctx context.Context) error {
 	return c.exec(ctx, s)
 }
 
+// CreateDocs turns compression off. LZ4 saves 5% on these rows, and Cassandra
+// would unpack 16 KiB for most point reads.
 func (c *cassandra) CreateDocs(ctx context.Context) error {
 	if err := c.createKeyspace(ctx); err != nil {
 		return err
 	}
+	compression := "{'enabled': false}"
+	if c.scylla {
+		compression = "{'sstable_compression': ''}"
+	}
 	err := c.exec(ctx, `CREATE TABLE yard.docs (tenant bigint, seq int, category int, bucket int,
-		score bigint, payload text, PRIMARY KEY (tenant, seq))`)
+		score bigint, payload text, PRIMARY KEY (tenant, seq)) WITH compression = `+compression)
 	if err != nil {
 		return err
 	}
@@ -106,7 +112,14 @@ func (c *cassandra) PutDocs(ctx context.Context, rows []Doc) error {
 		for _, d := range rows[from:to] {
 			batch.Query(insertDoc, docValues(d)...)
 		}
-		return batch.ExecContext(ctx)
+		// Cassandra times out where LogPose answers 503: both mean slow down.
+		for attempt := 0; ; attempt++ {
+			err := batch.ExecContext(ctx)
+			if err == nil || attempt == 100 || ctx.Err() != nil {
+				return err
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
 	})
 }
 
@@ -147,6 +160,16 @@ func (c *cassandra) docs(ctx context.Context, where string, args ...any) ([]Doc,
 func (c *cassandra) Get(ctx context.Context, key int64) (Doc, error) {
 	docs, err := c.docs(ctx, "tenant = ? AND seq = ?", key/tenantRows, int32(key%tenantRows))
 	return only(docs, err)
+}
+
+// GetMany sends one query per key at once: rows of different partitions are
+// cheaper to read that way than with IN.
+func (c *cassandra) GetMany(ctx context.Context, keys []int64) ([]Doc, error) {
+	docs := make([]Doc, len(keys))
+	return docs, fanOut(len(keys), 1, func(i, _ int) (err error) {
+		docs[i], err = c.Get(ctx, keys[i])
+		return err
+	})
 }
 
 func (c *cassandra) Scan(ctx context.Context, from, to int64) ([]Doc, error) {

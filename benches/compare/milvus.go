@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -207,6 +208,14 @@ func (m *milvus) docs(ctx context.Context, filter string) ([]Doc, error) {
 
 func (m *milvus) Get(ctx context.Context, key int64) (Doc, error) {
 	return only(m.docs(ctx, fmt.Sprintf("key == %d", key)))
+}
+
+func (m *milvus) GetMany(ctx context.Context, keys []int64) ([]Doc, error) {
+	list, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	return m.docs(ctx, fmt.Sprintf("key in %s", list))
 }
 
 func (m *milvus) Scan(ctx context.Context, from, to int64) ([]Doc, error) {
