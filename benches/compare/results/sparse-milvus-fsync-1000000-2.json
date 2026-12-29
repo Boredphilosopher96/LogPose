@@ -1,0 +1,93 @@
+{
+  "system": "milvus",
+  "image": "milvusdb/milvus:v2.6.24",
+  "version": "2.6.24",
+  "workload": "sparse",
+  "durability": "fsync",
+  "rows": 1000000,
+  "started": "2026-12-29T09:11:23.565745607Z",
+  "harness_commit": "4d79a068a45f",
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cpus": 4,
+    "memory_bytes": 16868569088,
+    "kernel": "6.18.44-fc-v5796",
+    "filesystem": "ext2/ext3",
+    "mount_options": "rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534",
+    "fdatasync_4k_p50_ms": 0.096094,
+    "fdatasync_4k_p99_ms": 0.186197,
+    "load_average_before": "2.04 2.72 3.53"
+  },
+  "limits": {
+    "server_cpus": "0,1",
+    "client_cpus": "2,3",
+    "server_memory_mb": 10240
+  },
+  "notes": [
+    "Standalone, embedded etcd, local storage. Reads use Bounded consistency, its default, and Strong where the workload needs read-your-writes.",
+    "fsync uses the Woodpecker log on local disk. default leaves mq.type at default, and that log is not synced before writes are acknowledged.",
+    "Its disk figure includes segments that compaction replaced, which Milvus keeps for three hours."
+  ],
+  "load": {
+    "rows": 1000000,
+    "clients": 8,
+    "batch_rows": 500,
+    "ingest_seconds": 19.582811206,
+    "rows_per_second": 51065.19127823736,
+    "settle_seconds": 48.693156027,
+    "idle_cores": 0.1928274036,
+    "server_cores": 1.9463984471402969,
+    "client_cores": 0.15961227257516156,
+    "footprint": {
+      "anonymous_rss_bytes": 1716940800,
+      "disk_bytes": 5495357440
+    }
+  },
+  "ranked": {
+    "recall": 1,
+    "runs": [
+      {
+        "clients": 1,
+        "seconds": 8.000394477,
+        "ops": 882,
+        "errors": 0,
+        "qps": 110.1195700452959,
+        "p50_ms": 8.788178,
+        "p95_ms": 12.649574,
+        "p99_ms": 14.210628,
+        "p999_ms": 28.134697,
+        "max_ms": 28.134697,
+        "server_cores": 1.068332252437257,
+        "client_cores": 0.028979946009729737
+      },
+      {
+        "clients": 4,
+        "seconds": 8.000593579,
+        "ops": 1659,
+        "errors": 0,
+        "qps": 206.85965155686105,
+        "p50_ms": 19.083052,
+        "p95_ms": 25.758798,
+        "p99_ms": 30.918294999999997,
+        "p999_ms": 46.370324999999994,
+        "max_ms": 47.99116,
+        "server_cores": 1.9165009176627243,
+        "client_cores": 0.048847250662224895
+      },
+      {
+        "clients": 16,
+        "seconds": 8.000088626,
+        "ops": 1864,
+        "errors": 0,
+        "qps": 230.99744095259976,
+        "p50_ms": 69.08281099999999,
+        "p95_ms": 79.805808,
+        "p99_ms": 88.668232,
+        "p999_ms": 101.31386,
+        "max_ms": 103.76266100000001,
+        "server_cores": 1.9777600520047038,
+        "client_cores": 0.036305847794741664
+      }
+    ]
+  }
+}

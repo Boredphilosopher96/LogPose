@@ -14,7 +14,7 @@ It needs Linux, Docker, Go, `strace` and root (to trace the servers). Datasets a
 
 | Workload | Rows | Measures |
 | --- | --- | --- |
-| `docs` | 1M rows of about 1 KB | Durable load, point reads and writes, 100 keys at once, primary key ranges, equality and range indexes, two predicates, read/write mixes |
+| `docs` | 1M or 8M rows of about 1 KB | Durable load, point reads and writes, 100 keys at once, primary key ranges, equality and range indexes, two predicates, read/write mixes |
 | `tiny` | 200M rows of a key and 8 bytes, with 2 GiB of server memory | How a store copes when bookkeeping per row outgrows memory |
 | `vectors` | 100k or 1M Cohere Wikipedia embeddings, 768 dimensions, cosine | Throughput and latency at recall 0.90, 0.95 and 0.99, unfiltered and with filters that match 0.1% to 99% of rows, search during rewrites, and the time until a write is searchable |
 | `words` | 1M Wikipedia passages, 1,000 real questions | BM25 top 10 |
@@ -37,23 +37,24 @@ Vector filters come in two kinds. `rank` is independent of the vectors. `near` k
 - Point reads hide what a system does well with many rows. Milvus does nearly the same work for one key as for 100, so look at `100 random keys` too.
 - Clients send their next request when the last one returns. Latency at high client counts is mostly queueing.
 - `mount_options` with `nobarrier` means the disk acknowledges syncs without flushing its cache. Synced writes are then faster than on ordinary hardware, for every system.
-- Everything fits in memory except in `tiny`. These runs say nothing about large disk-resident data, clusters or replication.
+- `docs` at 1M rows and `vectors` fit in memory. `docs` at 8M rows with 6 GiB doesn't, but this cloud disk answers a random read in about 0.1 ms, so expect a larger drop on slower disks. No run says anything about clusters or replication.
+- Cassandra runs twice. `cassandra-mmap` reads uncompressed files through memory maps, which is its faster setup in memory. `cassandra` keeps its default file access, which is faster once data outgrows memory. Compare with the better one.
+- Its index queries go through SAI. A Cassandra user would more likely keep a second table in the order of the query, and then `primary key range` is the figure to look at.
 
 ## What the published results cover
 
-`results/` holds one run each on a 4-CPU cloud machine: LogPose, Cassandra and Milvus on `docs`, and LogPose and Milvus on `vectors` (100k), `words` and `sparse`. LogPose also has `vectors` at 1M rows, with nothing to compare it to.
+`results/` holds LogPose, Cassandra and Milvus on `docs` (three rounds at 1M rows, one at 8M without Milvus), and LogPose and Milvus on `vectors` at 100k rows, `words` and `sparse` (two rounds) and on `vectors` at 1M rows (one). All ran on one 4-CPU cloud machine, with a LogPose built from 5a0f608.
+
+LogPose doesn't win everything. At 1M vectors, Milvus is 1.3x faster when a filter keeps 0.1% of rows, and its compressed index is faster at 1% and recall 0.90.
+
+These replace the results of 2026-12-25, which favored LogPose: Cassandra had only its default file access, Milvus used a sparse algorithm five times slower than another it offers, nothing asked for many keys at once, and each figure came from one run.
 
 These have not been measured, so the results make no claim about them:
 
 - ScyllaDB and MongoDB, on any workload.
-- Milvus at 1M vectors. It was still merging and indexing segments 30 minutes after the load, when the harness gave up. The harness now allows 30 minutes for background work after a system says it is done, instead of 30 minutes in all.
-- Milvus's compressed indexes (`milvus-sq8`, `milvus-rabitq`), which may be faster than the graph index measured here.
 - Cassandra's vector search, and `tiny` on any system.
 - Any system with its vendor's default durability.
-
-The Cassandra and Milvus runs are from before the harness waited for an idle server. They waited for each system's own flush, compaction and index build, but some background work may have overlapped the first `docs` measurements. Their document figures could be somewhat better in a rerun.
-
-The LogPose runs of `docs` and 1M `vectors` use main at 923dacc. Its runs of `words`, `sparse` and 100k `vectors` are older (a3fb548), with a memory budget of 80% of the limit and the slower client.
+- Servers with more than two CPUs. Milvus and Cassandra are designed for more.
 
 ## Adding a system
 
