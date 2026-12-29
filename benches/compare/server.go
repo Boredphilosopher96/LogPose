@@ -59,7 +59,7 @@ var systems = map[string]spec{
 		tiny:    func(s *server, _ Durability) TinyStore { return &cassandra{server: s} },
 		vectors: func(s *server, _ Durability) VectorStore { return &cassandraVectors{cassandra{server: s}} },
 		notes: []string{
-			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes, memory-mapped files, a file cache of 20% of the memory limit, and no compression for docs. The heap is 40% of it, or 2 GiB if that is more.",
+			"Uses Cassandra 5's faster options: trie memtables, BTI sstables, SAI indexes, memory-mapped files, a file cache of 20% of the memory limit, and no compression for docs. The heap is half of it, up to 4 GiB.",
 			"The official image runs Java 17, where Cassandra's vector library falls back to scalar distance code. It needs Java 20 or later for SIMD.",
 			"fsync is commitlog_sync: batch. default is commitlog_sync: periodic, which can lose up to 10 s of acknowledged writes on power loss.",
 			"Vector recall is tuned through LIMIT, because Cassandra 5.0 has no beam width setting.",
@@ -130,8 +130,8 @@ printf 'storage_compatibility_mode: NONE\ncompaction_throughput: 0MiB/s\nsstable
 	if d == Fsync {
 		edits += "sed -i -e '/^commitlog_sync_period:/d' -e 's/^commitlog_sync:.*/commitlog_sync: batch/' cassandra.yaml\n"
 	}
-	// Below 2 GiB, loading 8M rows ran it out of heap.
-	heap := max(memoryMB*4/10, min(memoryMB/2, 2048))
+	// Loading 8M rows ran it out of heap with 1.6 and with 2 GiB.
+	heap := min(memoryMB/2, 4096)
 	return []string{
 		"-e", fmt.Sprintf("MAX_HEAP_SIZE=%dM", heap), "-e", fmt.Sprintf("HEAP_NEWSIZE=%dM", memoryMB/10),
 		"-e", "JVM_EXTRA_OPTS=-Dcassandra.sai.vector.allow_custom_parameters=true",

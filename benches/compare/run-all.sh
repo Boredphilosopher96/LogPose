@@ -22,12 +22,12 @@ for n in $(seq "${RUNS:-3}"); do
   for system in mongodb scylladb cassandra milvus; do
     run docs "$system"
   done
-  run docs cassandra -rows 8000000 -memory 4096 # twice as much data as memory
+  run docs cassandra -rows 8000000 -memory 6144 # more data than memory
   if [[ -n "${LOGPOSE_BIN:-}" ]]; then
     for workload in docs words sparse vectors tiny; do
       run "$workload" logpose
     done
-    run docs logpose -rows 8000000 -memory 4096
+    run docs logpose -rows 8000000 -memory 6144
     run vectors logpose -rows 1000000
   fi
   # What the vendors ship: acknowledged before the log is synced.

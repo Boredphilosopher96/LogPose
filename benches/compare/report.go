@@ -31,7 +31,7 @@ func report(w io.Writer, paths []string) error {
 	}
 	slices.Sort(keys)
 	blocks := []string{"# Results", "Each JSON file holds a full run, with its settings and notes. " +
-		"With several runs, a throughput is the median one, with the lowest and highest in brackets. " +
+		"With several runs, a throughput is the median one, the lower of two, with the lowest and highest in brackets. " +
 		"† marks a figure the client may have limited. Anything without a row here was not measured."}
 	for _, key := range keys {
 		rs := bySystem(groups[key])
@@ -62,7 +62,7 @@ func bySystem(rs []Report) [][]Report {
 	return systems
 }
 
-// median orders runs by a measure and returns the middle one, and the lowest and
+// median orders runs by a measure and returns the middle one, the lower of two, and the lowest and
 // highest measure as text if there are several.
 func median[R any](runs []R, of func(R) float64) (R, string) {
 	runs = slices.Clone(runs)
@@ -70,7 +70,7 @@ func median[R any](runs []R, of func(R) float64) (R, string) {
 	if len(runs) == 1 {
 		return runs[0], ""
 	}
-	return runs[len(runs)/2], fmt.Sprintf(" [%s to %s]", count(of(runs[0])), count(of(runs[len(runs)-1])))
+	return runs[(len(runs)-1)/2], fmt.Sprintf(" [%s to %s]", count(of(runs[0])), count(of(runs[len(runs)-1])))
 }
 
 func label(r Report) string {
