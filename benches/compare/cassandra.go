@@ -115,7 +115,7 @@ func (c *cassandra) PutDocs(ctx context.Context, rows []Doc) error {
 		// Cassandra times out where LogPose answers 503: both mean slow down.
 		for attempt := 0; ; attempt++ {
 			err := batch.ExecContext(ctx)
-			if err == nil || attempt == 100 || ctx.Err() != nil {
+			if err == nil || attempt == 20 || ctx.Err() != nil {
 				return err
 			}
 			time.Sleep(200 * time.Millisecond)
